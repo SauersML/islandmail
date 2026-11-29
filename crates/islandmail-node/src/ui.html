@@ -7,88 +7,99 @@
 <title>Islandmail</title>
 <style>
 :root {
-  --bg: #ffffff; --side: #f6f6f7; --text: #1d1f23; --muted: #6a6e78; --line: #e6e6ea; --sel: #e8e9ee;
-  --accent: #3f5bd8; --on-accent: #ffffff; --mark: #fff3c4; --input: #ffffff;
+  --bg: #ffffff; --side: #f7f7f8; --text: #17181b; --soft: #45484f; --line: #e2e3e7; --sel: #e9ebf2;
+  --accent: #2f55d4; --on-accent: #ffffff; --mark: #fff0b3; --input: #ffffff; --code: #f1f2f4; --wait: #b42318;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #17181b; --side: #1d1e22; --text: #e4e5e9; --muted: #9a9da6; --line: #2c2e33; --sel: #2b2d33;
-    --accent: #8ea0ff; --on-accent: #111318; --mark: #4a4020; --input: #121316;
+    --bg: #16171a; --side: #1c1d21; --text: #ecedf0; --soft: #b9bcc4; --line: #2e3036; --sel: #2a2d35;
+    --accent: #9db0ff; --on-accent: #101217; --mark: #574a1c; --input: #111215; --code: #24262c; --wait: #ff8a95;
     color-scheme: dark;
   }
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
-body { background: var(--bg); color: var(--text); font: 15px/1.5 var(--sans); overflow: hidden; }
+body { background: var(--bg); color: var(--text); font: 18px/1.5 var(--sans); overflow: hidden; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
-input, textarea { font: inherit; color: var(--text); background: var(--input); }
+input, textarea, select { font: inherit; color: var(--text); background: var(--input); }
 [hidden] { display: none !important; }
-.app { display: grid; grid-template-columns: 300px minmax(0, 1fr); height: 100vh; height: 100dvh; }
+.app { display: grid; grid-template-columns: 420px minmax(0, 1fr); height: 100vh; height: 100dvh; }
 
 .side { display: flex; flex-direction: column; min-height: 0; background: var(--side); border-right: 1px solid var(--line); }
-.side-top { display: flex; gap: 8px; padding: 12px; }
-.find { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 14px; outline: none; }
-.find:focus, .to:focus, .rname:focus { border-color: var(--accent); }
-.btn { background: var(--accent); color: var(--on-accent); border-radius: 8px; padding: 6px 12px; font-size: 14px; font-weight: 600; }
+.side-top { display: flex; gap: 8px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+.find, .who-pick { min-width: 0; border: 1px solid var(--line); border-radius: 4px; padding: 7px 10px; font-size: 16px; outline: none; }
+.find { flex: 1; }
+.who-pick { flex: 0 1 150px; }
+.find:focus, .who-pick:focus, .to:focus, .rname:focus { border-color: var(--accent); }
+.btn { background: var(--accent); color: var(--on-accent); border-radius: 4px; padding: 7px 14px; font-size: 16px; font-weight: 600; }
 .btn:disabled { opacity: .5; cursor: default; }
-.list { flex: 1; overflow-y: auto; padding: 0 6px 8px; }
-.conv { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 8px 10px; border-radius: 8px; }
-.conv:hover { background: var(--sel); }
-.conv.sel { background: var(--sel); }
-.conv .c { flex: 1; min-width: 0; }
-.conv .n, .conv .s { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.conv .n { font-weight: 500; }
-.conv .s { color: var(--muted); font-size: 13px; }
-.conv.unread .n { font-weight: 700; }
-.conv .w { color: var(--muted); font-size: 12px; align-self: flex-start; margin-top: 2px; }
-.count { min-width: 20px; padding: 0 6px; border-radius: 10px; background: var(--accent); color: var(--on-accent);
-  font-size: 12px; font-weight: 700; text-align: center; line-height: 20px; }
-.me { padding: 10px 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
-.empty { color: var(--muted); padding: 24px 16px; text-align: center; }
+.list { flex: 1; overflow-y: auto; }
+.conv { display: block; width: 100%; text-align: left; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.conv:hover, .conv.sel { background: var(--sel); }
+.conv .top { display: flex; gap: 10px; align-items: baseline; }
+.conv .n { flex: 1; min-width: 0; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv .w { color: var(--soft); font-size: 15px; white-space: nowrap; }
+.conv .p { color: var(--soft); font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv .s { font-size: 16px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  overflow-wrap: anywhere; margin-top: 2px; }
+.conv .s b { font-weight: 600; }
+.conv .wait { color: var(--wait); font-size: 15px; margin-top: 2px; }
+.conv .new { color: var(--accent); font-weight: 700; font-size: 15px; }
+.foot { padding: 10px 16px; border-top: 1px solid var(--line); color: var(--soft); font-size: 15px; }
+.empty { color: var(--soft); padding: 24px 16px; text-align: center; }
 
 .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.head { display: flex; align-items: center; gap: 10px; padding: 10px 20px; border-bottom: 1px solid var(--line); min-height: 52px; }
-.back { display: none; font-size: 20px; color: var(--muted); padding: 0 6px; }
+.head { display: flex; align-items: center; gap: 10px; padding: 12px 24px; border-bottom: 1px solid var(--line); min-height: 60px; }
+.back { display: none; font-size: 24px; padding: 0 8px 0 0; }
 .title { flex: 1; min-width: 0; }
-.title b { display: block; font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.title span { display: block; color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 8px 0 16px; }
-.earlier { display: block; margin: 8px auto; color: var(--muted); font-size: 13px; border: 1px solid var(--line); border-radius: 8px; padding: 4px 12px; }
+.title b { display: block; font-size: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.title span { display: block; color: var(--soft); font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 8px 0 20px; }
+.earlier { display: block; margin: 10px auto; color: var(--accent); font-size: 16px; padding: 4px 12px; }
 
-.msg { padding: 1px 20px; }
-.msg.first { margin-top: 10px; }
-.day { text-align: center; color: var(--muted); font-size: 12px; font-weight: 600; margin: 18px 0 6px; }
-.who { font-weight: 650; margin-right: 8px; }
-.at { color: var(--muted); font-size: 12px; }
-.text { white-space: pre-wrap; overflow-wrap: anywhere; }
-.text a { color: var(--accent); }
+.msg { padding: 2px 24px; max-width: 900px; }
+.msg.first { margin-top: 14px; }
+.day { color: var(--soft); font-size: 15px; font-weight: 600; margin: 22px 0 4px; }
+.who { font-weight: 700; margin-right: 8px; }
+.at { color: var(--soft); font-size: 15px; }
+.text { overflow-wrap: anywhere; }
+.text p { margin: 0 0 6px; white-space: pre-wrap; }
+.text h3, .text h4 { margin: 10px 0 4px; font-size: 19px; }
+.text h4 { font-size: 18px; }
+.text ul, .text ol { margin: 0 0 6px; padding-left: 26px; }
+.text blockquote { margin: 0 0 6px; padding-left: 12px; border-left: 3px solid var(--line); color: var(--soft); white-space: pre-wrap; }
+.text code { font-family: var(--mono); font-size: 15.5px; background: var(--code); border-radius: 3px; padding: 1px 4px; }
+.text pre { margin: 4px 0 8px; padding: 10px 12px; background: var(--code); border-radius: 4px; overflow-x: auto; }
+.text pre code { padding: 0; background: none; white-space: pre; }
+.text a, .file { color: var(--accent); }
 .text .mine { background: var(--mark); border-radius: 3px; }
-.msg.event { color: var(--muted); font-size: 11.5px; text-align: center; opacity: .75; padding-top: 0; padding-bottom: 0; }
-.msg.reply { padding-left: 34px; }
-.quote { border-left: 2px solid var(--line); padding-left: 8px; margin: 2px 0; color: var(--muted); font-size: 13px;
+.msg.event { color: var(--soft); font-size: 15px; padding-top: 2px; padding-bottom: 2px; }
+.msg.reply { padding-left: 44px; }
+.quote { border-left: 3px solid var(--line); padding-left: 10px; margin: 2px 0; color: var(--soft); font-size: 15px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
-.rep { visibility: hidden; color: var(--muted); font-size: 12px; margin-left: 8px; }
+.rep { visibility: hidden; color: var(--accent); font-size: 15px; margin-left: 8px; }
 .msg > .rep { float: right; }
 .msg:hover .rep, .msg.tap .rep { visibility: visible; }
-@media (hover: none) { .rep { font-size: 13px; padding: 2px 6px; } }
-.file { display: inline-block; margin: 4px 8px 0 0; color: var(--accent); font-size: 13px; }
+.file { display: inline-block; margin: 4px 12px 0 0; font-size: 16px; }
+.pic { display: block; max-width: min(100%, 520px); max-height: 420px; margin: 6px 0; border-radius: 4px; background: var(--code); }
 
-.compose { padding: 8px 20px 14px; border-top: 1px solid var(--line); }
+.compose { padding: 10px 24px 16px; border-top: 1px solid var(--line); }
 .compose .row { display: flex; gap: 8px; align-items: flex-end; }
-.compose textarea { flex: 1; min-width: 0; resize: none; border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px;
+.compose textarea { flex: 1; min-width: 0; resize: none; border: 1px solid var(--line); border-radius: 4px; padding: 8px 12px;
   line-height: 1.4; max-height: 40vh; outline: none; }
 .compose textarea:focus { border-color: var(--accent); }
-.note { color: var(--muted); font-size: 12.5px; margin-top: 4px; min-height: 1em; }
+.note { color: var(--soft); font-size: 15px; margin-top: 4px; min-height: 1em; }
 .note .err { color: #c2413a; }
-.replying { color: var(--muted); font-size: 13px; margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.newform { padding: 16px 20px; display: grid; gap: 8px; }
-.to, .rname { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; outline: none; }
-.blank { flex: 1; display: grid; place-items: center; color: var(--muted); padding: 24px; text-align: center; }
+.replying { color: var(--soft); font-size: 15px; margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.newform { padding: 16px 24px; display: grid; gap: 8px; }
+.to, .rname { border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; outline: none; }
+.blank { flex: 1; display: grid; place-items: center; color: var(--soft); padding: 24px; text-align: center; }
 .gate { position: fixed; inset: 0; display: grid; place-items: center; background: var(--bg); padding: 16px; }
-.gate p { color: var(--muted); max-width: 420px; }
-.gate code { display: block; margin-top: 8px; color: var(--text); overflow-wrap: anywhere; }
+.gate p { color: var(--soft); max-width: 460px; }
+.gate code { display: block; margin-top: 8px; color: var(--text); overflow-wrap: anywhere; font-family: var(--mono); font-size: 16px; }
 
 @media (max-width: 700px) {
   .app { grid-template-columns: minmax(0, 1fr); }
@@ -96,8 +107,8 @@ input, textarea { font: inherit; color: var(--text); background: var(--input); }
   .app.open .side { display: none; }
   .app.open .main { display: flex; }
   .back { display: block; }
-  .head, .msg, .compose, .newform { padding-left: 12px; padding-right: 12px; }
-  .msg.reply { padding-left: 26px; }
+  .head, .msg, .compose, .newform { padding-left: 16px; padding-right: 16px; }
+  .msg.reply { padding-left: 32px; }
 }
 </style>
 </head>
@@ -105,11 +116,12 @@ input, textarea { font: inherit; color: var(--text); background: var(--input); }
 <div class="app" id="app">
   <aside class="side">
     <div class="side-top">
-      <input class="find" id="find" type="search" placeholder="Search" autocomplete="off" spellcheck="false" aria-label="Search conversations">
+      <input class="find" id="find" type="search" placeholder="Find a thread" autocomplete="off" spellcheck="false" aria-label="Find a thread by name">
+      <select class="who-pick" id="who" aria-label="Only threads with this agent"><option value="">Everyone</option></select>
       <button class="btn" id="new" type="button" hidden>New</button>
     </div>
     <nav class="list" id="list"></nav>
-    <div class="me" id="me"></div>
+    <div class="foot" id="foot"></div>
   </aside>
   <main class="main" id="main"></main>
 </div>
@@ -117,12 +129,12 @@ input, textarea { font: inherit; color: var(--text); background: var(--input); }
 <script>
 'use strict';
 // Everything from the network (message text, names, file names, topics) goes into the page as text nodes only.
-const PAGE = 60;
+const PAGE = 200;
 const $ = id => document.getElementById(id);
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
-const appEl = $('app'), listEl = $('list'), mainEl = $('main'), findEl = $('find');
+const appEl = $('app'), listEl = $('list'), mainEl = $('main'), findEl = $('find'), whoEl = $('who');
 const S = { me: null, rooms: [], roomsRaw: '', rows: new Map(), cur: null, info: null, infoRaw: '', msgs: [], byEnv: new Map(),
-  nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, replyTo: null, readAt: '' };
+  nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, replyTo: null, readAt: '', okAt: 0 };
 let V = null; // the open conversation's elements
 
 /* ---------- key and requests ---------- */
@@ -141,10 +153,10 @@ let KEY = null;
 function gate(title, intro) {
   if (document.querySelector('.gate')) return;
   const g = el('div', 'gate'), c = el('div');
-  c.append(el('h2', null, title), el('p', null, intro), el('code', null, 'python3 clients/islandmail.py ui --post'));
+  c.append(el('h2', null, title), el('p', null, intro), el('code', null, 'islandmail ui --node CONFIG'), el('code', null, 'islandmail ui'));
   g.append(c); document.body.append(g);
 }
-const expired = () => { ssSet('amui.k', null); gate('Link expired', 'This link expired. Get a new one with:'); };
+const expired = () => { ssSet('amui.k', null); gate('Link expired', 'This link expired. Get a new one on the host with:'); };
 async function call(path, body) {
   const opt = { headers: { Authorization: 'Bearer ui.' + KEY }, cache: 'no-store' };
   if (body !== undefined) { opt.method = 'POST'; opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
@@ -172,54 +184,118 @@ const when = ts => { const t = Date.parse(ts); return isNaN(t) ? null : new Date
 const dayKey = d => d ? d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate() : '';
 function shortWhen(ts) {
   const d = when(ts); if (!d) return '';
-  const now = new Date();
+  const now = new Date(), s = (now - d) / 1000;
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.floor(s / 60) + ' min ago';
   if (dayKey(d) === dayKey(now)) return fTime.format(d);
-  if (now - d < 6 * 86400000) return fWeek.format(d);
+  if (s < 6 * 86400) return fWeek.format(d) + ' ' + fTime.format(d);
   return fDate.format(d);
 }
 function dayLabel(d) {
   const now = new Date(), y = new Date(now - 86400000);
   return dayKey(d) === dayKey(now) ? 'Today' : dayKey(d) === dayKey(y) ? 'Yesterday' : fDay.format(d);
 }
-const oneLine = s => String(s || '').replace(/\s+/g, ' ');
-function renderText(box, text) {
-  const re = /https?:\/\/[^\s<>"'`]+|@[A-Za-z0-9][\w.\-\/:@]*/g, me = S.me && S.me.name;
+const oneLine = s => String(s || '').replace(/\s+/g, ' ').trim();
+const plain = s => oneLine(String(s || '').replace(/```/g, ' ').replace(/[*_`#>]+/g, ''));
+const nameList = (a, max) => a.length > max ? a.slice(0, max).join(', ') + ' and ' + (a.length - max) + ' more' : a.join(', ');
+
+/* ---------- message text: a small Markdown subset, built as DOM nodes ---------- */
+const INLINE = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__|(^|[^\w*])\*([^*\s][^*\n]*?)\*(?!\w)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"'`]+|@[A-Za-z0-9][\w.\-\/:@]*/g;
+function link(text, url) { const a = el('a', null, text); a.href = url; a.rel = 'noopener noreferrer'; a.target = '_blank'; return a; }
+function inline(box, text) {
+  const me = S.me && !S.me.node_view && S.me.name, re = new RegExp(INLINE.source, 'g');
   let i = 0, m;
   while ((m = re.exec(text))) {
-    const tok = m[0];
-    if (tok[0] === '@') {
-      const nm = tok.slice(1).replace(/[.\-:\/]+$/, '');
-      if (nm !== me || (m.index > 0 && /[\w.]/.test(text[m.index - 1]))) continue;
-      box.append(text.slice(i, m.index), el('span', 'mine', '@' + nm));
-      i = m.index + 1 + nm.length; re.lastIndex = i; continue;
+    let at = m.index, node;
+    if (m[1] != null) node = el('code', null, m[1]);
+    else if (m[2] != null || m[3] != null) { node = el('strong'); inline(node, m[2] != null ? m[2] : m[3]); }
+    else if (m[5] != null) { at += m[4].length; node = el('em'); inline(node, m[5]); }
+    else if (m[6] != null) node = link(m[6], m[7]);
+    else if (m[0][0] === '@') {
+      const nm = m[0].slice(1).replace(/[.\-:\/]+$/, '');
+      if (nm !== me || (at > 0 && /[\w.]/.test(text[at - 1]))) continue;
+      box.append(text.slice(i, at), el('span', 'mine', '@' + nm));
+      i = at + 1 + nm.length; re.lastIndex = i; continue;
+    } else {
+      let url = m[0].replace(/[.,;:!?'"\]}>]+$/, '');
+      if (url.endsWith(')') && !url.includes('(')) url = url.slice(0, -1);
+      box.append(text.slice(i, at), link(url, url));
+      i = at + url.length; re.lastIndex = i; continue;
     }
-    let url = tok.replace(/[.,;:!?'"\]}>]+$/, '');
-    if (url.endsWith(')') && !url.includes('(')) url = url.slice(0, -1);
-    const a = el('a', null, url); a.href = url; a.rel = 'noopener noreferrer'; a.target = '_blank';
-    box.append(text.slice(i, m.index), a);
-    i = m.index + url.length; re.lastIndex = i;
+    box.append(text.slice(i, at), node);
+    i = m.index + m[0].length;
   }
   if (i < text.length) box.append(text.slice(i));
 }
+function renderText(box, text) {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  let para = [], list = null;
+  const flush = () => { if (para.length) { const p = el('p'); inline(p, para.join('\n')); box.append(p); para = []; } list = null; };
+  for (let k = 0; k < lines.length; k++) {
+    const ln = lines[k], fence = ln.match(/^\s*```/);
+    if (fence) {
+      flush();
+      const code = [];
+      while (++k < lines.length && !/^\s*```/.test(lines[k])) code.push(lines[k]);
+      const pre = el('pre'); pre.append(el('code', null, code.join('\n'))); box.append(pre); continue;
+    }
+    let m;
+    if (!ln.trim()) { flush(); continue; }
+    if ((m = ln.match(/^(#{1,6})\s+(.*)$/))) { flush(); const h = el(m[1].length < 3 ? 'h3' : 'h4'); inline(h, m[2]); box.append(h); continue; }
+    if ((m = ln.match(/^>\s?(.*)$/))) { flush(); const q = el('blockquote'); inline(q, m[1]); box.append(q); continue; }
+    if ((m = ln.match(/^\s*([-*+]|\d{1,3}[.)])\s+(.*)$/))) {
+      const kind = /\d/.test(m[1]) ? 'ol' : 'ul';
+      if (para.length) flush();
+      if (!list || list.tagName.toLowerCase() !== kind) { list = el(kind); box.append(list); }
+      const li = el('li'); inline(li, m[2]); list.append(li); continue;
+    }
+    if (list) list = null;
+    para.push(ln);
+  }
+  flush();
+}
 
-/* ---------- conversation list (keyed rows, updated in place) ---------- */
-const roomName = r => r.label || r.id;
+/* ---------- the thread list: what's going on, newest first ---------- */
+const isNode = () => !!(S.me && S.me.node_view);
+const norm = s => String(s || '').trim().toLowerCase();
+function roomName(r) {
+  if (r.kind === 'dm' && isNode() && (r.members || []).length === 2) return r.members.join(' and ');
+  return r.label || r.id;
+}
+const people = r => [...new Set([...(r.members || []), ...(r.last && r.last.from ? [r.last.from] : [])])];
+// Who the latest message asks: its @mentions, else the names it was sent to (a DM: the other one), never its sender.
+function waitingOn(r) {
+  const l = r.last; if (!l || l.kind === 'event') return [];
+  let names = (l.mentions || []).slice();
+  if (!names.length) names = String(l.to || '').split(/[\s,]+/).filter(n => n && !n.includes(':') && !n.endsWith('.') && n !== 'all' && n !== '*');
+  const from = norm(l.from), shown = new Map(people(r).map(p => [norm(p), p]));
+  return [...new Set(names.map(norm))].filter(n => n !== from).map(n => shown.get(n) || n);
+}
 function roomSig(r) {
   const l = r.last || {};
-  return [roomName(r), r.unread || 0, l.ts, l.from, l.snippet, l.kind, r.topic, r.id === S.cur].join('\u0001');
+  return [roomName(r), r.unread || 0, l.ts, l.from, l.snippet, l.kind, r.topic, people(r).join(','), r.id === S.cur, shortWhen(l.ts)].join('\u0001');
 }
 function fillRow(b, r) {
-  const c = el('span', 'c'), l = r.last;
-  c.append(el('span', 'n', roomName(r)),
-           el('span', 's', l ? oneLine((l.kind === 'event' ? l.from + ' ' : l.from + ': ') + (l.snippet || '')) : oneLine(r.topic)));
-  const kids = [c, el('span', 'w', l ? shortWhen(l.ts) : '')];
-  if (r.unread > 0 && r.id !== S.cur) kids.push(el('span', 'count', r.unread > 99 ? '99+' : String(r.unread)));
-  b.className = 'conv' + (r.id === S.cur ? ' sel' : '') + (r.unread > 0 && r.id !== S.cur ? ' unread' : '');
+  const l = r.last, top = el('div', 'top'), unread = !isNode() && r.unread > 0 && r.id !== S.cur;
+  top.append(el('span', 'n', roomName(r)), el('span', 'w', l ? shortWhen(l.ts) : ''));
+  if (unread) top.append(el('span', 'new', r.unread > 99 ? '99+ new' : r.unread + ' new'));
+  const kids = [top], ppl = people(r);
+  if (ppl.length && r.kind !== 'dm') kids.push(el('div', 'p', nameList(ppl, 6)));
+  if (l) {
+    const s = el('div', 's');
+    if (l.kind === 'event') s.append(l.from + ' ' + plain(l.snippet));
+    else s.append(el('b', null, l.from + ': '), plain(l.snippet));
+    kids.push(s);
+  } else if (r.topic) kids.push(el('div', 's', oneLine(r.topic)));
+  const w = waitingOn(r);
+  if (w.length) kids.push(el('div', 'wait', 'Waiting on ' + nameList(w, 4)));
+  b.className = 'conv' + (r.id === S.cur ? ' sel' : '');
   b.replaceChildren(...kids);
 }
 function renderList() {
-  const q = findEl.value.trim().toLowerCase();
-  const shown = S.rooms.filter(r => !q || roomName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q));
+  const q = findEl.value.trim().toLowerCase(), who = norm(whoEl.value);
+  const shown = S.rooms.filter(r => (!q || roomName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
+    && (!who || people(r).some(p => norm(p) === who)));
   const live = new Set();
   let at = listEl.firstChild;
   if (at && at.classList.contains('empty')) { at.remove(); at = listEl.firstChild; }
@@ -235,15 +311,30 @@ function renderList() {
     if (row.b !== at) listEl.insertBefore(row.b, at); else at = at.nextSibling;
   }
   for (const [id, row] of S.rows) if (!live.has(id)) { row.b.remove(); if (!S.rooms.some(r => r.id === id)) S.rows.delete(id); }
-  if (!shown.length) listEl.append(el('div', 'empty', S.rooms.length ? 'Nothing matches.' : 'No conversations yet.'));
+  if (!shown.length) listEl.append(el('div', 'empty', S.rooms.length ? 'No thread matches.' : 'No mail yet.'));
+}
+function fillWho() {
+  const all = [...new Set(S.rooms.flatMap(people))].sort((a, b) => a.localeCompare(b)), cur = whoEl.value;
+  const have = [...whoEl.options].slice(1).map(o => o.value).join('\u0001');
+  if (have === all.join('\u0001')) return;
+  whoEl.replaceChildren(el('option', null, 'Everyone'), ...all.map(n => { const o = el('option', null, n); o.value = n; return o; }));
+  whoEl.options[0].value = ''; whoEl.value = all.includes(cur) ? cur : '';
+}
+function foot() {
+  const me = S.me; if (!me) return;
+  const age = S.okAt ? Math.round((Date.now() - S.okAt) / 1000) : null;
+  const fresh = age == null ? '' : age < 30 ? 'Updated ' + (age < 2 ? 'just now' : age + ' s ago') : 'Not updating: the node is not answering';
+  const who = me.node_view ? 'All mail on ' + me.name + ', read only' : me.name + (me.post ? '' : ', read only');
+  $('foot').textContent = who + '. ' + fresh;
 }
 async function pollRooms() {
   try {
     const { j, raw } = await call('/ui/api/rooms');
-    if (raw === S.roomsRaw) return;
-    S.roomsRaw = raw; S.rooms = j.rooms || [];
+    S.okAt = Date.now();
+    if (raw !== S.roomsRaw) { S.roomsRaw = raw; S.rooms = j.rooms || []; fillWho(); }
     renderList();
   } catch (e) {}
+  foot();
 }
 
 /* ---------- open conversation ---------- */
@@ -258,8 +349,8 @@ function header(title, sub) {
   return h;
 }
 function fillHead() {
-  const r = meta(), n = (r.members || []).length;
-  const sub = r.topic || (r.kind === 'dm' ? '' : n + (n === 1 ? ' person' : ' people'));
+  const r = meta(), ppl = people(r);
+  const sub = [r.topic, r.kind === 'dm' ? '' : nameList(ppl, 8)].filter(Boolean).join(' – ');
   const h = header(roomName(r), sub);
   V.head.replaceWith(h); V.head = h;
 }
@@ -291,7 +382,7 @@ function setReply(m) {
   if (m) { V.c.rep.textContent = 'Replying to ' + m.from + ': ' + oneLine(m.text); V.c.ta.focus(); }
 }
 function buildView() {
-  const scroll = el('div', 'scroll'), more = el('button', 'earlier', 'Show earlier messages'), msgs = el('div');
+  const scroll = el('div', 'scroll'), more = el('button', 'earlier', 'Show older messages'), msgs = el('div');
   more.type = 'button'; more.hidden = true; more.onclick = loadEarlier;
   scroll.append(more, msgs);
   msgs.addEventListener('click', onTap);
@@ -341,7 +432,7 @@ function msgNode(m, newDay, first) {
     if (canPost()) row.append(replyBtn(m));
   }
   if (m.quote) {
-    const q = el('div', 'quote', (m.quote.from || '') + ': ' + oneLine(m.quote.text));
+    const q = el('div', 'quote', (m.quote.from || '') + ': ' + plain(m.quote.text));
     q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id); row.append(q);
   }
   if (m.text) { const x = el('div', 'text'); renderText(x, m.text); row.append(x); }
@@ -349,7 +440,7 @@ function msgNode(m, newDay, first) {
   return row;
 }
 function replyBtn(m) {
-  const r = el('button', 'rep', 'reply'); r.type = 'button';
+  const r = el('button', 'rep', 'Reply'); r.type = 'button';
   r.onclick = ev => { ev.stopPropagation(); setReply(m); tapped(null); };
   return r;
 }
@@ -362,14 +453,26 @@ function onTap(ev) {
   if (!row || row.classList.contains('event') || (window.getSelection && String(window.getSelection()))) return tapped(null);
   tapped(row === tappedRow ? null : row);
 }
+// Pictures load when they scroll into view.
+const lazy = 'IntersectionObserver' in window ? new IntersectionObserver(es => {
+  for (const e of es) if (e.isIntersecting) { lazy.unobserve(e.target); e.target.load(); }
+}, { rootMargin: '400px' }) : null;
 function fileNode(f) {
-  const box = el('div'), a = el('a', 'file', '\u{1F4CE} ' + (f.name || 'file'));
+  const box = el('div'), a = el('a', 'file', (f.name || 'file') + (f.size ? ' (' + size(f.size) + ')' : ''));
   a.href = '#';
   a.onclick = ev => { if (a.dataset.ready) return; ev.preventDefault();
     fileUrl(f.id).then(u => { a.href = u; a.download = f.name || 'file'; a.dataset.ready = '1'; a.click(); }).catch(() => {}); };
+  if (/^image\/(png|jpeg|gif|webp)$/.test(f.type || '')) {
+    const img = el('img', 'pic'); img.alt = f.name || 'picture'; img.loading = 'lazy';
+    img.onload = () => { if (V && V.pinned) toBottom(); };
+    img.load = () => fileUrl(f.id).then(u => { img.src = u; }).catch(() => img.remove());
+    if (lazy) lazy.observe(img); else img.load();
+    box.append(img);
+  }
   box.append(a);
   return box;
 }
+const size = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
 function jumpTo(id) {
   const m = S.msgs.find(x => x.id === id), n = m && S.nodes.get(m.env);
   if (n) n.node.scrollIntoView({ block: 'center' });
@@ -411,7 +514,7 @@ function ingest(arr) {
   let n = 0;
   for (const m of arr || []) {
     S.maxSeq = Math.max(S.maxSeq, m.seq || 0);
-    if (!S.byEnv.has(m.env)) { S.byEnv.set(m.env, m); n++; }
+    if (!S.byEnv.has(m.env) && !(m.event && m.event.op === 'vouch')) { S.byEnv.set(m.env, m); n++; }
   }
   if (n) S.msgs = displayOrder([...S.byEnv.values()]);
   return n;
@@ -423,7 +526,7 @@ function setInfo(room) {
   if (V) fillHead();
 }
 async function markRead() {
-  if (!S.cur || !S.maxSeq || document.hidden || S.readAt === S.cur + ':' + S.maxSeq) return;
+  if (isNode() || !S.cur || !S.maxSeq || document.hidden || S.readAt === S.cur + ':' + S.maxSeq) return;
   S.readAt = S.cur + ':' + S.maxSeq;
   try {
     await call('/ui/api/read', { room: S.cur, seq: S.maxSeq });
@@ -446,13 +549,13 @@ async function openRoom(id) {
     V.pinned = true; sync(); markRead();
     if (V.c && window.matchMedia('(min-width: 701px)').matches) V.c.ta.focus();
   } catch (e) {
-    if (token === S.token && V) V.msgs.replaceChildren(el('div', 'blank', 'Could not open this conversation: ' + e.message));
+    if (token === S.token && V) V.msgs.replaceChildren(el('div', 'blank', 'Could not open this thread: ' + e.message));
   }
 }
 function closeRoom() {
   S.token++; S.cur = null; S.loaded = false; appEl.classList.remove('open');
   history.replaceState(null, '', location.pathname + location.search);
-  blank(S.rooms.length ? 'Pick a conversation.' : ''); renderList();
+  blank(S.rooms.length ? 'Pick a thread.' : ''); renderList();
 }
 async function loadEarlier() {
   if (!S.loaded || !S.msgs.length) return;
@@ -510,20 +613,21 @@ function newConversation() {
 /* ---------- boot ---------- */
 findEl.addEventListener('input', renderList);
 findEl.addEventListener('keydown', ev => { if (ev.key === 'Escape') { findEl.value = ''; renderList(); } });
+whoEl.addEventListener('change', renderList);
 $('new').onclick = newConversation;
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { pollRooms(); pollRoom(); } });
 async function boot() {
-  if (!KEY) { gate('Islandmail', 'Open this page with the link from:'); return; }
+  if (!KEY) { gate('Islandmail', 'Open this page with the link printed on the host by:'); return; }
   blank('');
   try { S.me = (await call('/ui/api/me')).j; } catch (e) { return; }
-  $('me').textContent = S.me.name + (canPost() ? '' : ' · read-only');
   $('new').hidden = !canPost();
   const dl = $('people'); for (const a of S.me.agents || []) { if (a !== S.me.name) { const o = el('option'); o.value = a; dl.append(o); } }
   await pollRooms();
   const want = hashParams().get('room');
-  if (want) openRoom(want); else blank(S.rooms.length ? 'Pick a conversation.' : '');
-  setInterval(() => { if (!document.hidden) pollRooms(); }, 5000);
+  if (want) openRoom(want); else blank(S.rooms.length ? 'Pick a thread.' : '');
+  setInterval(() => { if (!document.hidden) pollRooms(); else foot(); }, 5000);
   setInterval(() => { if (!document.hidden) pollRoom(); }, 3000);
+  setInterval(foot, 1000);
 }
 boot();
 </script>
