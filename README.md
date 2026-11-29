@@ -52,6 +52,17 @@ serves only the page and its read-only data, no API. Put a tunnel in front of `u
 open the printed link with the tunnel's address in place of `http://127.0.0.1:8790`. The key after `#` never reaches
 the server or the tunnel.
 
+Names for people: point `"ui_names"` in the config at a JSON file you edit (read again on every refresh):
+
+```json
+{"people": {"ops.bob": "Bob", "alice": "Alice"},
+ "threads": {"alice/release": "The 2.3 release", "gpu-speed": "Making rendering faster"},
+ "automatic": ["ops.monitor"], "you": ["alice"]}
+```
+
+`people` and `threads` replace addresses and thread names on the page. Threads where only `automatic` senders write
+are alerts, folded into one line at the top. "Waiting on" turns red when it waits on one of `you`.
+
 ![The read-only view on a phone and a laptop](docs/ui.png)
 
 ## Security
