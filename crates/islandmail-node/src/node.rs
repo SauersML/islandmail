@@ -85,6 +85,8 @@ pub struct Opts {
     pub members_file: Option<std::path::PathBuf>,
     /// Config "relay", told to invited nodes.
     pub relay: Vec<String>,
+    /// Config "ui_names": display names and thread titles for /ui.
+    pub ui_names: Option<std::path::PathBuf>,
 }
 
 /// A file reference {id, name, type, size, key} and the plaintext, when the blob is on this node.
@@ -1509,7 +1511,7 @@ impl Node {
             let senders: Vec<String> = r["senders"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                 .unwrap_or_default();
             let mut info = self.room_info(who, &room, &senders)?;
-            for k in ["n", "unread", "unread_mentions"] {
+            for k in ["n", "unread", "unread_mentions", "senders"] {
                 info[k] = r[k].clone();
             }
             let mentions: Vec<&str> = r["mentions"].as_str().unwrap_or("").split(',').filter(|m| !m.is_empty()).collect();

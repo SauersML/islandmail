@@ -125,6 +125,7 @@ async fn run(path: &Path) -> Result<()> {
         public_url: format!("http://{}", cfg.api_listen),
         members_file: Some(cfg.members_file.clone()),
         relay: cfg.relay.clone(),
+        ui_names: cfg.ui_names.clone(),
     };
     store.bind_roster(&seed.public(), &members)?;
     let node = Arc::new(node::Node::new(store, members, seed, opts, out_tx));

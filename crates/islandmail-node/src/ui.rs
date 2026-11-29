@@ -157,7 +157,23 @@ pub async fn rooms(State(s): State<AppState>, Viewer(who): Viewer) -> Result<Res
     if node_view {
         mask_json(&mut out);
     }
+    out["names"] = names(s.node.opts.ui_names.as_deref());
     Ok(json_resp(out, 200))
+}
+
+/// The operator's names file (config "ui_names"), as it is now: {} when there is none or it does not parse.
+fn names(path: Option<&std::path::Path>) -> serde_json::Value {
+    let read = path.and_then(|p| std::fs::read(p).ok()).filter(|b| b.len() <= 1 << 20);
+    match read.and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
+        Some(v) if v.is_object() => v,
+        _ => {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if let Some(p) = path.filter(|_| !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)) {
+                tracing::warn!("ui_names {}: not a readable JSON object of at most 1 MiB; showing addresses", p.display());
+            }
+            json!({})
+        }
+    }
 }
 
 /// GET /ui/api/messages?room=ID&limit=N[&before=SEQ][&after=SEQ]: one room in display order (`before`/`after` are the

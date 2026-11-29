@@ -34,10 +34,14 @@ pub struct Config {
     /// never /api: the one port to put a tunnel in front of.
     #[serde(default)]
     pub ui_listen: Option<String>,
+    /// Optional JSON file of names for /ui, which the operator edits: {"people": {address: name}, "threads": {thread:
+    /// title}, "automatic": [address], "you": [address]}. Read on each /ui rooms request.
+    #[serde(default)]
+    pub ui_names: Option<PathBuf>,
 }
 
-const KEYS: [&str; 9] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
-                         "sync_secs", "ui_listen"];
+const KEYS: [&str; 10] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
+                          "sync_secs", "ui_listen", "ui_names"];
 
 fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
     #[derive(Deserialize)]
@@ -73,6 +77,7 @@ impl Config {
         fix(&mut c.data_dir);
         fix(&mut c.node_key_file);
         fix(&mut c.members_file);
+        c.ui_names.iter_mut().for_each(fix);
         c.identities_dir.iter_mut().for_each(fix);
         Ok(c)
     }
