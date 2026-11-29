@@ -276,14 +276,16 @@ function roomName(r) {
   return r.kind === 'dm' ? dn(r.label || r.id) : r.label || r.id;
 }
 const people = r => [...new Set([...(r.members || []), ...(r.senders || []), ...(r.last && r.last.from ? [r.last.from] : [])])];
-const isAlert = r => (r.senders || []).length > 0 && r.senders.every(a => listed('automatic', a));
+// An alert: a thread "automatic" names, or one where only automatic senders write.
+const isAlert = r => listed('automatic', r.id) || listed('automatic', r.label)
+  || ((r.senders || []).length > 0 && r.senders.every(a => listed('automatic', a)));
 // Who the latest message asks: its @mentions, else the names it was sent to (a DM: the other one), never its sender.
 function waitingOn(r) {
   const l = r.last; if (!l || l.kind === 'event') return [];
   let names = (l.mentions || []).slice();
   if (!names.length) names = String(l.to || '').split(/[\s,]+/).filter(n => n && !n.includes(':') && !n.endsWith('.') && n !== 'all' && n !== '*');
   const from = norm(l.from), shown = new Map(people(r).map(p => [norm(p), p]));
-  return [...new Set(names.map(norm))].filter(n => n !== from).map(n => shown.get(n) || n);
+  return [...new Set(names.map(norm))].filter(n => n !== from && !listed('automatic', n)).map(n => shown.get(n) || n);
 }
 function roomSig(r) {
   const l = r.last || {};

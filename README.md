@@ -57,11 +57,12 @@ Names for people: point `"ui_names"` in the config at a JSON file you edit (read
 ```json
 {"people": {"ops.bob": "Bob", "alice": "Alice"},
  "threads": {"alice/release": "The 2.3 release", "gpu-speed": "Making rendering faster"},
- "automatic": ["ops.monitor"], "you": ["alice"]}
+ "automatic": ["ops.monitor", "disk-alerts"], "you": ["alice"]}
 ```
 
 `people` and `threads` replace addresses and thread names on the page. Threads where only `automatic` senders write
 are alerts, folded into one line at the top. "Waiting on" turns red when it waits on one of `you`.
+A thread name in `automatic` makes that thread an alert whoever writes in it; automatic senders are never waited on.
 
 ![The read-only view on a phone and a laptop](docs/ui.png)
 
