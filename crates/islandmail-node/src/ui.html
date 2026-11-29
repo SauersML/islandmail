@@ -30,60 +30,65 @@ input, textarea, select { font: inherit; color: var(--text); background: var(--i
 
 .side { display: flex; flex-direction: column; min-height: 0; background: var(--side); border-right: 1px solid var(--line); }
 .side-top { display: flex; gap: 8px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
-.find, .who-pick { min-width: 0; border: 1px solid var(--line); border-radius: 4px; padding: 7px 10px; font-size: 16px; outline: none; }
+.find, .who-pick { min-width: 0; border: 1px solid var(--line); border-radius: 4px; padding: 7px 10px; font-size: 17px; outline: none; }
 .find { flex: 1; }
 .who-pick { flex: 0 1 150px; }
 .find:focus, .who-pick:focus, .to:focus, .rname:focus { border-color: var(--accent); }
-.btn { background: var(--accent); color: var(--on-accent); border-radius: 4px; padding: 7px 14px; font-size: 16px; font-weight: 600; }
+.btn { background: var(--accent); color: var(--on-accent); border-radius: 4px; padding: 7px 14px; font-size: 17px; font-weight: 600; }
 .btn:disabled { opacity: .5; cursor: default; }
 .list { flex: 1; overflow-y: auto; }
 .conv { display: block; width: 100%; text-align: left; padding: 12px 16px; border-bottom: 1px solid var(--line); }
 .conv:hover, .conv.sel { background: var(--sel); }
 .conv .top { display: flex; gap: 10px; align-items: baseline; }
-.conv .n { flex: 1; min-width: 0; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.conv .w { color: var(--soft); font-size: 15px; white-space: nowrap; }
-.conv .p { color: var(--soft); font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.conv .s { font-size: 16px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+.conv .n { flex: 1; min-width: 0; font-size: 19px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv .w { color: var(--soft); font-size: 17px; white-space: nowrap; }
+.conv .p { color: var(--soft); font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv .s { font-size: 17px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   overflow-wrap: anywhere; margin-top: 2px; }
 .conv .s b { font-weight: 600; }
-.conv .wait { color: var(--wait); font-size: 15px; margin-top: 2px; }
-.conv .new { color: var(--accent); font-weight: 700; font-size: 15px; }
-.foot { padding: 10px 16px; border-top: 1px solid var(--line); color: var(--soft); font-size: 15px; }
+.conv .wait { color: var(--soft); font-size: 17px; margin-top: 2px; }
+.conv .wait.you { color: var(--wait); font-weight: 600; }
+.alerts { display: block; width: 100%; text-align: left; padding: 10px 16px; border-bottom: 1px solid var(--line); color: var(--soft);
+  font-size: 17px; }
+.alerts:hover { background: var(--sel); }
+.conv.alert .n { font-weight: 500; }
+.conv .new { color: var(--accent); font-weight: 700; font-size: 17px; }
+.foot { padding: 10px 16px; border-top: 1px solid var(--line); color: var(--soft); font-size: 17px; }
 .empty { color: var(--soft); padding: 24px 16px; text-align: center; }
 
 .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .head { display: flex; align-items: center; gap: 10px; padding: 12px 24px; border-bottom: 1px solid var(--line); min-height: 60px; }
 .back { display: none; font-size: 24px; padding: 0 8px 0 0; }
 .title { flex: 1; min-width: 0; }
-.title b { display: block; font-size: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.title span { display: block; color: var(--soft); font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.title b { display: block; font-size: 21px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.title span { display: block; color: var(--soft); font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 8px 0 20px; }
-.earlier { display: block; margin: 10px auto; color: var(--accent); font-size: 16px; padding: 4px 12px; }
+.earlier { display: block; margin: 10px auto; color: var(--accent); font-size: 17px; padding: 4px 12px; }
 
 .msg { padding: 2px 24px; max-width: 900px; }
 .msg.first { margin-top: 14px; }
-.day { color: var(--soft); font-size: 15px; font-weight: 600; margin: 22px 0 4px; }
+.day { color: var(--soft); font-size: 17px; font-weight: 600; margin: 22px 0 4px; }
 .who { font-weight: 700; margin-right: 8px; }
-.at { color: var(--soft); font-size: 15px; }
+.at { color: var(--soft); font-size: 17px; }
 .text { overflow-wrap: anywhere; }
 .text p { margin: 0 0 6px; white-space: pre-wrap; }
 .text h3, .text h4 { margin: 10px 0 4px; font-size: 19px; }
 .text h4 { font-size: 18px; }
 .text ul, .text ol { margin: 0 0 6px; padding-left: 26px; }
 .text blockquote { margin: 0 0 6px; padding-left: 12px; border-left: 3px solid var(--line); color: var(--soft); white-space: pre-wrap; }
-.text code { font-family: var(--mono); font-size: 15.5px; background: var(--code); border-radius: 3px; padding: 1px 4px; }
+.text code { font-family: var(--mono); font-size: 16.5px; background: var(--code); border-radius: 3px; padding: 1px 4px; }
 .text pre { margin: 4px 0 8px; padding: 10px 12px; background: var(--code); border-radius: 4px; overflow-x: auto; }
 .text pre code { padding: 0; background: none; white-space: pre; }
 .text a, .file { color: var(--accent); }
 .text .mine { background: var(--mark); border-radius: 3px; }
-.msg.event { color: var(--soft); font-size: 15px; padding-top: 2px; padding-bottom: 2px; }
+.msg.event { color: var(--soft); font-size: 17px; padding-top: 2px; padding-bottom: 2px; }
 .msg.reply { padding-left: 44px; }
-.quote { border-left: 3px solid var(--line); padding-left: 10px; margin: 2px 0; color: var(--soft); font-size: 15px;
+.quote { border-left: 3px solid var(--line); padding-left: 10px; margin: 2px 0; color: var(--soft); font-size: 17px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
-.rep { visibility: hidden; color: var(--accent); font-size: 15px; margin-left: 8px; }
+.rep { visibility: hidden; color: var(--accent); font-size: 17px; margin-left: 8px; }
 .msg > .rep { float: right; }
 .msg:hover .rep, .msg.tap .rep { visibility: visible; }
-.file { display: inline-block; margin: 4px 12px 0 0; font-size: 16px; }
+.file { display: inline-block; margin: 4px 12px 0 0; font-size: 17px; }
 .pic { display: block; max-width: min(100%, 520px); max-height: 420px; margin: 6px 0; border-radius: 4px; background: var(--code); }
 
 .compose { padding: 10px 24px 16px; border-top: 1px solid var(--line); }
@@ -91,9 +96,9 @@ input, textarea, select { font: inherit; color: var(--text); background: var(--i
 .compose textarea { flex: 1; min-width: 0; resize: none; border: 1px solid var(--line); border-radius: 4px; padding: 8px 12px;
   line-height: 1.4; max-height: 40vh; outline: none; }
 .compose textarea:focus { border-color: var(--accent); }
-.note { color: var(--soft); font-size: 15px; margin-top: 4px; min-height: 1em; }
+.note { color: var(--soft); font-size: 17px; margin-top: 4px; min-height: 1em; }
 .note .err { color: #c2413a; }
-.replying { color: var(--soft); font-size: 15px; margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.replying { color: var(--soft); font-size: 17px; margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .newform { padding: 16px 24px; display: grid; gap: 8px; }
 .to, .rname { border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; outline: none; }
 .blank { flex: 1; display: grid; place-items: center; color: var(--soft); padding: 24px; text-align: center; }
@@ -134,7 +139,8 @@ const $ = id => document.getElementById(id);
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
 const appEl = $('app'), listEl = $('list'), mainEl = $('main'), findEl = $('find'), whoEl = $('who');
 const S = { me: null, rooms: [], roomsRaw: '', rows: new Map(), cur: null, info: null, infoRaw: '', msgs: [], byEnv: new Map(),
-  nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, replyTo: null, readAt: '', okAt: 0 };
+  nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, replyTo: null, readAt: '', okAt: 0,
+  names: {}, alertsOpen: false };
 let V = null; // the open conversation's elements
 
 /* ---------- key and requests ---------- */
@@ -203,7 +209,7 @@ const nameList = (a, max) => a.length > max ? a.slice(0, max).join(', ') + ' and
 const INLINE = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__|(^|[^\w*])\*([^*\s][^*\n]*?)\*(?!\w)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"'`]+|@[A-Za-z0-9][\w.\-\/:@]*/g;
 function link(text, url) { const a = el('a', null, text); a.href = url; a.rel = 'noopener noreferrer'; a.target = '_blank'; return a; }
 function inline(box, text) {
-  const me = S.me && !S.me.node_view && S.me.name, re = new RegExp(INLINE.source, 'g');
+  const re = new RegExp(INLINE.source, 'g');
   let i = 0, m;
   while ((m = re.exec(text))) {
     let at = m.index, node;
@@ -213,7 +219,7 @@ function inline(box, text) {
     else if (m[6] != null) node = link(m[6], m[7]);
     else if (m[0][0] === '@') {
       const nm = m[0].slice(1).replace(/[.\-:\/]+$/, '');
-      if (nm !== me || (at > 0 && /[\w.]/.test(text[at - 1]))) continue;
+      if (!isYou(nm) || (at > 0 && /[\w.]/.test(text[at - 1]))) continue;
       box.append(text.slice(i, at), el('span', 'mine', '@' + nm));
       i = at + 1 + nm.length; re.lastIndex = i; continue;
     } else {
@@ -258,11 +264,19 @@ function renderText(box, text) {
 /* ---------- the thread list: what's going on, newest first ---------- */
 const isNode = () => !!(S.me && S.me.node_view);
 const norm = s => String(s || '').trim().toLowerCase();
+// The operator's names file (config ui_names): display names, thread titles, automatic senders, the human's addresses.
+const lookup = (o, k) => (o && typeof o === 'object' && typeof o[k] === 'string' && o[k].trim()) ? o[k].trim() : null;
+const listed = (k, a) => Array.isArray(S.names[k]) && S.names[k].some(x => norm(x) === norm(a));
+const dn = a => lookup(S.names.people, a) || lookup(S.names.people, norm(a)) || a;
+const isYou = a => listed('you', a) || (!isNode() && S.me && norm(a) === norm(S.me.name));
 function roomName(r) {
-  if (r.kind === 'dm' && isNode() && (r.members || []).length === 2) return r.members.join(' and ');
-  return r.label || r.id;
+  const t = lookup(S.names.threads, r.id) || lookup(S.names.threads, r.label);
+  if (t) return t;
+  if (r.kind === 'dm' && isNode() && (r.members || []).length === 2) return r.members.map(dn).join(' and ');
+  return r.kind === 'dm' ? dn(r.label || r.id) : r.label || r.id;
 }
-const people = r => [...new Set([...(r.members || []), ...(r.last && r.last.from ? [r.last.from] : [])])];
+const people = r => [...new Set([...(r.members || []), ...(r.senders || []), ...(r.last && r.last.from ? [r.last.from] : [])])];
+const isAlert = r => (r.senders || []).length > 0 && r.senders.every(a => listed('automatic', a));
 // Who the latest message asks: its @mentions, else the names it was sent to (a DM: the other one), never its sender.
 function waitingOn(r) {
   const l = r.last; if (!l || l.kind === 'event') return [];
@@ -273,32 +287,39 @@ function waitingOn(r) {
 }
 function roomSig(r) {
   const l = r.last || {};
-  return [roomName(r), r.unread || 0, l.ts, l.from, l.snippet, l.kind, r.topic, people(r).join(','), r.id === S.cur, shortWhen(l.ts)].join('\u0001');
+  return [roomName(r), r.unread || 0, l.ts, l.from, l.snippet, l.kind, r.topic, people(r).join(','), r.id === S.cur, shortWhen(l.ts),
+          S.namesRaw].join('\u0001');
 }
 function fillRow(b, r) {
   const l = r.last, top = el('div', 'top'), unread = !isNode() && r.unread > 0 && r.id !== S.cur;
   top.append(el('span', 'n', roomName(r)), el('span', 'w', l ? shortWhen(l.ts) : ''));
   if (unread) top.append(el('span', 'new', r.unread > 99 ? '99+ new' : r.unread + ' new'));
-  const kids = [top], ppl = people(r);
-  if (ppl.length && r.kind !== 'dm') kids.push(el('div', 'p', nameList(ppl, 6)));
+  const kids = [top], ppl = people(r), alert = isAlert(r);
+  if (ppl.length && r.kind !== 'dm' && !alert) kids.push(el('div', 'p', nameList(ppl.map(dn), 6)));
   if (l) {
     const s = el('div', 's');
-    if (l.kind === 'event') s.append(l.from + ' ' + plain(l.snippet));
-    else s.append(el('b', null, l.from + ': '), plain(l.snippet));
+    if (l.kind === 'event') s.append(dn(l.from) + ' ' + plain(l.snippet));
+    else s.append(el('b', null, dn(l.from) + ': '), plain(l.snippet));
     kids.push(s);
   } else if (r.topic) kids.push(el('div', 's', oneLine(r.topic)));
-  const w = waitingOn(r);
-  if (w.length) kids.push(el('div', 'wait', 'Waiting on ' + nameList(w, 4)));
-  b.className = 'conv' + (r.id === S.cur ? ' sel' : '');
+  const w = alert ? [] : waitingOn(r);
+  if (w.length) kids.push(el('div', 'wait' + (w.some(isYou) ? ' you' : ''), 'Waiting on ' + nameList(w.map(dn), 4)));
+  b.className = 'conv' + (r.id === S.cur ? ' sel' : '') + (alert ? ' alert' : '');
   b.replaceChildren(...kids);
 }
 function renderList() {
   const q = findEl.value.trim().toLowerCase(), who = norm(whoEl.value);
-  const shown = S.rooms.filter(r => (!q || roomName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
+  const match = S.rooms.filter(r => (!q || roomName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
     && (!who || people(r).some(p => norm(p) === who)));
+  // Conversations; threads only automatic senders write in fold into one line at the top.
+  const alerts = match.filter(isAlert), convs = match.filter(r => !isAlert(r));
+  const shown = (S.alertsOpen ? alerts : []).concat(convs);
   const live = new Set();
   let at = listEl.firstChild;
   if (at && at.classList.contains('empty')) { at.remove(); at = listEl.firstChild; }
+  alertsEl.hidden = !alerts.length;
+  alertsEl.textContent = (S.alertsOpen ? '\u25BE ' : '\u25B8 ') + alerts.length + (alerts.length === 1 ? ' alert' : ' alerts');
+  if (alertsEl !== at) listEl.insertBefore(alertsEl, at); else at = at.nextSibling;
   for (const r of shown) {
     live.add(r.id);
     let row = S.rows.get(r.id);
@@ -311,13 +332,18 @@ function renderList() {
     if (row.b !== at) listEl.insertBefore(row.b, at); else at = at.nextSibling;
   }
   for (const [id, row] of S.rows) if (!live.has(id)) { row.b.remove(); if (!S.rooms.some(r => r.id === id)) S.rows.delete(id); }
-  if (!shown.length) listEl.append(el('div', 'empty', S.rooms.length ? 'No thread matches.' : 'No mail yet.'));
+  if (!match.length) listEl.append(el('div', 'empty', S.rooms.length ? 'No thread matches.' : 'No mail yet.'));
 }
+const alertsEl = el('button', 'alerts');
+alertsEl.type = 'button';
+alertsEl.onclick = () => { S.alertsOpen = !S.alertsOpen; renderList(); };
+// The newest conversation (desktop opens it at once).
+const newest = () => S.rooms.find(r => !isAlert(r)) || S.rooms[0];
 function fillWho() {
-  const all = [...new Set(S.rooms.flatMap(people))].sort((a, b) => a.localeCompare(b)), cur = whoEl.value;
-  const have = [...whoEl.options].slice(1).map(o => o.value).join('\u0001');
-  if (have === all.join('\u0001')) return;
-  whoEl.replaceChildren(el('option', null, 'Everyone'), ...all.map(n => { const o = el('option', null, n); o.value = n; return o; }));
+  const all = [...new Set(S.rooms.flatMap(people))].sort((a, b) => dn(a).localeCompare(dn(b))), cur = whoEl.value;
+  const have = [...whoEl.options].slice(1).map(o => o.value + '=' + o.textContent).join('\u0001');
+  if (have === all.map(n => n + '=' + dn(n)).join('\u0001')) return;
+  whoEl.replaceChildren(el('option', null, 'Everyone'), ...all.map(n => { const o = el('option', null, dn(n)); o.value = n; return o; }));
   whoEl.options[0].value = ''; whoEl.value = all.includes(cur) ? cur : '';
 }
 function foot() {
@@ -331,7 +357,11 @@ async function pollRooms() {
   try {
     const { j, raw } = await call('/ui/api/rooms');
     S.okAt = Date.now();
-    if (raw !== S.roomsRaw) { S.roomsRaw = raw; S.rooms = j.rooms || []; fillWho(); }
+    if (raw !== S.roomsRaw) {
+      S.roomsRaw = raw; S.rooms = j.rooms || []; S.names = j.names || {};
+      const nr = JSON.stringify(S.names); if (nr !== S.namesRaw) { S.namesRaw = nr; if (V) fillHead(); }
+      fillWho();
+    }
     renderList();
   } catch (e) {}
   foot();
@@ -350,7 +380,7 @@ function header(title, sub) {
 }
 function fillHead() {
   const r = meta(), ppl = people(r);
-  const sub = [r.topic, r.kind === 'dm' ? '' : nameList(ppl, 8)].filter(Boolean).join(' – ');
+  const sub = [r.topic, r.kind === 'dm' ? '' : nameList(ppl.map(dn), 8)].filter(Boolean).join(' – ');
   const h = header(roomName(r), sub);
   V.head.replaceWith(h); V.head = h;
 }
@@ -379,7 +409,7 @@ function composer(onSend, placeholder) {
 function setReply(m) {
   if (!V || !V.c) return;
   S.replyTo = m ? m.id : null; V.c.rep.hidden = !m;
-  if (m) { V.c.rep.textContent = 'Replying to ' + m.from + ': ' + oneLine(m.text); V.c.ta.focus(); }
+  if (m) { V.c.rep.textContent = 'Replying to ' + dn(m.from) + ': ' + oneLine(m.text); V.c.ta.focus(); }
 }
 function buildView() {
   const scroll = el('div', 'scroll'), more = el('button', 'earlier', 'Show older messages'), msgs = el('div');
@@ -419,12 +449,12 @@ function displayOrder(arr) {
 function msgNode(m, newDay, first) {
   const d = when(m.ts), row = el('div', 'msg' + (first ? ' first' : ''));
   if (newDay) row.append(el('div', 'day', d ? dayLabel(d) : ''));
-  if (m.kind === 'event') { row.classList.add('event'); row.append(m.from + ' ' + (m.text || '')); return row; }
+  if (m.kind === 'event') { row.classList.add('event'); row.append(dn(m.from) + ' ' + (m.text || '')); return row; }
   if (m.reply_to) row.classList.add('reply');
   if (first) {
     const top = el('div'), t = el('span', 'at', d ? fTime.format(d) : '');
     if (d) t.title = fFull.format(d);
-    top.append(el('span', 'who', m.from), t);
+    top.append(el('span', 'who', dn(m.from)), t);
     if (canPost()) top.append(replyBtn(m));
     row.append(top);
   } else {
@@ -432,7 +462,7 @@ function msgNode(m, newDay, first) {
     if (canPost()) row.append(replyBtn(m));
   }
   if (m.quote) {
-    const q = el('div', 'quote', (m.quote.from || '') + ': ' + plain(m.quote.text));
+    const q = el('div', 'quote', dn(m.quote.from || '') + ': ' + plain(m.quote.text));
     q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id); row.append(q);
   }
   if (m.text) { const x = el('div', 'text'); renderText(x, m.text); row.append(x); }
@@ -555,7 +585,7 @@ async function openRoom(id) {
 function closeRoom() {
   S.token++; S.cur = null; S.loaded = false; appEl.classList.remove('open');
   history.replaceState(null, '', location.pathname + location.search);
-  blank(S.rooms.length ? 'Pick a thread.' : ''); renderList();
+  blank(''); renderList();
 }
 async function loadEarlier() {
   if (!S.loaded || !S.msgs.length) return;
@@ -624,7 +654,9 @@ async function boot() {
   const dl = $('people'); for (const a of S.me.agents || []) { if (a !== S.me.name) { const o = el('option'); o.value = a; dl.append(o); } }
   await pollRooms();
   const want = hashParams().get('room');
-  if (want) openRoom(want); else blank(S.rooms.length ? 'Pick a thread.' : '');
+  if (want) openRoom(want);
+  else if (S.rooms.length && window.matchMedia('(min-width: 701px)').matches) openRoom(newest().id);
+  else blank(S.rooms.length ? '' : 'No mail yet.');
   setInterval(() => { if (!document.hidden) pollRooms(); else foot(); }, 5000);
   setInterval(() => { if (!document.hidden) pollRoom(); }, 3000);
   setInterval(foot, 1000);
