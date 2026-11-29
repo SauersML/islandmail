@@ -1462,7 +1462,10 @@ impl Node {
     pub fn room_view(&self, who: &Caller, room: &str) -> Result<Value, ApiError> {
         let info = self.room_info(who, room, &self.store.room_senders(room)?)?;
         let me = norm(&who.name);
-        let known = who.is_node_view() || info["member"] == true || info["former"].as_array().is_some_and(|f| f.iter().any(|n| n.as_str() == Some(me.as_str())));
+        if who.is_node_view() {
+            return Ok(info); // every room this node holds, a room whose creation has not reached it included
+        }
+        let known = info["member"] == true || info["former"].as_array().is_some_and(|f| f.iter().any(|n| n.as_str() == Some(me.as_str())));
         if (info["kind"] != "open" && !known) || info["created"] == false {
             return Err(ApiError::new(404, self.room_absent(&who.name, room)));
         }
@@ -1670,6 +1673,8 @@ pub(crate) mod tests {
         let listed = node.room_absent("a.alice", "dana/x");
         assert!(listed.starts_with("a.alice is a member of dana/x, but this host hasn't received the room's keys yet"), "{listed}");
         assert!(node.room_absent("b.bob", "dana/x").starts_with("no room dana/x"), "a name the events do not list");
+        // A node view opens it anyway: it shows every room the node holds.
+        assert_eq!(node.room_view(&Caller::node_view(i64::MAX), "dana/x").unwrap()["id"], "dana/x");
     }
 
     #[test]
