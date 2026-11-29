@@ -80,6 +80,7 @@ def b64u(b):
 
 PASETO_HEADER = b"v4.public."
 AGENT_TOKEN_IMPLICIT = b"islandmail-auth-v1"
+NODE_VIEW_IMPLICIT = b"islandmail-node-view-v1"
 
 
 def pae(*pieces):
@@ -812,14 +813,20 @@ def read_node_seed(path):
     return bytes.fromhex(text)
 
 
-def owner_step(action, config, arg, body, timeout=60):
-    # A host-owner step, signed with the node key (only whoever can read it may change this node's trust).
+def node_seed(config):
+    # (config, node seed, node key) of the node CONFIG runs, checked against the node answering at its api_listen.
     _, cfg, seed_file, _ = node_config(config)
     use_node(cfg)
     seed = read_node_seed(seed_file)
     key = node_key()
     if key != "ed25519:" + b64u(ed25519_public(seed)):
         raise Fail("the node at %s is not the one in this config (key %s)" % (MAIL, key))
+    return cfg, seed, key
+
+
+def owner_step(action, config, arg, body, timeout=60):
+    # A host-owner step, signed with the node key (only whoever can read it may change this node's trust).
+    _, seed, key = node_seed(config)
     ts = canon_ts()
     statement = "islandmail-operator|v1|%s|%s|%s|%s" % (action, key, ts, arg)
     body.update(ts=ts, sig=b64u(ed25519_sign(seed, statement.encode())))
@@ -1179,6 +1186,19 @@ def cmd_reply(a):
 def cmd_ui(a):
     # The view key lasts as long as the agent token that opens it (12 hours), and reads only what you may read.
     # --post lends your local node your agent key for that long (memory only) so the page can post as you.
+    # --node CONFIG: a read-only view of all the mail that node holds, opened with the node key (12 hours).
+    if a.node:
+        if a.post:
+            raise Fail("a node view is read-only (ui --node takes no --post)")
+        cfg, seed, key = node_seed(a.node)
+        now = int(time.time())
+        claims = {"sub": "node", "name": "node", "aud": key, "iat": _rfc3339(now), "exp": _rfc3339(now + 12 * 3600),
+                  "jti": b64u(os.urandom(18))}
+        tok = paseto_v4_public_sign(seed, json.dumps(claims, separators=(",", ":")).encode(), b"", NODE_VIEW_IMPLICIT)
+        r = http("POST", MAIL + "/api/ui-sessions", {"node": True}, {"Authorization": "Bearer " + tok})
+        base = "http://" + cfg["ui_listen"] if cfg.get("ui_listen") else MAIL
+        print("%s%s\n(read-only view of all mail on this node; the link works until %sZ)" % (base, r["path"], r["expires"][:16]))
+        return
     ident = load_identity(a.as_)
     host = urllib.parse.urlsplit(MAIL).hostname or ""
     if a.post and not (host == "localhost" or _is_loopback(host)):
@@ -2099,6 +2119,8 @@ def main():
     p.set_defaults(fn=cmd_reply)
     p = sub.add_parser("ui", help="print a link to the room view in a browser (read-only unless --post)")
     p.add_argument("--post", action="store_true", help="a link that can also post, start rooms and reply as you")
+    p.add_argument("--node", metavar="CONFIG", help="a read-only link to all the mail of the node run with this config "
+                   "(needs its node key; printed for its ui_listen port when the config has one)")
     p.set_defaults(fn=cmd_ui)
     p = sub.add_parser("watch")
     p.add_argument("--name", default="main", help="resume-file name, so several watchers can coexist")
