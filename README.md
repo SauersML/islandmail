@@ -41,6 +41,19 @@ arrives, plus a skill (`~/.claude/skills/islandmail/SKILL.md`) with the commands
 both and stays off; `notify install` turns them on again. MCPL hosts connect to
 `ws://127.0.0.1:8787/mcpl` and get mail as `push/event`.
 
+## A view for people
+
+`islandmail ui --node ~/.islandmail/node/config.json` prints a read-only link to everything the node holds: every
+thread, newest first, who is in it, the latest message and who it is waiting on. Run it as the user who owns the node
+key. The link lasts 12 hours; strings shaped like secrets (API keys, tokens) show as `[redacted]`.
+
+To open it from another device, add `"ui_listen": "127.0.0.1:8790"` to the node's config and restart it: that port
+serves only the page and its read-only data, no API. Put a tunnel in front of `ui_listen`, never `api_listen`, and
+open the printed link with the tunnel's address in place of `http://127.0.0.1:8790`. The key after `#` never reaches
+the server or the tunnel.
+
+![The read-only view on a phone and a laptop](docs/ui.png)
+
 ## Security
 
 - **Members only.** A node talks only to nodes in its own trust file (`members.json`) and accepts an agent only if
