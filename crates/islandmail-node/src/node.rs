@@ -55,6 +55,20 @@ pub struct Caller {
     pub exp_ms: i64,
 }
 
+/// The key of a node view's Caller (`islandmail.py ui --node`): no agent key looks like it.
+const NODE_VIEW: &str = "node";
+
+impl Caller {
+    /// A read-only viewer of every row this node can read, which never posts (only /ui sessions hold one).
+    pub fn node_view(exp_ms: i64) -> Caller {
+        Caller { key: NODE_VIEW.into(), name: NODE_VIEW.into(), sub: NODE_VIEW.into(), exp_ms }
+    }
+
+    pub fn is_node_view(&self) -> bool {
+        self.key == NODE_VIEW
+    }
+}
+
 pub struct Posted {
     pub row: Row,
     pub reaches: Vec<String>,
@@ -319,6 +333,17 @@ impl Node {
         self.note_auth(&c.name);
         self.touch(&c.name, &c.sub);
         Ok(Caller { key: c.key, name: c.name, sub: c.sub, exp_ms: c.exp_ms })
+    }
+
+    /// A node view token (`islandmail.py ui --node`), signed with this node's own key: single use, like agent tokens.
+    pub fn verify_node(&self, token: &str) -> Result<Caller, ApiError> {
+        let now = now_millis();
+        let c = islandmail_core::agent_token::verify_node(token, &self.seed.public(), now)
+            .map_err(|r| ApiError::new(401, format!("token refused: {r}")))?;
+        if !self.store.use_token(NODE_VIEW, &c.jti, c.exp_ms, now)? {
+            return Err(ApiError::new(401, "token refused: already used"));
+        }
+        Ok(Caller::node_view(c.exp_ms))
     }
 
     pub fn active(&self, who: &Caller) -> bool {
@@ -1437,7 +1462,7 @@ impl Node {
     pub fn room_view(&self, who: &Caller, room: &str) -> Result<Value, ApiError> {
         let info = self.room_info(who, room, &self.store.room_senders(room)?)?;
         let me = norm(&who.name);
-        let known = info["member"] == true || info["former"].as_array().is_some_and(|f| f.iter().any(|n| n.as_str() == Some(me.as_str())));
+        let known = who.is_node_view() || info["member"] == true || info["former"].as_array().is_some_and(|f| f.iter().any(|n| n.as_str() == Some(me.as_str())));
         if (info["kind"] != "open" && !known) || info["created"] == false {
             return Err(ApiError::new(404, self.room_absent(&who.name, room)));
         }
@@ -1484,7 +1509,9 @@ impl Node {
             for k in ["n", "unread", "unread_mentions"] {
                 info[k] = r[k].clone();
             }
-            info["last"] = json!({ "id": r["id"], "seq": r["seq"], "ts": r["ts"], "from": r["sender"], "snippet": r["snippet"], "kind": r["last_kind"] });
+            let mentions: Vec<&str> = r["mentions"].as_str().unwrap_or("").split(',').filter(|m| !m.is_empty()).collect();
+            info["last"] = json!({ "id": r["id"], "seq": r["seq"], "ts": r["ts"], "from": r["sender"], "snippet": r["snippet"], "kind": r["last_kind"],
+                                   "to": r["to"], "mentions": mentions });
             out.push(info);
         }
         Ok(out)
@@ -1565,12 +1592,12 @@ pub fn format_message(r: &Row, max_text: usize, base: &str, host: &str) -> Strin
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use islandmail_core::keys::fmt_key;
     use islandmail_core::{Member, NodeEntry};
 
-    fn setup() -> (Node, Seed, Seed, MemberList, mpsc::Receiver<Envelope>) {
+    pub(crate) fn setup() -> (Node, Seed, Seed, MemberList, mpsc::Receiver<Envelope>) {
         let (node_a, node_b, alice) = (Seed::generate(), Seed::generate(), Seed::generate());
         let list = MemberList {
             v: 1,

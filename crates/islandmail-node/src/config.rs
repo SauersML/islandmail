@@ -30,9 +30,14 @@ pub struct Config {
     /// Seconds between anti-entropy rounds with every peer.
     #[serde(default = "default_sync")]
     pub sync_secs: u64,
+    /// Optional loopback address (e.g. "127.0.0.1:8790") serving only the read-only /ui page and its GET data routes,
+    /// never /api: the one port to put a tunnel in front of.
+    #[serde(default)]
+    pub ui_listen: Option<String>,
 }
 
-const KEYS: [&str; 8] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir", "sync_secs"];
+const KEYS: [&str; 9] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
+                         "sync_secs", "ui_listen"];
 
 fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
     #[derive(Deserialize)]
