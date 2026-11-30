@@ -2181,8 +2181,14 @@ pub(crate) mod tests {
         let (mac, pod, ops, bob) = sealed_net();
         let p = mac.post(&bob, &json!({"to": "dana", "thread": "secret-plans", "mode": "private", "text": "the quiet words"})).unwrap();
         let raw = mac.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap()[0].clone();
+        // The random fields (ciphertext, keys, signature) can spell a short word by chance: blank them first.
+        let mut shown: Value = serde_json::from_str(&raw).unwrap();
+        for k in ["id", "ciphertext", "epk", "keys", "node", "sig"] {
+            shown[k] = json!("");
+        }
+        let shown = shown.to_string();
         for leak in ["dana", "bob", "secret-plans", "quiet", "private", "\"to\"", "\"from\"", "thread", "attest"] {
-            assert!(!raw.contains(leak), "the wire form shows {leak}");
+            assert!(!shown.contains(leak), "the wire form shows {leak}");
         }
         let env: Envelope = serde_json::from_str(&raw).unwrap();
         assert_eq!(pod.ingest(env.clone()).unwrap().unwrap().text.as_deref(), Some("the quiet words"), "dana's home reads it");

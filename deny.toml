@@ -7,6 +7,8 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-app
 [advisories]
 # Unmaintained transitive crates are reported by cargo audit (.cargo/audit.toml lists the reviewed ones).
 unmaintained = "workspace"
+# curve25519-dalek 4.x has no fixed release; its AVX-512 backend is built only on nightly (.cargo/audit.toml).
+ignore = [{ id = "RUSTSEC-2026-0620", reason = "AVX-512 backend of curve25519-dalek 4.x needs nightly; stable builds" }]
 
 [licenses]
 confidence-threshold = 0.9
