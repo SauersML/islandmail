@@ -7,6 +7,7 @@ Node A holds t.alice, node B holds t.bob. Alice's private mail to bob gets a del
 read receipt when bob reads it; `islandmail sent` shows both. With B down, A tells alice after undelivered_minutes (1).
 """
 import argparse
+import hashlib
 import json
 import os
 import socket
@@ -89,6 +90,17 @@ def main():
         req("GET", pb, "/api/messages?to_me=1", token("B", "bob"))
         time.sleep(4)
         check("a plain listing (a poller, no seen=1) is not a read", not receipts()[0]["read"])
+        # read --peek (a cron forwarding notices): no read receipt, and watch's place stays where it was.
+        cursor = os.path.join(work, "idsB", "watch-%s-t.bob-main.last" % hashlib.sha256(pub["nodeB"].encode()).hexdigest())
+        with open(cursor, "w") as f:
+            f.write("1")
+        rc, out = im(pb, "bob", "read", "--to-me", "--peek", "--json")
+        check("read --peek lists the mail", rc == 0 and mid in out, out[:300])
+        time.sleep(4)
+        check("read --peek sends no read receipt", not receipts()[0]["read"])
+        check("read --peek leaves watch's place", open(cursor).read() == "1")
+        rc, out = im(pb, "bob", "read", "--to-me", "--json")
+        check("a plain read moves it (the same cursor file)", rc == 0 and open(cursor).read().strip() not in ("", "1"), open(cursor).read())
         st, _ = req("GET", pb, "/api/messages/" + mid, token("B", "bob"))
         check("bob gets it on B", st == 200)
         got, dt = wait_for(lambda: receipts()[0].get("read"), timeout=30, every=0.5)
