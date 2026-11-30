@@ -1122,6 +1122,21 @@ impl Store {
     }
 
     /// When this store started sending receipts (ms): mail received before then gets none.
+    /// Agents of this node that send no receipts (`islandmail receipts off`), by normalized name.
+    pub fn receipts_off(&self) -> Result<HashSet<String>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT substr(k, 14) FROM settings WHERE k LIKE 'receipts_off:%' AND v = '1'")?;
+        let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_receipts_off(&self, agent: &str, off: bool) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v",
+                   params![format!("receipts_off:{}", norm(agent)), if off { "1" } else { "0" }])?;
+        Ok(())
+    }
+
     pub fn receipts_since(&self) -> Result<i64> {
         let db = self.db.lock().unwrap();
         let v: String = db.query_row("SELECT v FROM settings WHERE k = 'receipts_since'", [], |r| r.get(0))?;

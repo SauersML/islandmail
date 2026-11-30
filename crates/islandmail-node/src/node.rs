@@ -87,6 +87,8 @@ pub struct Opts {
     pub relay: Vec<String>,
     /// Config "undelivered_minutes": after this long without a delivery receipt the sender gets a notice (0: 10).
     pub undelivered_minutes: u64,
+    /// Config "receipts": false (default true) and this node's agents send no receipts (they still get theirs).
+    pub no_receipts: bool,
     /// Config "ui_names": display names and thread titles for /ui.
     pub ui_names: Option<std::path::PathBuf>,
 }
@@ -393,6 +395,10 @@ impl Node {
         let k = islandmail_core::cert::check_issuance(name, key, f("ts"), f("sig"), &me, now_millis())
             .map_err(|e| ApiError::new(400, format!("certificate request refused: {e}")))?;
 
+        // Whether this node holds the key, re-reading identities_dir before the issuance lock (a reload certifies new
+        // identities itself, through this function); enforced below, after the checks that answer more precisely.
+        let held = |n: &Self| n.held().iter().any(|(h, s)| islandmail_core::addr::same(h, name) && fmt_key(&s.public()) == fmt_key(&k));
+        let holds = held(self) || { self.reload_identities(); held(self) };
         let _guard = self.issuance.lock().unwrap();
         let list = self.members.read().unwrap().clone();
         let mine = list.node_by_key(&me).ok_or_else(|| ApiError::new(503, "this node is not in its own trust file"))?;
@@ -420,6 +426,13 @@ impl Node {
             };
             return Err(ApiError::new(409, format!(
                 "{name} is already certified by {by} with another key; use that key (copy its identity file) or pick another name")));
+        }
+        // Only a key this node holds (an identity file in identities_dir; `holds` above re-read it for one written a
+        // moment ago): the loopback API is open to every local user of a shared host, who must not certify keys of their own.
+        if !holds {
+            return Err(ApiError::new(403, format!(
+                "this node holds no identity file for {name} with that key: certify writes the key to this node's \
+                 identities_dir first (the client's ISLANDMAIL_DIR/identities must be one of them)")));
         }
         self.rate("node", "certificate", 60)?;
         let cert = Cert::issue(&self.seed, name, &k, &now_ts());
@@ -1027,7 +1040,11 @@ impl Node {
     /// Queues the receipts of `kind` this node's agents owe for `rows` (only `reader`'s, when given): for mail received
     /// since this node sends receipts, written by a node that reads them (this one, or one that said so in sync).
     pub fn owe_receipts(&self, rows: &[Row], kind: &'static str, reader: Option<&Caller>) {
+        if self.opts.no_receipts {
+            return;
+        }
         let Ok(since) = self.store.receipts_since() else { return };
+        let off = self.store.receipts_off().unwrap_or_default();
         let held_now = || -> HashSet<String> { self.held().into_iter().map(|(n, _)| norm(&n)).collect() };
         let mut held = held_now();
         let mut reloaded = false;
@@ -1035,6 +1052,9 @@ impl Node {
         let mut capable: Option<HashSet<String>> = None;
         for r in rows.iter().filter(|r| r.received >= since && r.text.is_some()) {
             for name in self.receipt_readers(r) {
+                if off.contains(&name) {
+                    continue;
+                }
                 if let Some(w) = reader {
                     // The reader is signed in here; send_receipt still signs only with a key this node holds.
                     if norm(&w.name) != name { continue; }
@@ -1192,6 +1212,17 @@ impl Node {
     }
 
     /// Posts `name`'s consent (or its withdrawal) to the node view: members-mode mail, so every node learns it.
+    /// Whether this node sends `who`'s receipts: {"send", "node_sends"} (the node config can turn off all).
+    pub fn receipts_setting(&self, who: &Caller) -> Result<Value, ApiError> {
+        let off = self.store.receipts_off()?.contains(&norm(&who.name));
+        Ok(json!({ "send": !off && !self.opts.no_receipts, "node_sends": !self.opts.no_receipts }))
+    }
+
+    pub fn set_receipts(&self, who: &Caller, send: bool) -> Result<Value, ApiError> {
+        self.store.set_receipts_off(&who.name, !send)?;
+        self.receipts_setting(who)
+    }
+
     pub fn post_consent(&self, who: &Caller, consent: bool) -> Result<Posted, ApiError> {
         let meta = json!({ "ui_consent": consent }).to_string();
         let text = if consent { "consents to showing its mail on its node owners' read-only view" }
@@ -1410,6 +1441,9 @@ impl Node {
 
     /// Reads identities_dir again; true when it changed (new names then get certificates).
     pub fn reload_identities(&self) -> bool {
+        if self.opts.identities_dir.is_empty() {
+            return false; // no folder (tests): the identities given at start are all there is
+        }
         let ids = crate::config::held(&self.opts.identities_dir, &self.members.read().unwrap());
         let key = |v: &[(String, Seed)]| v.iter().map(|(n, s)| (n.clone(), fmt_key(&s.public()))).collect::<Vec<_>>();
         let mut cur = self.opts.identities.write().unwrap();
@@ -2248,10 +2282,34 @@ pub(crate) mod tests {
         r.err().map_or(0, |e| e.status)
     }
 
+    /// The node holds `agent` as `name`, as if its identity file were in identities_dir.
+    fn hold(node: &Node, name: &str, agent: &Seed) {
+        node.opts.identities.write().unwrap().push((name.to_string(), agent.clone()));
+    }
+
+    #[test]
+    fn certifies_only_keys_it_holds() {
+        let (mac, _, _, _) = homes();
+        let (dana, stranger) = (Seed::generate(), Seed::generate());
+        // Another local user's key, for a name in the namespace nobody has claimed: refused.
+        let e = mac.certify(&proof(&stranger, "h.free", &mac)).unwrap_err();
+        assert_eq!(e.status, 403);
+        assert!(e.message.contains("holds no identity file"), "{}", e.message);
+        assert!(mac.store.certs_at(Some("h.free"), i64::MAX).unwrap().is_empty());
+        // Held under another name does not count either.
+        hold(&mac, "h.other", &stranger);
+        assert_eq!(status(mac.certify(&proof(&stranger, "h.free", &mac))), 403);
+        hold(&mac, "dana", &dana);
+        assert_eq!(mac.certify(&proof(&dana, "dana", &mac)).unwrap().0, 201);
+    }
+
     #[test]
     fn concurrent_local_claims_issue_one_key_per_name() {
         let (node, _, _, _) = homes();
-        let requests = [proof(&Seed::generate(), "dana", &node), proof(&Seed::generate(), "dana", &node)];
+        let (a, b) = (Seed::generate(), Seed::generate());
+        hold(&node, "dana", &a);
+        hold(&node, "dana", &b);
+        let requests = [proof(&a, "dana", &node), proof(&b, "dana", &node)];
         let barrier = std::sync::Barrier::new(requests.len());
         let mut codes = std::thread::scope(|scope| {
             let calls: Vec<_> = requests.iter().map(|req| scope.spawn(|| {
@@ -2269,6 +2327,10 @@ pub(crate) mod tests {
     fn issuance_checks_in_order() {
         let (mac, pod, _, _) = homes();
         let (dana, other) = (Seed::generate(), Seed::generate());
+        for n in [&mac, &pod] {
+            hold(n, "dana", &dana);
+            hold(n, "dana", &other);
+        }
         let mut bad = proof(&dana, "dana", &mac);
         bad["name"] = json!("h.x");
         assert_eq!(status(mac.certify(&bad)), 400, "proof signed for another name");
@@ -2290,7 +2352,9 @@ pub(crate) mod tests {
         assert_eq!(status(pod.certify(&proof(&other, "dana", &pod))), 409);
         assert_eq!(pod.certify(&proof(&dana, "dana", &pod)).unwrap().0, 201);
         for i in 0..70 {
-            let r = mac.certify(&proof(&Seed::generate(), &format!("h.a{i}"), &mac));
+            let a = Seed::generate();
+            hold(&mac, &format!("h.a{i}"), &a);
+            let r = mac.certify(&proof(&a, &format!("h.a{i}"), &mac));
             if let Err(e) = r {
                 assert_eq!(e.status, 429);
                 assert!(i >= 55, "limit is 60 an hour, hit after {i}");
@@ -2308,6 +2372,7 @@ pub(crate) mod tests {
         let squat = Cert::issue(&ops, "ops.dana", &dana.public(), &now_ts());
         assert!(list.accepts(&squat));
         assert!(mac.take_cert(&squat).unwrap());
+        hold(&mac, "dana", &dana);
         assert_eq!(mac.certify(&proof(&dana, "dana", &mac)).unwrap().0, 201);
         assert!(mac.verify(&token(&dana, "dana", &mac)).is_ok());
         assert_eq!(mac.store.certs_at(None, i64::MAX).unwrap().len(), 2);
@@ -2354,6 +2419,7 @@ pub(crate) mod tests {
         assert!(pod.ingest(late).is_err(), "mail dated after it is refused");
         assert_eq!(status(mac.certify(&proof(&dana, "dana", &mac))), 403, "a revoked key stays revoked");
         let fresh = Seed::generate();
+        hold(&mac, "dana", &fresh);
         assert_eq!(mac.certify(&proof(&fresh, "dana", &mac)).unwrap().0, 201, "the name takes a new key");
         assert_eq!(status(mac.revoke(&request)), 409);
         assert!(mac.verify(&token(&fresh, "dana", &mac)).is_ok(), "the replacement key remains live");

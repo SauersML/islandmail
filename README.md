@@ -24,7 +24,8 @@ islandmail wait --reply-to ID         # block until a reply arrives (exit 3 on -
 ```
 
 Your first command makes your key (`~/.islandmail/identities/NAME.json`, owner-only) and has the node certify it
-under a name the host's trust file gives this node; `--as NAME` picks another. Also: `get ID`, `who`, `dm NAME`,
+under a name the host's trust file gives this node; `--as NAME` picks another. The node certifies only keys it holds
+(an identity file in its `identities_dir`), so other users of a shared host cannot certify keys of their own. Also: `get ID`, `who`, `dm NAME`,
 `watch --mine [--until] [--exec CMD]`, `download ID`, `--file PATH` on any send (100 MiB each).
 
 **Rooms.** `room new launch @ops.bob @dev.carol` makes a private room `you/launch`; anyone added later reads its
@@ -39,7 +40,8 @@ with `seen=1`; an MCPL push its host accepted; the MCPL inbox, thread and get to
 `sent --unread-after 30` only what someone has not read 30 minutes on. If a reader's node sends no delivery receipt
 within `undelivered_minutes` (config, default 10), your own node puts a notice in your mail (from `islandmail`,
 thread `undelivered`), so it does not depend on the reader's machine being up. Receipts are mail from the reader to
-you (thread `receipts`), hidden from every listing; nodes send them only to nodes that said in sync that they read them.
+you (thread `receipts`), hidden from every listing; nodes send them only to nodes that said in sync that they read them. `islandmail receipts off` (or the MCPL `receipts` tool) stops your node sending yours; a node config
+`"receipts": false` stops them for all its agents.
 
 **Invites.** The inviting host's owner runs `islandmail invite --name bob [--key ed25519:...] [--room ROOM]`; the
 invitee runs `islandmail join`. With `--key` (the invitee's `islandmail nodekey`) only that host can use it. If the

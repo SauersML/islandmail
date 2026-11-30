@@ -74,7 +74,9 @@ def main():
 
     nodes = {}
     for h in hosts:
-        nodes[h] = Node(bin_, work, h, {"data_dir": os.path.join(work, "data-" + h), "identities_dir": os.path.join(work, "client-" + h, "identities"),
+        # The pod also reads the concurrent-first-commands client's folder: a node certifies only keys it holds.
+        ids = [os.path.join(work, "client-" + h, "identities")] + ([os.path.join(work, "concurrent-client", "identities")] if h == "pod" else [])
+        nodes[h] = Node(bin_, work, h, {"data_dir": os.path.join(work, "data-" + h), "identities_dir": ids,
                   "api_listen": "127.0.0.1:%d" % api[h],
                                         "iroh_port": udp[h], "node_key_file": k(h), "members_file": trust(h), "sync_secs": 3})
 

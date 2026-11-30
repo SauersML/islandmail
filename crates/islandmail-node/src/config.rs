@@ -42,10 +42,12 @@ pub struct Config {
     /// delivery receipt (default 10).
     #[serde(default = "default_undelivered")]
     pub undelivered_minutes: u64,
+    #[serde(default = "default_true")]
+    pub receipts: bool,
 }
 
-const KEYS: [&str; 11] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
-                          "sync_secs", "ui_listen", "ui_names", "undelivered_minutes"];
+const KEYS: [&str; 12] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
+                          "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "receipts"];
 
 fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
     #[derive(Deserialize)]
@@ -60,6 +62,10 @@ fn default_api() -> String {
 
 fn default_sync() -> u64 {
     30
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_undelivered() -> u64 {

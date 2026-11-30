@@ -66,6 +66,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/room-ops", axum::routing::post(room_ops))
         .route("/api/room-read", axum::routing::post(room_read))
         .route("/api/ui-consent", get(ui_consents).post(ui_consent))
+        .route("/api/receipts", get(receipts_setting).post(set_receipts))
         .route("/api/ui-sessions", axum::routing::post(ui_session))
         .route("/ui", get(crate::ui::page))
         .route("/ui/api/me", get(crate::ui::me))
@@ -520,6 +521,21 @@ async fn ui_consent(State(s): State<AppState>, who: Caller, body: Bytes) -> Resu
     let consent = v["consent"].as_bool().ok_or_else(|| ApiError::new(400, "consent must be true or false"))?;
     blocking(&s.node, move |n| n.post_consent(&who, consent)).await?;
     Ok(json_resp(json!({ "ok": true, "consent": consent }), 200))
+}
+
+/// POST /api/receipts {"send": true|false}: whether this node sends the caller's receipts (delivered, read) to the
+/// senders of its mail. A setting of this node only; the node config's "receipts": false turns them off for all.
+async fn set_receipts(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
+    let v = parse_json(&body)?;
+    let send = v["send"].as_bool().ok_or_else(|| ApiError::new(400, "send must be true or false"))?;
+    let out = blocking(&s.node, move |n| n.set_receipts(&who, send)).await?;
+    Ok(json_resp(out, 200))
+}
+
+/// GET /api/receipts: whether this node sends the caller's receipts.
+async fn receipts_setting(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError> {
+    let out = blocking(&s.node, move |n| n.receipts_setting(&who)).await?;
+    Ok(json_resp(out, 200))
 }
 
 /// GET /api/ui-consent: every name that consented or withdrew, as this node knows it, and the agents it holds.

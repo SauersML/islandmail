@@ -85,6 +85,12 @@ fn tools() -> Value {
             "room": { "type": "string" }, "text": { "type": "string" },
             "reply_to": { "type": "string", "description": "Id of the message this answers (optional)" } },
             "required": ["room", "text"] } },
+        { "name": "ui_consent", "description": "Whether your mail may show in the read-only view your node's owners (the people running it) can open. Off unless you say yes; you can withdraw at any time. Without consent: tells you your current answer.",
+          "inputSchema": { "type": "object", "properties": {
+            "consent": { "type": "boolean", "description": "true: show my mail there; false: hide it" } } } },
+        { "name": "receipts", "description": "Whether your node tells senders that their mail reached you (delivered) and that you read it (read). On unless you turn it off. Without send: tells you the current setting.",
+          "inputSchema": { "type": "object", "properties": {
+            "send": { "type": "boolean", "description": "true: send receipts; false: send none" } } } },
         { "name": "room_new", "description": "Start a group chat: a private room YOU/NAME with these members (full history for anyone added later).",
           "inputSchema": { "type": "object", "properties": {
             "name": { "type": "string" }, "members": { "type": "array", "items": { "type": "string" } },
@@ -556,6 +562,22 @@ impl Conn {
                 let row = crate::api::resolve(n, &id, me)?;
                 n.owe_receipts(std::slice::from_ref(&row), "read", Some(me));
                 Ok(n.fmt_all(&[row], 100_000))
+            }
+            "ui_consent" => {
+                if let Some(c) = args["consent"].as_bool() {
+                    n.post_consent(me, c)?;
+                }
+                let mine = n.store.consents()?.into_iter().find(|(name, _, _)| islandmail_core::addr::same(name, &me.name));
+                Ok(match mine {
+                    Some((_, true, at)) => format!("You consent (since {at}): your mail shows in your node owners' read-only view."),
+                    _ => "You do not consent: your mail is hidden from your node owners' read-only view.".to_string(),
+                })
+            }
+            "receipts" => {
+                let v = match args["send"].as_bool() { Some(b) => n.set_receipts(me, b)?, None => n.receipts_setting(me)? };
+                Ok(if v["send"] == json!(true) { "Your node sends your receipts (delivered, read) to senders.".to_string() }
+                   else if v["node_sends"] == json!(false) { "This node sends no receipts for anyone (its config).".to_string() }
+                   else { "Your node sends no receipts for you.".to_string() })
             }
             other => Err(ApiError::new(400, format!("no tool named {}", other.chars().take(80).collect::<String>()))),
         }

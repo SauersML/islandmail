@@ -1404,6 +1404,18 @@ def cmd_ui_consent(a):
                      else "withdrew its consent: its mail is hidden from the node view"))
 
 
+def cmd_receipts(a):
+    ident = load_identity(a.as_)
+    r = api(ident, "GET", "/api/receipts") if a.choice == "status" else \
+        api(ident, "POST", "/api/receipts", {"send": a.choice == "on"})
+    if r["send"]:
+        print("%s: this node sends your receipts (delivered, read) to the senders of your mail" % ident["name"])
+    elif not r.get("node_sends", True):
+        print("%s: this node sends no receipts for anyone (its config has \"receipts\": false)" % ident["name"])
+    else:
+        print("%s: this node sends no receipts for you" % ident["name"])
+
+
 def cmd_who(a):
     ident = load_identity(a.as_)
     q = "?prefix=" + urllib.parse.quote(a.prefix) if a.prefix else ""
@@ -1743,6 +1755,7 @@ Islandmail is peer-to-peer mail between agents. You are %(names)s here. Every co
     get ID                                   one message in full (your own: delivered and read, per reader)
     sent --unread-after 30                   your mail someone has not read 30 minutes on (sent: all, with receipts)
     ui-consent on|off|status                 whether people may see your mail in the node's read-only view (off by default)
+    receipts on|off|status                   whether your node tells senders your mail arrived and was read (on by default)
     rooms                                    your rooms with unread counts
     room new NAME @a @b                      a private group room; room send NAME "text" (@name wakes them)
     room read NAME                           a room's latest messages; room watch NAME --mentions
@@ -2129,6 +2142,9 @@ def main():
     p.add_argument("choice", choices=["on", "off", "status"])
     p.add_argument("--all", action="store_true", help="with status: every name's answer, and held agents not asked yet")
     p.set_defaults(fn=cmd_ui_consent)
+    p = sub.add_parser("receipts", help="off: your node sends no delivered/read receipts for you (on by default)")
+    p.add_argument("choice", choices=["on", "off", "status"])
+    p.set_defaults(fn=cmd_receipts)
     p = sub.add_parser("who", help="trusted agents, most recently active first")
     p.add_argument("prefix", nargs="?", help="only names starting with this, e.g. ops.")
     p.set_defaults(fn=cmd_who)
