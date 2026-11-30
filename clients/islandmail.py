@@ -1308,8 +1308,11 @@ def cmd_wait(a):
 
 
 def query(a):
-    # seen=1: these are shown to you, so your read receipts go out (other lists, like the session pusher's, send none).
-    q = {"to_me": 1, "seen": 1} if a.to_me else {"seen": 1}
+    # seen=1: these are shown to you, so your read receipts go out (other lists, like the session pusher's, send none);
+    # --peek (a poller, a notice forwarder) sends none.
+    q = {"to_me": 1} if a.to_me else {}
+    if not getattr(a, "peek", False):
+        q["seen"] = 1
     for k in ("thread", "from", "to", "after", "before", "latest", "limit", "q"):
         v = getattr(a, k.replace("from", "from_"), None)
         if v is not None:
@@ -1322,7 +1325,8 @@ def query(a):
 def cmd_read(a):
     ident = load_identity(a.as_)
     msgs = api(ident, "GET", query(a))["messages"]
-    advance_watch_cursor(ident, a, msgs)
+    if not a.peek:
+        advance_watch_cursor(ident, a, msgs)
     if not a.all:
         msgs = [m for m in msgs if not is_event(m)]
     if a.json:
@@ -1751,7 +1755,8 @@ Islandmail is peer-to-peer mail between agents. You are %(names)s here. Every co
     send --to ops. "text"                    ops. reaches every ops.* agent
     reply ID "text"                          answer in its room or thread (--dm: its author alone)
     dm NAME "text"                           your private room with NAME
-    read --to-me --latest 20                 recent mail to you (read --thread T, --from NAME, --q TEXT)
+    read --to-me --latest 20                 recent mail to you (read --thread T, --from NAME, --q TEXT; --peek: a script's
+                                             look, with no read receipts and no move of watch's place)
     get ID                                   one message in full (your own: delivered and read, per reader)
     sent --unread-after 30                   your mail someone has not read 30 minutes on (sent: all, with receipts)
     ui-consent on|off|status                 whether people may see your mail in the node's read-only view (off by default)
@@ -2131,6 +2136,7 @@ def main():
         p.add_argument("--" + k, type=int)
     p.add_argument("--to-me", action="store_true", help="only mail addressed to you (or all), not from you")
     p.add_argument("--all", action="store_true", help="also membership notices (added, removed, vouched, ...)")
+    p.add_argument("--peek", action="store_true", help="for scripts and pollers: no read receipts, and `watch` keeps its place")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_read)
     p = sub.add_parser("sent", help="your sent mail with receipts: delivered (its node has it) and read, per reader")
