@@ -119,6 +119,9 @@ pub struct Meta {
     /// A receipt: the recipient's signed word that message `of` reached its node or was shown to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<Receipt>,
+    /// The sender's consent (true) or its withdrawal (false) to show its mail on its node owners' read-only view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_consent: Option<bool>,
 }
 
 /// What a receipt says: `delivered` (the message reached the recipient's node) or `read` (it was shown to the
@@ -156,9 +159,10 @@ impl Meta {
             ensure!(r.kind == "delivered" || r.kind == "read", "a receipt is delivered or read");
             ensure!(crate::parse_ts(&r.at).is_some(), "a receipt has a time");
         }
-        ensure!(m.receipt.is_none() || (m.room.is_none() && m.event.is_none() && m.grant.is_empty()
-                                        && m.reply_to.is_none() && m.mentions.is_empty()),
-                "a receipt is a message of its own");
+        let special = usize::from(m.receipt.is_some()) + usize::from(m.ui_consent.is_some());
+        ensure!(special == 0 || (special == 1 && m.room.is_none() && m.event.is_none() && m.grant.is_empty()
+                                 && m.reply_to.is_none() && m.mentions.is_empty()),
+                "a receipt or a consent is a message of its own");
         ensure!(m.grant.len() <= MAX_GRANTS, "at most {MAX_GRANTS} key grants per message");
         for g in &m.grant {
             ensure!(crate::envelope::is_id(&g.env), "grant names an invalid envelope id");

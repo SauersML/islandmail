@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Receipts and undelivered notices on two nodes whose agents are certified (not pinned):
+"""Receipts, undelivered notices and node-view consent on two nodes whose agents are certified (not pinned):
 
   python3 tests/receipts.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
 
@@ -128,6 +128,20 @@ def main():
         check("the notice never went to B", not [m for m in req("GET", pb, "/api/messages?latest=100", token("B", "bob"))[1]["messages"]
                                                  if m["thread"] == "undelivered"])
 
+        # Consent to the node view: off until the agent says so, revocable.
+        rc, out = im(pa, "alice", "ui-consent", "status")
+        check("consent is off by default", rc == 0 and "does not consent" in out, out)
+        rc, out = im(pa, "alice", "ui-consent", "on")
+        check("ui-consent on", rc == 0 and "consents" in out, out)
+        rc, out = im(pa, "alice", "ui-consent", "status", "--all")
+        check("status shows it", rc == 0 and "consents since" in out, out)
+        got, dt = wait_for(lambda: [c for c in req("GET", pb, "/api/ui-consent", token("B", "bob"))[1]["consents"]
+                                    if c["name"] == "t.alice" and c["consent"]], timeout=30, every=1)
+        check("B learns alice's consent (members-mode mail)", got, "%.1fs" % dt)
+        rc, out = im(pa, "alice", "ui-consent", "off")
+        check("ui-consent off", rc == 0 and "withdrew" in out, out)
+        rc, out = im(pa, "alice", "ui-consent", "status")
+        check("withdrawn", rc == 0 and "does not consent" in out, out)
     finally:
         A.stop()
         B.stop()
