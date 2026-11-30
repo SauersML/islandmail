@@ -31,7 +31,7 @@ def main():
     ports = {"apiA": free_port(), "apiB": free_port(), "udpA": free_port(socket.SOCK_DGRAM), "udpB": free_port(socket.SOCK_DGRAM)}
     roster = {
         "v": 1, "network": run(bin_, "network-id"), "seq": 1, "members": [],
-        "nodes": [{"name": "A", "key": pub["nodeA"], "addrs": ["127.0.0.1:%d" % ports["udpA"]], "names": ["t.alice"]},
+        "nodes": [{"name": "A", "key": pub["nodeA"], "addrs": ["127.0.0.1:%d" % ports["udpA"]], "names": ["t.alice", "t.free"]},
                   {"name": "B", "key": pub["nodeB"], "addrs": ["127.0.0.1:%d" % ports["udpB"]], "names": ["t.bob"]}],
     }
     with open(os.path.join(work, "members.json"), "w") as f:
@@ -53,10 +53,10 @@ def main():
         ident = os.path.join(work, "ids" + ("A" if who == "alice" else "B"), "identities", names[who] + ".json")
         return run(bin_, "agent-token", ident, pub["node" + host])
 
-    def im(port, who, *args):
+    def im(port, who, *args, folder=None):
         env = dict(os.environ, ISLANDMAIL_URL="http://127.0.0.1:%d" % port,
-                   ISLANDMAIL_DIR=os.path.join(work, "idsA" if who == "alice" else "idsB"))
-        p = subprocess.run([sys.executable, a.islandmail, "--as", names[who], *args], capture_output=True, text=True,
+                   ISLANDMAIL_DIR=folder or os.path.join(work, "idsA" if who == "alice" else "idsB"))
+        p = subprocess.run([sys.executable, a.islandmail, "--as", names.get(who, who), *args], capture_output=True, text=True,
                            env=env, timeout=60)
         return p.returncode, (p.stdout + p.stderr).strip()
 
@@ -127,6 +127,30 @@ def main():
         check("late delivery still gets its receipt", got, "%.1fs" % dt)
         check("the notice never went to B", not [m for m in req("GET", pb, "/api/messages?latest=100", token("B", "bob"))[1]["messages"]
                                                  if m["thread"] == "undelivered"])
+
+        # Receipts off for one agent: bob's node sends none for him until he turns them on again.
+        rc, out = im(pb, "bob", "receipts", "off")
+        check("receipts off", rc == 0 and "sends no receipts for you" in out, out)
+        st, r = req("POST", pa, "/api/messages", token("A", "alice"), {"to": "t.bob", "thread": "r3", "text": "no receipts"})
+        quiet = r["message"]["id"]
+        got, _ = wait_for(lambda: req("GET", pb, "/api/messages/" + quiet, token("B", "bob"))[0] == 200 or None, timeout=30, every=1)
+        check("bob reads it", got)
+        time.sleep(8)
+        rs = req("GET", pa, "/api/messages/" + quiet, token("A", "alice"))[1]["message"]["receipts"]
+        check("no receipt for it while off", not [x for x in rs if x["delivered"] or x["read"]], rs)
+        rc, out = im(pb, "bob", "receipts", "on")
+        rc2, out2 = im(pb, "bob", "receipts", "status")
+        check("receipts on again", rc == 0 and rc2 == 0 and "sends your receipts" in out2, out2)
+
+        # Another local user of host A (a key in a folder the node does not read) cannot certify a free name.
+        stranger = os.path.join(work, "stranger")
+        rc, out = im(pa, "t.free", "whoami", folder=stranger)
+        check("a key the node does not hold is refused", rc != 0 and "403" in out and "holds no identity file" in out, out)
+        check("and its key file is dropped", not os.path.exists(os.path.join(stranger, "identities", "t.free.json")))
+        agents = req("GET", pa, "/api/agents", token("A", "alice"))[1]["agents"]
+        check("no certificate for t.free", not [x for x in agents if x["name"] == "t.free"], agents)
+        rc, out = im(pa, "t.free", "whoami", folder=os.path.join(work, "idsA"))
+        check("the same name in the node's identities_dir is certified at once", rc == 0 and "t.free" in out, out)
 
         # Consent to the node view: off until the agent says so, revocable.
         rc, out = im(pa, "alice", "ui-consent", "status")

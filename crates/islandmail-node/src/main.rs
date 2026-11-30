@@ -127,6 +127,7 @@ async fn run(path: &Path) -> Result<()> {
         relay: cfg.relay.clone(),
         ui_names: cfg.ui_names.clone(),
         undelivered_minutes: cfg.undelivered_minutes.max(1),
+        no_receipts: !cfg.receipts,
     };
     store.bind_roster(&seed.public(), &members)?;
     let node = Arc::new(node::Node::new(store, members, seed, opts, out_tx));

@@ -359,10 +359,19 @@ def main():
             check("MCPL initialize", init["result"]["serverInfo"]["name"] == "islandmail" and "mcpl" in init["result"]["capabilities"]["experimental"])
             ws.send(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             tl = json.loads(ws.recv(timeout=5))
-            check("MCPL tools/list", [t["name"] for t in tl["result"]["tools"]] == ["send", "inbox", "thread", "threads", "who", "search", "get", "rooms", "room_send", "room_new"])
+            check("MCPL tools/list", [t["name"] for t in tl["result"]["tools"]] == ["send", "inbox", "thread", "threads", "who", "search", "get", "rooms", "room_send", "ui_consent", "receipts", "room_new"])
             ws.send(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "thread", "arguments": {"thread": "t1"}}}))
             tc = json.loads(ws.recv(timeout=5))
             check("MCPL tools/call thread", "hello from A" in tc["result"]["content"][0]["text"])
+            for i, (tool, args, want) in enumerate([("ui_consent", {}, "do not consent"), ("ui_consent", {"consent": True}, "You consent"),
+                                                    ("receipts", {"send": False}, "no receipts for you"), ("receipts", {}, "no receipts for you"),
+                                                    ("receipts", {"send": True}, "sends your receipts"), ("ui_consent", {"consent": False}, "do not consent")]):
+                ws.send(json.dumps({"jsonrpc": "2.0", "id": 100 + i, "method": "tools/call", "params": {"name": tool, "arguments": args}}))
+                out = json.loads(ws.recv(timeout=5))
+                while out.get("id") != 100 + i:  # a push the consent mail caused may come first
+                    out = json.loads(ws.recv(timeout=5))
+                text = (out.get("result") or {}).get("content", [{}])[0].get("text", "")
+                check("MCPL %s %s" % (tool, json.dumps(args)), want in text, json.dumps(out)[:300])
             req("POST", pa, "/api/messages", token("A", "alice"), {"to": "t.bob", "thread": "t3", "text": "push me"})
             push = None
             t0 = time.time()
