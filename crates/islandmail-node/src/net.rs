@@ -424,7 +424,8 @@ impl Ctx {
         let network = node.members.read().unwrap().network.clone();
         let trust = call(&conn, &network, &Req::Certs).await?;
         if trust.receipts {
-            let _ = node.store.note_receipt_node(&islandmail_core::keys::fmt_key(peer.as_bytes()));
+            let (n, key) = (node.clone(), islandmail_core::keys::fmt_key(peer.as_bytes()));
+            tokio::task::spawn_blocking(move || n.receipt_node(&key)).await?;
         }
         if let Some(record) = &trust.encryption_key {
             // A stale announcement near a clock boundary must not interrupt mail or revocation sync.

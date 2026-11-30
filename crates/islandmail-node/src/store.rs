@@ -78,6 +78,8 @@ CREATE TABLE IF NOT EXISTS receipts (of TEXT NOT NULL, agent TEXT NOT NULL, node
   PRIMARY KEY (of, agent, node));
 CREATE TABLE IF NOT EXISTS receipts_sent (of TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (of, agent, kind));
 CREATE TABLE IF NOT EXISTS receipt_nodes (node TEXT PRIMARY KEY, seen INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS receipts_waiting (of TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, node TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (of, agent, kind));
+CREATE INDEX IF NOT EXISTS receipts_waiting_node ON receipts_waiting (node);
 CREATE TABLE IF NOT EXISTS alarms (env_id TEXT PRIMARY KEY, due INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS queue_missing_blobs AFTER INSERT ON messages WHEN NEW.blobs != '[]' BEGIN
@@ -1118,11 +1120,25 @@ impl Store {
         Ok(rows)
     }
 
-    /// A node that sends receipts (it said so in sync, or one arrived from it).
-    pub fn note_receipt_node(&self, node: &str) -> Result<()> {
+    /// A node that sends receipts (it said so in sync, or one arrived from it). Returns the receipts that waited for
+    /// it to say so (message, agent, kind), which are removed.
+    pub fn note_receipt_node(&self, node: &str) -> Result<Vec<(String, String, String)>> {
         let db = self.db.lock().unwrap();
         db.execute("INSERT INTO receipt_nodes (node, seen) VALUES (?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen",
                    params![node, islandmail_core::now_millis()])?;
+        let mut st = db.prepare("DELETE FROM receipts_waiting WHERE node = ? RETURNING of, agent, kind")?;
+        let rows = st.query_map([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// A receipt owed for mail from a node not yet known to read receipts: it waits (up to a week) for that node to
+    /// say so in sync.
+    pub fn wait_receipt(&self, of: &str, agent: &str, kind: &str, node: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let now = islandmail_core::now_millis();
+        db.execute("DELETE FROM receipts_waiting WHERE since < ?", [now - 7 * 86_400_000])?;
+        db.execute("INSERT OR IGNORE INTO receipts_waiting (of, agent, kind, node, since) VALUES (?, ?, ?, ?, ?)",
+                   params![of, norm(agent), kind, node, now])?;
         Ok(())
     }
 

@@ -1028,23 +1028,45 @@ impl Node {
     /// since this node sends receipts, written by a node that reads them (this one, or one that said so in sync).
     pub fn owe_receipts(&self, rows: &[Row], kind: &'static str, reader: Option<&Caller>) {
         let Ok(since) = self.store.receipts_since() else { return };
-        let held: HashSet<String> = self.held().into_iter().map(|(n, _)| norm(&n)).collect();
+        let held_now = || -> HashSet<String> { self.held().into_iter().map(|(n, _)| norm(&n)).collect() };
+        let mut held = held_now();
+        let mut reloaded = false;
         let me = fmt_key(&self.seed.public());
         let mut capable: Option<HashSet<String>> = None;
         for r in rows.iter().filter(|r| r.received >= since && r.text.is_some()) {
             for name in self.receipt_readers(r) {
-                if !held.contains(&name) || reader.is_some_and(|w| norm(&w.name) != name) {
-                    continue;
+                if let Some(w) = reader {
+                    // The reader is signed in here; send_receipt still signs only with a key this node holds.
+                    if norm(&w.name) != name { continue; }
+                } else if !held.contains(&name) {
+                    // An identity file written a moment ago (the agent's first command) is read now.
+                    if reloaded { continue; }
+                    reloaded = true;
+                    self.reload_identities();
+                    held = held_now();
+                    if !held.contains(&name) { continue; }
                 }
                 let nodes = capable.get_or_insert_with(|| self.store.receipt_nodes().unwrap_or_default());
-                if r.writer != me && !nodes.contains(&r.writer) {
-                    continue;
+                let kinds: &[&'static str] = if kind == "read" { &["delivered", "read"] } else { &[kind] };
+                for k in kinds {
+                    if r.writer == me || nodes.contains(&r.writer) {
+                        let _ = self.receipt_tx.send((r.env_id.clone(), name.clone(), k));
+                    } else if let Err(e) = self.store.wait_receipt(&r.env_id, &name, k, &r.writer) {
+                        tracing::warn!("receipt {}: {e:#}", islandmail_core::short_id(&r.env_id));
+                    }
                 }
-                if kind == "read" {
-                    let _ = self.receipt_tx.send((r.env_id.clone(), name.clone(), "delivered"));
-                }
-                let _ = self.receipt_tx.send((r.env_id.clone(), name, kind));
             }
+        }
+    }
+
+    /// `node` said in sync that it reads receipts: the receipts that waited for that are sent now.
+    pub fn receipt_node(&self, node: &str) {
+        match self.store.note_receipt_node(node) {
+            Ok(waiting) => for (of, agent, kind) in waiting {
+                let kind = if kind == "read" { "read" } else { "delivered" };
+                let _ = self.receipt_tx.send((of, agent, kind));
+            },
+            Err(e) => tracing::warn!("receipts: {e:#}"),
         }
     }
 
@@ -1062,8 +1084,8 @@ impl Node {
         let at = now_ts();
         let meta = json!({ "receipt": { "of": of, "kind": kind, "at": at } }).to_string();
         let what = if kind == "read" { "was read by" } else { "reached the node of" };
-        let text = format!("{kind} receipt: your message {} (thread \"{}\") {what} {} at {}Z",
-                           islandmail_core::short_id(of), orig.thread, who.name, &at[..16]);
+        // Short and of a fixed shape (no thread name), so a receipt stays in the smallest padding bucket.
+        let text = format!("{kind} receipt: your message {} {what} {} at {}Z", islandmail_core::short_id(of), who.name, &at[..16]);
         let body = json!({ "to": orig.sender, "thread": RECEIPTS_THREAD, "mode": "private", "text": text, "meta": meta });
         if let Err(e) = self.post(&who, &body) {
             self.store.unclaim_receipt(of, name, kind)?;
@@ -1081,6 +1103,7 @@ impl Node {
                 if let Err(e) = self.store.record_receipt(&rc.of, &row.sender, writer, &rc.kind, &rc.at) {
                     tracing::warn!("receipt {}: {e:#}", islandmail_core::short_id(&row.env_id));
                 }
+                self.receipt_node(writer);
             }
         }
     }
