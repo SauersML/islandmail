@@ -27,6 +27,17 @@ def padded(n):
     return n in BUCKETS or (n > BUCKETS[-1] and n % (64 << 10) == 0)
 
 
+def strip_random(v):
+    # The envelope with every long base64-looking string blanked.
+    if isinstance(v, dict):
+        return {k: strip_random(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [strip_random(x) for x in v]
+    if isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_\-+/=:.]{16,}", v):
+        return ""
+    return v
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
@@ -92,7 +103,9 @@ def main():
         check("c keeps the private mail and its two receipts as sealed rows", len(sealed) == 3, str([r[:5] for r in rows("c")]))
         for sender, recipient, thread, _, text, env in sealed:
             check("the sealed row has no sender, recipient, thread or text", (sender, recipient, thread, text) == ("", "", "", None))
-            leaks = [w for w in ("alice", "bob", "merger", "quiet", "private", "receipt", '"to"', '"from"', '"thread"') if w in env]
+            # Field names and plain strings only: base64 (ciphertext, keys, signatures) spells "bob" now and then.
+            plain = json.dumps(strip_random(json.loads(env)))
+            leaks = [w for w in ("alice", "bob", "merger", "quiet", "private", "receipt", '"to"', '"from"', '"thread"') if w in plain]
             check("the stored envelope names none of them", not leaks, str(leaks))
             e = json.loads(env)
             ct = base64.urlsafe_b64decode(e["ciphertext"] + "=" * (-len(e["ciphertext"]) % 4))
