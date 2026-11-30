@@ -450,14 +450,16 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
 
 /// Messages as clients see them; a reply carries a short quote of the message it answers, when the viewer can see it.
 pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> Vec<Value> {
+    let since = node.store.receipts_since().unwrap_or(i64::MAX);
     rows.iter().map(|r| {
         let mut m = r.to_message();
         // The node that wrote and signed the envelope, by this host's name for it.
         m["host"] = json!(node.host_name(&r.writer));
         m["node"] = json!(r.writer);
-        // The sender's own mail: who has it (delivered) and who has seen it (read), per reader.
+        // The sender's own mail: who has it (delivered) and who has seen it (read), per reader. Mail this node stored
+        // before it sent receipts has none (not "not delivered yet").
         if !who.is_node_view() && r.sender_sub == who.sub && islandmail_core::addr::same(&r.sender, &who.name)
-            && !node.receipt_readers(r).is_empty() {
+            && r.received >= since && !node.receipt_readers(r).is_empty() {
             m["receipts"] = node.receipts_json(r);
         }
         if let Some(q) = r.reply_to.as_deref().and_then(|e| node.store.by_env(e, who).ok().flatten()) {
