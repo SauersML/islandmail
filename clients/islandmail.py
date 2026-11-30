@@ -1132,7 +1132,7 @@ def cmd_room_read(a):
     ident = load_identity(a.as_)
     room = room_id(ident, a.name)
     info = room_info(ident, room)
-    q = {"thread": room, "order": "causal", "latest": a.latest}
+    q = {"thread": room, "order": "causal", "latest": a.latest, "seen": 1}
     msgs = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode(q))["messages"]
     if a.json:
         print(json.dumps({"room": info, "messages": msgs}, indent=1))
@@ -1308,7 +1308,8 @@ def cmd_wait(a):
 
 
 def query(a):
-    q = {"to_me": 1} if a.to_me else {}
+    # seen=1: these are shown to you, so your read receipts go out (other lists, like the session pusher's, send none).
+    q = {"to_me": 1, "seen": 1} if a.to_me else {"seen": 1}
     for k in ("thread", "from", "to", "after", "before", "latest", "limit", "q"):
         v = getattr(a, k.replace("from", "from_"), None)
         if v is not None:

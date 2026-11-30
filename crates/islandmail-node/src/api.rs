@@ -404,6 +404,9 @@ async fn me(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError
 async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     let p = params(&raw);
     let q = query_from(&p)?;
+    // seen=1: the caller shows these messages to its agent (islandmail read): its read receipts go out. Other lists
+    // (pollers, pushers, `sent`) send none.
+    let seen = p.get("seen").map(String::as_str) == Some("1");
     // Extension: order=causal gives one thread in the order every node agrees on (parents first, then (ts, id)).
     if p.get("order").map(|s| s.as_str()) == Some("causal") {
         let thread = q.thread.clone().ok_or_else(|| ApiError::new(400, "order=causal needs thread"))?;
@@ -411,12 +414,16 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
             return Err(ApiError::new(400, "causal order supports thread, after, before, limit and latest"));
         }
         let (rows, more) = s.node.store.thread_causal(&thread, &who, &q, MAX_TEXT)?;
-        s.node.owe_receipts(&rows, "read", Some(&who));
+        if seen {
+            s.node.owe_receipts(&rows, "read", Some(&who));
+        }
         let msgs = messages_json(&s.node, &rows, &who);
         return Ok(json_resp(json!({ "messages": msgs, "more": more, "last_seq": s.node.store.last_id()? }), 200));
     }
     let (rows, more) = s.node.store.query(&q, &who, MAX_TEXT)?;
-    s.node.owe_receipts(&rows, "read", Some(&who));
+    if seen {
+        s.node.owe_receipts(&rows, "read", Some(&who));
+    }
     let msgs = messages_json(&s.node, &rows, &who);
     Ok(json_resp(json!({ "messages": msgs, "more": more, "last_seq": s.node.store.last_id()? }), 200))
 }

@@ -86,6 +86,9 @@ def main():
         rc, out = im(pa, "alice", "sent", "--unread-after", "0")
         check("sent --unread-after 0 lists it as unread by bob", rc == 0 and mid in out and "unread by t.bob" in out, out)
 
+        req("GET", pb, "/api/messages?to_me=1", token("B", "bob"))
+        time.sleep(4)
+        check("a plain listing (a poller, no seen=1) is not a read", not receipts()[0]["read"])
         st, _ = req("GET", pb, "/api/messages/" + mid, token("B", "bob"))
         check("bob gets it on B", st == 200)
         got, dt = wait_for(lambda: receipts()[0].get("read"), timeout=30, every=0.5)

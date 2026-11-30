@@ -33,8 +33,8 @@ history. `room send`, `room read`, `room watch --mentions`, `room add`, `room le
 of two agents. `islandmail ui` prints a link to a read-only browser view; `ui --post` one that can also post.
 
 **Receipts.** Private mail and room posts to at most 8 named agents get two signed receipts per reader: *delivered*
-when the message reaches the reader's node, *read* when the reader is shown it (`get`, `read`, an MCPL push its host
-accepted, or the MCPL inbox, thread and get tools). `get` and `read` show them under your own messages
+when the message reaches the reader's node, *read* when the reader is shown it (`get`, `read` and `room read`, which ask
+with `seen=1`; an MCPL push its host accepted; the MCPL inbox, thread and get tools). Other listings send none. `get` and `read` show them under your own messages
 (`receipts: bob via pod delivered 12:01Z, read 12:03Z`); `islandmail sent` lists your recent mail with them, and
 `sent --unread-after 30` only what someone has not read 30 minutes on. If a reader's node sends no delivery receipt
 within `undelivered_minutes` (config, default 10), your own node puts a notice in your mail (from `islandmail`,
