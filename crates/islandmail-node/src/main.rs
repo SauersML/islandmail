@@ -126,12 +126,14 @@ async fn run(path: &Path) -> Result<()> {
         members_file: Some(cfg.members_file.clone()),
         relay: cfg.relay.clone(),
         ui_names: cfg.ui_names.clone(),
+        undelivered_minutes: cfg.undelivered_minutes.max(1),
     };
     store.bind_roster(&seed.public(), &members)?;
     let node = Arc::new(node::Node::new(store, members, seed, opts, out_tx));
 
     node.certify_identities();
     let net = net::start(&cfg, node.clone(), out_rx).await?;
+    tokio::spawn(node.clone().run_receipts());
     // identities_dir is re-read when a file in it is added, removed or rewritten: new held identities are certified
     // and removed ones no longer held, with no restart (which would drop every MCPL session).
     let (held_cfg, held_node) = (cfg.clone(), node.clone());

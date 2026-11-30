@@ -289,6 +289,10 @@ impl Conn {
             if self.node.store.advance_cursor(&self.who.key, m).is_err() {
                 return self.close(1011, "cannot save delivery cursor");
             }
+            // Accepted into the host's turn: the agent has it in front of it (a read receipt).
+            if let Ok(Some(row)) = self.node.store.row_by_id(m) {
+                self.node.owe_receipts(&[row], "read", Some(&self.who));
+            }
             self.pending = None;
             tracing::info!("mcpl {}: push of #{m} accepted", self.who.name);
             self.flush_backlog();
@@ -462,6 +466,7 @@ impl Conn {
                     return Ok("No mail for you there.".into());
                 }
                 let older = rows[0].id;
+                n.owe_receipts(&rows, "read", Some(me));
                 Ok(format!("{}\n\n(older: inbox with before={older})", self.node.fmt_all(&rows, 2000)))
             }
             "thread" => {
@@ -471,6 +476,7 @@ impl Conn {
                 if rows.is_empty() {
                     return Ok(format!("No thread named \"{}\".", thread.chars().take(80).collect::<String>()));
                 }
+                n.owe_receipts(&rows, "read", Some(me));
                 Ok(self.node.fmt_all(&rows, 2000))
             }
             "who" => {
@@ -547,7 +553,9 @@ impl Conn {
             }
             "get" => {
                 let id = args["id"].as_str().map(String::from).unwrap_or_else(|| args["id"].to_string());
-                Ok(n.fmt_all(&[crate::api::resolve(n, &id, me)?], 100_000))
+                let row = crate::api::resolve(n, &id, me)?;
+                n.owe_receipts(std::slice::from_ref(&row), "read", Some(me));
+                Ok(n.fmt_all(&[row], 100_000))
             }
             other => Err(ApiError::new(400, format!("no tool named {}", other.chars().take(80).collect::<String>()))),
         }

@@ -116,6 +116,19 @@ pub struct Meta {
     pub event: Option<Event>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grant: Vec<GrantItem>,
+    /// A receipt: the recipient's signed word that message `of` reached its node or was shown to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Receipt>,
+}
+
+/// What a receipt says: `delivered` (the message reached the recipient's node) or `read` (it was shown to the
+/// recipient: read or fetched by it, or pushed into its host's turn), and when.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Receipt {
+    pub of: String,
+    pub kind: String,
+    pub at: String,
 }
 
 impl Meta {
@@ -138,6 +151,14 @@ impl Meta {
         if let Some(r) = &m.reply_to {
             ensure!(crate::envelope::is_id(r), "reply_to must be an envelope id");
         }
+        if let Some(r) = &m.receipt {
+            ensure!(crate::envelope::is_id(&r.of), "a receipt names an envelope id");
+            ensure!(r.kind == "delivered" || r.kind == "read", "a receipt is delivered or read");
+            ensure!(crate::parse_ts(&r.at).is_some(), "a receipt has a time");
+        }
+        ensure!(m.receipt.is_none() || (m.room.is_none() && m.event.is_none() && m.grant.is_empty()
+                                        && m.reply_to.is_none() && m.mentions.is_empty()),
+                "a receipt is a message of its own");
         ensure!(m.grant.len() <= MAX_GRANTS, "at most {MAX_GRANTS} key grants per message");
         for g in &m.grant {
             ensure!(crate::envelope::is_id(&g.env), "grant names an invalid envelope id");

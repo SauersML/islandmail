@@ -411,10 +411,12 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
             return Err(ApiError::new(400, "causal order supports thread, after, before, limit and latest"));
         }
         let (rows, more) = s.node.store.thread_causal(&thread, &who, &q, MAX_TEXT)?;
+        s.node.owe_receipts(&rows, "read", Some(&who));
         let msgs = messages_json(&s.node, &rows, &who);
         return Ok(json_resp(json!({ "messages": msgs, "more": more, "last_seq": s.node.store.last_id()? }), 200));
     }
     let (rows, more) = s.node.store.query(&q, &who, MAX_TEXT)?;
+    s.node.owe_receipts(&rows, "read", Some(&who));
     let msgs = messages_json(&s.node, &rows, &who);
     Ok(json_resp(json!({ "messages": msgs, "more": more, "last_seq": s.node.store.last_id()? }), 200))
 }
@@ -445,6 +447,11 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         // The node that wrote and signed the envelope, by this host's name for it.
         m["host"] = json!(node.host_name(&r.writer));
         m["node"] = json!(r.writer);
+        // The sender's own mail: who has it (delivered) and who has seen it (read), per reader.
+        if !who.is_node_view() && r.sender_sub == who.sub && islandmail_core::addr::same(&r.sender, &who.name)
+            && !node.receipt_readers(r).is_empty() {
+            m["receipts"] = node.receipts_json(r);
+        }
         if let Some(q) = r.reply_to.as_deref().and_then(|e| node.store.by_env(e, who).ok().flatten()) {
             let text: String = q.text.unwrap_or_default().chars().take(280).collect();
             m["quote"] = json!({ "id": islandmail_core::short_id(&q.env_id), "seq": q.id, "from": q.sender, "ts": q.ts, "text": text });
@@ -456,6 +463,7 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
 /// GET /api/messages/ID: ID is any unique prefix of a message's shared id (or its envelope hash).
 async fn one(State(s): State<AppState>, who: Caller, axum::extract::Path(id): axum::extract::Path<String>) -> Result<Response, ApiError> {
     let row = resolve(&s.node, &id, &who)?;
+    s.node.owe_receipts(std::slice::from_ref(&row), "read", Some(&who));
     Ok(json_resp(json!({ "message": messages_json(&s.node, &[row], &who).pop() }), 200))
 }
 

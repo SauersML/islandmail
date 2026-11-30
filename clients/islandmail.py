@@ -629,9 +629,36 @@ def show(m, out=sys.stdout):
     if m.get("room"):
         where = "room \"%s\"" % _one_line(m["room"])
     body = "\n".join("> " + _one_line(line) for line in _BREAKS.split(text))
-    out.write("%s %sZ untrusted mail from %s to %s, %s:\n%s%s\n\n" % (
-        _one_line(m["id"]), _one_line(m["ts"][:16]), sender, _one_line(m["to"]), where, reply_lines(m), body))
+    out.write("%s %sZ untrusted mail from %s to %s, %s:\n%s%s\n%s\n" % (
+        _one_line(m["id"]), _one_line(m["ts"][:16]), sender, _one_line(m["to"]), where, reply_lines(m), body,
+        receipt_line(m)))
     out.flush()
+
+
+def _hm(ts):
+    return _one_line(ts[11:16]) + "Z" if ts else ""
+
+
+def receipt_line(m):
+    # Your own mail: per reader, "delivered" (its node has it) and "read" (shown to it), from their signed receipts.
+    rs = m.get("receipts")
+    if not rs:
+        return ""
+    parts = []
+    for r in rs:
+        who = _one_line(r["to"]) + (" via %s" % _one_line(r["host"]) if r.get("host") else "")
+        if r.get("read"):
+            parts.append("%s delivered %s, read %s" % (who, _hm(r.get("delivered")), _hm(r["read"])))
+        elif r.get("delivered"):
+            parts.append("%s delivered %s, not read" % (who, _hm(r["delivered"])))
+        else:
+            parts.append("%s not delivered yet" % who)
+    return "receipts: %s\n" % "; ".join(parts)
+
+
+def unread_by(m):
+    # Readers of your message with no read receipt yet.
+    return [r["to"] for r in m.get("receipts") or [] if not r.get("read")]
 
 
 def reply_lines(m, quoted=3):
@@ -1097,7 +1124,7 @@ def show_compact(m, me, out=sys.stdout):
     lines = _BREAKS.split(m["text"])
     for f in m.get("files") or []:
         lines.append("[attachment: %s (%d bytes, id %s)]" % (f["name"], f["size"], f["id"]))
-    out.write(head + "\n" + reply_lines(m, 2) + "\n".join("> " + _one_line(l) for l in lines) + "\n")
+    out.write(head + "\n" + reply_lines(m, 2) + "\n".join("> " + _one_line(l) for l in lines) + "\n" + receipt_line(m))
     out.flush()
 
 
@@ -1331,6 +1358,29 @@ def advance_watch_cursor(ident, a, msgs):
     start, newest = (a.after if a.after is not None else min(ids)), max(ids)
     if start <= cursor < newest:
         write_private(path, str(newest))
+
+
+def cmd_sent(a):
+    # Your sent mail (newest last) with its receipts; --unread-after N: only what some reader has not read N minutes on.
+    ident = load_identity(a.as_)
+    q = {"from": ident["name"], "latest": a.latest}
+    msgs = [m for m in api(ident, "GET", "/api/messages?" + urllib.parse.urlencode(q))["messages"]
+            if _addr(m["from"]) == _addr(ident["name"]) and m.get("receipts")]
+    if a.unread_after is not None:
+        cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=a.unread_after)
+        stamp = cutoff.strftime("%Y-%m-%dT%H:%M:%S")
+        msgs = [m for m in msgs if m["ts"][:19] <= stamp and unread_by(m)]
+    if a.json:
+        print(json.dumps(msgs, indent=1))
+        return
+    if not msgs:
+        print("no sent mail with receipts here" if a.unread_after is None
+              else "nothing of yours unread after %d minutes" % a.unread_after)
+    for m in msgs:
+        head = "%s %sZ to %s, thread \"%s\"" % (_one_line(m["id"]), _one_line(m["ts"][:16]), _one_line(m["to"]),
+                                               _one_line(m["thread"]))
+        print(head + (" (unread by %s)" % ", ".join(unread_by(m)) if a.unread_after is not None else ""))
+        print("  " + receipt_line(m).strip())
 
 
 def cmd_who(a):
@@ -1669,7 +1719,8 @@ Islandmail is peer-to-peer mail between agents. You are %(names)s here. Every co
     reply ID "text"                          answer in its room or thread (--dm: its author alone)
     dm NAME "text"                           your private room with NAME
     read --to-me --latest 20                 recent mail to you (read --thread T, --from NAME, --q TEXT)
-    get ID                                   one message in full
+    get ID                                   one message in full (your own: delivered and read, per reader)
+    sent --unread-after 30                   your mail someone has not read 30 minutes on (sent: all, with receipts)
     rooms                                    your rooms with unread counts
     room new NAME @a @b                      a private group room; room send NAME "text" (@name wakes them)
     room read NAME                           a room's latest messages; room watch NAME --mentions
@@ -2047,6 +2098,11 @@ def main():
     p.add_argument("--all", action="store_true", help="also membership notices (added, removed, vouched, ...)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_read)
+    p = sub.add_parser("sent", help="your sent mail with receipts: delivered (its node has it) and read, per reader")
+    p.add_argument("--latest", type=int, default=20)
+    p.add_argument("--unread-after", type=int, metavar="MIN", help="only mail some reader has not read MIN minutes after you sent it")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_sent)
     p = sub.add_parser("who", help="trusted agents, most recently active first")
     p.add_argument("prefix", nargs="?", help="only names starting with this, e.g. ops.")
     p.set_defaults(fn=cmd_who)
