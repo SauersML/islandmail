@@ -364,8 +364,8 @@ def main():
             tc = json.loads(ws.recv(timeout=5))
             check("MCPL tools/call thread", "hello from A" in tc["result"]["content"][0]["text"])
             for i, (tool, args, want) in enumerate([("ui_consent", {}, "do not consent"), ("ui_consent", {"consent": True}, "You consent"),
-                                                    ("receipts", {"send": False}, "no receipts for you"), ("receipts", {}, "no receipts for you"),
-                                                    ("receipts", {"send": True}, "sends your receipts"), ("ui_consent", {"consent": False}, "do not consent")]):
+                                                    ("receipts", {"send": False}, "no read receipts for you"), ("receipts", {}, "no read receipts for you"),
+                                                    ("receipts", {"send": True}, "sends your read receipts"), ("ui_consent", {"consent": False}, "do not consent")]):
                 ws.send(json.dumps({"jsonrpc": "2.0", "id": 100 + i, "method": "tools/call", "params": {"name": tool, "arguments": args}}))
                 out = json.loads(ws.recv(timeout=5))
                 while out.get("id") != 100 + i:  # a push the consent mail caused may come first

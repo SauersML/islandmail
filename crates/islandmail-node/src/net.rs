@@ -260,7 +260,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         }
         Req::Blob { id } => r.blob = node.store.get_blob(&id)?.map(|b| islandmail_core::b64u(&b)),
         Req::Certs => {
-            r.receipts = true;
+            r.receipts = !node.opts.no_receipts; // a node with receipts off counts as one that sends none
             r.encryption_key = node.current_encryption_key();
             (r.certs, r.revocations, r.more_trust) = node.store.sync_trust(None, crate::store::MAX_SYNC_CERTS)?;
         }

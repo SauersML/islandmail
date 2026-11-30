@@ -87,7 +87,8 @@ pub struct Opts {
     pub relay: Vec<String>,
     /// Config "undelivered_minutes": after this long without a delivery receipt the sender gets a notice (0: 10).
     pub undelivered_minutes: u64,
-    /// Config "receipts": false (default true) and this node's agents send no receipts (they still get theirs).
+    /// Config "receipts": false (default true): this node sends no receipts and tells peers so (they expect none from
+    /// it and send it none).
     pub no_receipts: bool,
     /// Config "ui_names": display names and thread titles for /ui.
     pub ui_names: Option<std::path::PathBuf>,
@@ -1052,9 +1053,9 @@ impl Node {
         let mut capable: Option<HashSet<String>> = None;
         for r in rows.iter().filter(|r| r.received >= since && r.text.is_some()) {
             for name in self.receipt_readers(r) {
-                if off.contains(&name) {
-                    continue;
-                }
+                // An agent with receipts off sends no read receipts; delivered ones still go out (a node fact, and
+                // without them its senders would get undelivered notices).
+                let read_off = off.contains(&name);
                 if let Some(w) = reader {
                     // The reader is signed in here; send_receipt still signs only with a key this node holds.
                     if norm(&w.name) != name { continue; }
@@ -1068,7 +1069,7 @@ impl Node {
                 }
                 let nodes = capable.get_or_insert_with(|| self.store.receipt_nodes().unwrap_or_default());
                 let kinds: &[&'static str] = if kind == "read" { &["delivered", "read"] } else { &[kind] };
-                for k in kinds {
+                for k in kinds.iter().filter(|k| !(read_off && **k == "read")) {
                     if r.writer == me || nodes.contains(&r.writer) {
                         let _ = self.receipt_tx.send((r.env_id.clone(), name.clone(), k));
                     } else if let Err(e) = self.store.wait_receipt(&r.env_id, &name, k, &r.writer) {
@@ -1133,16 +1134,31 @@ impl Node {
         }
     }
 
+    /// The home nodes of `name` that will send receipts for `r`: this node or one that said it sends receipts before
+    /// `r` was stored here (a node upgraded later never sends any for mail it took while it could not).
+    fn receipt_homes(&self, agents: &[Agent], firsts: &HashMap<String, i64>, r: &Row, name: &str) -> (Vec<String>, bool) {
+        let me = fmt_key(&self.seed.public());
+        let homes: Vec<String> = members::named(agents, name).flat_map(|a| a.homes.iter().map(fmt_key)).collect();
+        let sends = homes.iter().any(|h| *h == me || firsts.get(h).is_some_and(|f| *f <= r.received));
+        (homes, sends)
+    }
+
     /// The receipts of a message for its sender: one entry per reader (name, host, delivered, read), readers with
-    /// none yet included (null times).
+    /// none yet included (null times; "no_receipts": true when the reader's node does not send them for it).
     pub fn receipts_json(&self, r: &Row) -> Value {
         let readers = self.receipt_readers(r);
         let got = self.store.receipts_for(&r.env_id).unwrap_or_default();
         let mut out: Vec<Value> = got.iter().map(|(agent, node, delivered, read)| json!({
             "to": agent, "host": self.host_name(node), "delivered": delivered.clone().or_else(|| read.clone()), "read": read,
         })).collect();
-        out.extend(readers.iter().filter(|n| !got.iter().any(|g| g.0 == **n))
-            .map(|n| json!({ "to": n, "host": null, "delivered": null, "read": null })));
+        let missing: Vec<&String> = readers.iter().filter(|n| !got.iter().any(|g| g.0 == **n)).collect();
+        if !missing.is_empty() {
+            let (agents, firsts) = (self.agents(), self.store.receipt_nodes_first().unwrap_or_default());
+            out.extend(missing.into_iter().map(|n| {
+                let (_, sends) = self.receipt_homes(&agents, &firsts, r, n);
+                json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends })
+            }));
+        }
         Value::Array(out)
     }
 
@@ -1155,15 +1171,15 @@ impl Node {
             Err(e) => return tracing::warn!("alarms: {e:#}"),
         };
         let agents = self.agents();
-        let capable = self.store.receipt_nodes().unwrap_or_default();
+        let firsts = self.store.receipt_nodes_first().unwrap_or_default();
         let me = fmt_key(&self.seed.public());
         let minutes = if self.opts.undelivered_minutes == 0 { 10 } else { self.opts.undelivered_minutes };
         for env_id in due {
             let Ok(Some(row)) = self.store.row_of(&env_id) else { continue };
             let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
             let missing: Vec<String> = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n)).filter_map(|n| {
-                let homes: Vec<String> = members::named(&agents, &n).flat_map(|a| a.homes.iter().map(fmt_key)).collect();
-                homes.iter().any(|h| *h == me || capable.contains(h)).then(|| {
+                let (homes, sends) = self.receipt_homes(&agents, &firsts, &row, &n);
+                sends.then(|| {
                     let mut hosts: Vec<String> = homes.iter().map(|h| self.host_name(h)).collect();
                     hosts.dedup();
                     format!("{n} (node {})", hosts.join(" or "))

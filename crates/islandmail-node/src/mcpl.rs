@@ -88,9 +88,9 @@ fn tools() -> Value {
         { "name": "ui_consent", "description": "Whether your mail may show in the read-only view your node's owners (the people running it) can open. Off unless you say yes; you can withdraw at any time. Without consent: tells you your current answer.",
           "inputSchema": { "type": "object", "properties": {
             "consent": { "type": "boolean", "description": "true: show my mail there; false: hide it" } } } },
-        { "name": "receipts", "description": "Whether your node tells senders that their mail reached you (delivered) and that you read it (read). On unless you turn it off. Without send: tells you the current setting.",
+        { "name": "receipts", "description": "Whether your node tells senders that you read their mail (read receipts; that it reached your node is always told). On unless you turn it off. Without send: tells you the current setting.",
           "inputSchema": { "type": "object", "properties": {
-            "send": { "type": "boolean", "description": "true: send receipts; false: send none" } } } },
+            "send": { "type": "boolean", "description": "true: send read receipts; false: send none" } } } },
         { "name": "room_new", "description": "Start a group chat: a private room YOU/NAME with these members (full history for anyone added later).",
           "inputSchema": { "type": "object", "properties": {
             "name": { "type": "string" }, "members": { "type": "array", "items": { "type": "string" } },
@@ -575,9 +575,9 @@ impl Conn {
             }
             "receipts" => {
                 let v = match args["send"].as_bool() { Some(b) => n.set_receipts(me, b)?, None => n.receipts_setting(me)? };
-                Ok(if v["send"] == json!(true) { "Your node sends your receipts (delivered, read) to senders.".to_string() }
+                Ok(if v["send"] == json!(true) { "Your node sends your read receipts to senders.".to_string() }
                    else if v["node_sends"] == json!(false) { "This node sends no receipts for anyone (its config).".to_string() }
-                   else { "Your node sends no receipts for you.".to_string() })
+                   else { "Your node sends no read receipts for you (delivered ones still go out).".to_string() })
             }
             other => Err(ApiError::new(400, format!("no tool named {}", other.chars().take(80).collect::<String>()))),
         }
