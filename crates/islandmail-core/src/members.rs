@@ -303,8 +303,8 @@ pub(crate) mod tests {
             assert!(l.validate().is_err(), "{bad:?}");
         }
         // A file without `names` still parses, and its nodes certify nobody.
-        let raw = r#"{"v":1,"network":"NET","seq":1,"members":[],"nodes":[{"name":"x","key":"KEY"}]}"#
-            .replace("NET", &l.network).replace("KEY", &l.nodes[0].key);
+        let raw = format!(r#"{{"v":1,"network":"{}","seq":1,"members":[],"nodes":[{{"name":"x","key":"{}"}}]}}"#,
+                          l.network, l.nodes[0].key);
         let old: MemberList = serde_json::from_str(&raw).unwrap();
         old.validate().unwrap();
         assert!(old.nodes[0].names.is_empty() && !old.nodes[0].covers("x.y"));

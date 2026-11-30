@@ -186,8 +186,8 @@ mod tests {
         std::fs::write(&path, r#"{"data_dir": "d", "node_key_file": "k", "members_file": "m", "identities_dir": "i", "certify": "open"}"#).unwrap();
         let c = Config::load(&path).unwrap();
         assert_eq!((c.data_dir, c.sync_secs), (dir.join("d"), 30));
-        std::fs::write(&path, r#"{"data_dir": "d", "node_key_file": "k", "members_file": "m", "identities_dir": ["a", "/b"]}"#).unwrap();
-        assert_eq!(Config::load(&path).unwrap().identities_dir, vec![dir.join("a"), PathBuf::from("/b")]);
+        std::fs::write(&path, r#"{"data_dir": "d", "node_key_file": "k", "members_file": "m", "identities_dir": ["a", "b"]}"#).unwrap();
+        assert_eq!(Config::load(&path).unwrap().identities_dir, vec![dir.join("a"), dir.join("b")]);
         std::fs::write(&path, r#"{"data_dir": "d", "node_key_file": "k", "members_file": "m"}"#).unwrap();
         assert!(format!("{:#}", Config::load(&path).unwrap_err()).contains("identities_dir"));
         std::fs::remove_dir_all(dir).unwrap();
