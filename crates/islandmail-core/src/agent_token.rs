@@ -21,6 +21,9 @@ pub const MAX_TOKEN: usize = 8192;
 pub const MAX_LIFETIME_S: i64 = 86_400;
 pub const DEFAULT_LIFETIME_S: i64 = 3_600;
 pub const SKEW_S: i64 = 300;
+/// Node view tokens: signed by a node's own key (never an agent's), so this separates them from its other signatures.
+pub const NODE_VIEW_IMPLICIT: &[u8] = b"islandmail-node-view-v1";
+pub const NODE_VIEW_MAX_LIFETIME_S: i64 = 12 * 3600;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Claims {
@@ -125,6 +128,25 @@ pub fn verify(token: &str, agents: &[Agent], node: &PublicKey, now_ms: i64) -> R
     if !bool::from(c.sub.as_bytes().ct_eq(m.sub.as_bytes())) {
         return Err(Refusal::NotMember(format!("{} is known here with another sub", trunc(&c.name, 80))));
     }
+    let exp_ms = check_claims(&c, node, now_ms, MAX_LIFETIME_S)?;
+    Ok(Checked { key: fmt_key(&key), name: m.name.clone(), sub: c.sub, jti: c.jti, exp_ms })
+}
+
+/// Checks a node view token (`islandmail.py ui --node`): the claims of an agent token, signed by the node's own key
+/// under NODE_VIEW_IMPLICIT, for at most 12 h. It opens a read-only view of all the mail that node holds.
+pub fn verify_node(token: &str, node: &PublicKey, now_ms: i64) -> Result<Checked, Refusal> {
+    if token.len() > MAX_TOKEN {
+        return Err(bad("token too long"));
+    }
+    let msg = paseto::verify(token, node, NODE_VIEW_IMPLICIT)
+        .map_err(|e| bad(format!("{e} (a node view token is signed by this node's own key)")))?;
+    let c: Claims = serde_json::from_slice(&msg).map_err(|_| bad("claims are not the expected JSON"))?;
+    let exp_ms = check_claims(&c, node, now_ms, NODE_VIEW_MAX_LIFETIME_S)?;
+    Ok(Checked { key: fmt_key(node), name: c.name, sub: c.sub, jti: c.jti, exp_ms })
+}
+
+/// Audience, times (lifetime at most `max_s`) and jti shape. Ok(exp, ms).
+fn check_claims(c: &Claims, node: &PublicKey, now_ms: i64, max_s: i64) -> Result<i64, Refusal> {
     let aud = parse_key(&c.aud).map_err(|_| bad("aud must be a node key (ed25519:…)"))?;
     if !bool::from(aud.ct_eq(node)) {
         return Err(bad("token is for another node (aud); mint one for this node's key, from GET /api/node"));
@@ -134,8 +156,8 @@ pub fn verify(token: &str, agents: &[Agent], node: &PublicKey, now_ms: i64) -> R
     if exp <= iat {
         return Err(bad("exp is not after iat"));
     }
-    if exp - iat > MAX_LIFETIME_S * 1000 {
-        return Err(bad("token lifetime is over 24 h"));
+    if exp - iat > max_s * 1000 {
+        return Err(bad(format!("token lifetime is over {} h", max_s / 3600)));
     }
     if exp <= now_ms {
         return Err(bad("expired"));
@@ -151,7 +173,7 @@ pub fn verify(token: &str, agents: &[Agent], node: &PublicKey, now_ms: i64) -> R
     if !valid_jti(&c.jti) {
         return Err(bad("jti must be 16-128 base64url characters"));
     }
-    Ok(Checked { key: fmt_key(&key), name: m.name.clone(), sub: c.sub, jti: c.jti, exp_ms: exp })
+    Ok(exp)
 }
 
 fn trunc(s: &str, n: usize) -> String {
@@ -281,6 +303,24 @@ mod tests {
         if let Err(e) = verify(&tampered, &l, &node.public(), NOW) {
             assert!(!e.to_string().contains(&tampered[10..40]));
         }
+    }
+
+    #[test]
+    fn node_view_tokens_need_this_nodes_own_key_and_at_most_12_hours() {
+        let (node, other, alice) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let sign = |s: &Seed, c: &Claims, i: &[u8]| paseto::sign(s, &serde_json::to_vec(c).unwrap(), i);
+        let c = claims("node", &node, NOW, NOW + 12 * 3_600_000);
+        assert_eq!(verify_node(&sign(&node, &c, NODE_VIEW_IMPLICIT), &node.public(), NOW).unwrap().exp_ms, NOW + 12 * 3_600_000);
+        // Another key (a node or an agent), an agent token's implicit assertion, or another node's aud: refused.
+        for (s, i) in [(&other, NODE_VIEW_IMPLICIT), (&alice, NODE_VIEW_IMPLICIT), (&node, IMPLICIT), (&node, b"" as &[u8])] {
+            assert!(verify_node(&sign(s, &c, i), &node.public(), NOW).is_err());
+        }
+        let theirs = claims("node", &other, NOW, NOW + 60_000);
+        assert!(matches!(verify_node(&sign(&node, &theirs, NODE_VIEW_IMPLICIT), &node.public(), NOW),
+                         Err(Refusal::Bad(e)) if e.contains("another node")));
+        let err = |c: Claims| verify_node(&sign(&node, &c, NODE_VIEW_IMPLICIT), &node.public(), NOW).unwrap_err().to_string();
+        assert_eq!(err(claims("node", &node, NOW, NOW + 12 * 3_600_000 + 1000)), "token lifetime is over 12 h");
+        assert_eq!(err(claims("node", &node, NOW - 7_200_000, NOW - 1)), "expired");
     }
 
     #[test]

@@ -267,6 +267,13 @@ def main():
         check("/ui JSON needs a view key (an agent token is not one)", st == 401 and st2 == 401, "%d %d" % (st, st2))
         st, _ = req("POST", api["mac"], "/ui/api/rooms", "ui." + key, {})
         check("/ui is read-only", st == 405, str(st))
+        rc, out = cl("alice", "ui", "--node", owner_cfg)
+        nkey = out.split("#k=")[1].split()[0] if "#k=" in out else ""
+        st, body = req("GET", api["mac"], "/ui/api/rooms", "ui." + nkey)
+        check("ui --node (the node key) opens a view of every room the node holds", rc == 0 and nkey and st == 200
+              and {"alice/plan", "release"} <= {r["id"] for r in body.get("rooms", [])}, out[-160:])
+        st, _ = req("POST", api["mac"], "/ui/api/messages", "ui." + nkey, {"room": "release", "text": "from the node view"})
+        check("a node view never posts", st == 403, str(st))
         # A local agent of a member's node that is not in the room learns nothing about it from /ui, as from GET /api/room.
         home["ops.eve"], user["ops.eve"] = "pod", "eve"
         rc, out = cl("ops.eve", "ui")

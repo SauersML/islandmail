@@ -160,10 +160,10 @@ pub fn public_files(files: &str) -> serde_json::Value {
 impl Row {
     /// Only originally wrapped keys can read. Private mail also requires the original addressed name.
     pub fn visible_to(&self, viewer: &Caller) -> bool {
-        self.text.is_some() && self.kind != "grant" && self.wrapped_to.split(',').any(|k| k == viewer.key)
+        self.text.is_some() && self.kind != "grant" && (viewer.is_node_view() || self.wrapped_to.split(',').any(|k| k == viewer.key)
             && (self.mode == "members"
                 || (self.mode == "private"
-                    && self.readers.as_deref().is_some_and(|r| r.contains(&format!(",{},", norm(&viewer.name))))))
+                    && self.readers.as_deref().is_some_and(|r| r.contains(&format!(",{},", norm(&viewer.name)))))))
     }
 
     pub fn sealed_to(&self, recipients: &[islandmail_core::keys::PublicKey]) -> bool {
@@ -234,8 +234,12 @@ const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode,
                     kind, meta, mentions, reply_to, received, json_extract(env, '$.node')";
 
 /// A viewer sees a row its node can read, whose content key was wrapped to the viewer's key (in the envelope or
-/// in a key grant), private rows only when addressed to it; never a key grant itself.
-fn visible_sql() -> &'static str {
+/// in a key grant), private rows only when addressed to it; never a key grant itself. A node view sees every row this
+/// node can read (the same three parameters, unused).
+fn visible_sql(viewer: &Caller) -> &'static str {
+    if viewer.is_node_view() {
+        return "(text IS NOT NULL AND kind != 'grant' AND coalesce(?, ?, ?) IS NOT NULL)";
+    }
     "(text IS NOT NULL AND kind != 'grant' \
       AND (mode = 'members' OR (mode = 'private' AND instr(readers, ?) > 0)) \
       AND (EXISTS (SELECT 1 FROM json_each(audience) WHERE value = ?) \
@@ -473,7 +477,7 @@ impl Store {
 
     /// Return rows in local-id order, at most `limit` (1000) or PAGE_CHARS of text.
     pub fn query(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool)> {
-        let mut wh = vec![visible_sql().to_string()];
+        let mut wh = vec![visible_sql(viewer).to_string()];
         let mut args: Vec<Value> = vec![Value::Integer(text_cap), Value::Text(format!(",{},", norm(&viewer.name))),
                                         Value::Text(viewer.key.clone()), Value::Text(viewer.key.clone())];
         if q.to_me {
@@ -526,7 +530,7 @@ impl Store {
             "SELECT m.thread, t.n, m.id, m.ts, m.sender, m.recipient, substr(m.text, 1, 300) AS snippet, m.env_id
              FROM (SELECT thread, COUNT(*) AS n, MAX(id) AS last FROM messages WHERE {} GROUP BY thread) t
              JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?",
-            visible_sql()
+            visible_sql(viewer)
         ))?;
         let rows = st
             .query_map(params![format!(",{},", norm(&viewer.name)), viewer.key, viewer.key, limit], |r| {
@@ -564,7 +568,7 @@ impl Store {
         if q.latest.is_some() { window.reverse(); }
         let limit = q.latest.or(q.limit).unwrap_or(PAGE).clamp(0, PAGE) as usize;
         let name = format!(",{},", norm(&viewer.name));
-        let mut read = db.prepare(&format!("SELECT {COLS} FROM messages WHERE id=? AND {}", visible_sql()))?;
+        let mut read = db.prepare(&format!("SELECT {COLS} FROM messages WHERE id=? AND {}", visible_sql(viewer)))?;
         page(window.iter().filter_map(|&i| {
             read.query_row(params![text_cap, nodes[i].0, name, viewer.key, viewer.key], read_row).optional().transpose()
         }), limit, q.latest.is_some())
@@ -863,7 +867,7 @@ impl Store {
         out.extend(up);
         let mut st = db.prepare(&format!(
             "SELECT DISTINCT f.value FROM messages, json_each(messages.files) f WHERE f.value->>'id' = ? AND {}
-             ORDER BY messages.id, f.key", visible_sql()
+             ORDER BY messages.id, f.key", visible_sql(viewer)
         ))?;
         for row in st.query_map(params![id, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key], |r| r.get::<_, String>(0))? {
             out.push(serde_json::from_str(&row?)?);
@@ -883,8 +887,9 @@ impl Store {
         Ok(rows)
     }
 
-    /// The rooms (threads) with a message the viewer can see, latest first: thread, count, last row fields, the
-    /// viewer's unread count (after its read cursor, not its own), and the distinct senders.
+    /// The rooms (threads) with a message the viewer can see, latest first: thread, count, last row fields (the last
+    /// message, else the last membership event), the viewer's unread count (after its read cursor, not its own), and
+    /// the distinct senders.
     pub fn room_rows(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
         let db = self.db.lock().unwrap();
         let name = format!(",{},", norm(&viewer.name));
@@ -896,10 +901,11 @@ impl Store {
                     (SELECT COUNT(*) FROM messages u WHERE u.thread = m.thread AND instr(u.mentions, ?) > 0 AND u.id > COALESCE(
                         (SELECT last_id FROM room_reads WHERE viewer = ? AND thread = m.thread), 0)
                         AND u.sender_sub != ? AND u.id IN (SELECT id FROM messages WHERE thread = m.thread AND {vis})),
-                    m.kind, m.env_id
-             FROM (SELECT thread, COUNT(*) AS n, MAX(id) AS last, json_group_array(DISTINCT sender) AS senders
+                    m.kind, m.env_id, m.recipient, m.mentions
+             FROM (SELECT thread, COUNT(*) AS n, COALESCE(MAX(CASE WHEN kind != 'event' THEN id END), MAX(id)) AS last,
+                          json_group_array(DISTINCT sender) AS senders
                    FROM messages WHERE {vis} GROUP BY thread) t
-             JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?", vis = visible_sql()))?;
+             JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?", vis = visible_sql(viewer)))?;
         let k = &viewer.key;
         let rows = st
             .query_map(params![k, viewer.sub, name, k, k, name, k, viewer.sub, name, k, k, name, k, k, limit], |r| {
@@ -910,7 +916,8 @@ impl Store {
                     "snippet": r.get::<_, Option<String>>(5)?.unwrap_or_default(),
                     "senders": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(6)?).unwrap_or(json!([])),
                     "unread": r.get::<_, i64>(7)?, "unread_mentions": r.get::<_, i64>(8)?,
-                    "last_kind": r.get::<_, String>(9)?,
+                    "last_kind": r.get::<_, String>(9)?, "to": r.get::<_, String>(11)?,
+                    "mentions": r.get::<_, Option<String>>(12)?.unwrap_or_default(),
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -945,7 +952,7 @@ impl Store {
         };
         let db = self.db.lock().unwrap();
         let mut st = db.prepare(&format!(
-            "SELECT {COLS} FROM messages WHERE env_id >= ? AND env_id <= ? AND {} ORDER BY env_id LIMIT ?", visible_sql()))?;
+            "SELECT {COLS} FROM messages WHERE env_id >= ? AND env_id <= ? AND {} ORDER BY env_id LIMIT ?", visible_sql(viewer)))?;
         let rows = st.query_map(params![MAX_TEXT, lo, hi, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key, limit as i64],
                                 read_row)?
             .collect::<rusqlite::Result<_>>()?;
@@ -960,7 +967,7 @@ impl Store {
     /// Content keys of a room's private rows the viewer can see, oldest first, for re-wrapping (key grants): the key
     /// this node opened the row with, or one it holds from a grant.
     pub fn room_keys(&self, thread: &str, viewer: &Caller, events_only: bool) -> Result<Vec<(String, String)>> {
-        let filter = format!("mode = 'private' AND {} {}", visible_sql(), if events_only { "AND kind = 'event'" } else { "" });
+        let filter = format!("mode = 'private' AND {} {}", visible_sql(viewer), if events_only { "AND kind = 'event'" } else { "" });
         self.content_keys(&filter, params![thread, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key])
     }
 

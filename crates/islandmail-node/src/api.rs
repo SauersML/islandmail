@@ -85,6 +85,20 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// The read-only /ui alone, for `ui_listen` (a tunnel may forward to it): the page and its GET data routes, no /api.
+/// Its requests come with whatever Host the tunnel sends, so there is no Host check: every data route needs a view key.
+pub fn ui_router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(crate::ui::page))
+        .route("/ui", get(crate::ui::page))
+        .route("/ui/api/me", get(crate::ui::me))
+        .route("/ui/api/rooms", get(crate::ui::rooms))
+        .route("/ui/api/messages", get(crate::ui::messages))
+        .route("/ui/api/files/{id}", get(crate::ui::file))
+        .fallback(|| async { ApiError::new(404, "no such endpoint") })
+        .with_state(state)
+}
+
 /// The Host header values this node answers to: the loopback names with the API's port (and the listen address as
 /// written). A page whose own name a DNS rebinding pointed at 127.0.0.1 sends that name, so it reads nothing.
 pub fn allowed_hosts(listen: std::net::SocketAddr) -> Vec<String> {
@@ -316,12 +330,17 @@ fn json_object(headers: &HeaderMap, body: &[u8], max: usize) -> Result<Value, Ap
 
 /// The unauthenticated POSTs also take a loopback Host only (no DNS rebinding).
 fn local_json(headers: &HeaderMap, body: &Bytes) -> Result<Value, ApiError> {
+    loopback_host(headers)?;
+    json_object(headers, body, 16 * 1024)
+}
+
+fn loopback_host(headers: &HeaderMap) -> Result<(), ApiError> {
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
     let bare = host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h);
     if !["127.0.0.1", "localhost", "[::1]"].contains(&bare) {
         return Err(ApiError::new(403, "this endpoint answers loopback requests only"));
     }
-    json_object(headers, body, 16 * 1024)
+    Ok(())
 }
 
 /// POST /api/agents {name, key, ts, sig}: certify an agent of this host (proof of key; no token, since the agent
@@ -479,9 +498,21 @@ async fn room_read(State(s): State<AppState>, who: Caller, body: Bytes) -> Resul
 /// POST /api/ui-sessions: a key for the /ui page, bound to the caller, for at most 12 hours. Read-only by default;
 /// `{"post": true, "seed": HEX}` lends the node the caller's agent key so the page can post as the caller: it lives only
 /// in `Node::lent` (memory, never written to disk or logged; `Seed` does not print) until the view key expires.
-async fn ui_session(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
+/// `{"node": true}` with a node view token (signed by this node's own key, loopback Host only) opens a read-only view
+/// of all the mail this node holds.
+async fn ui_session(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
+    let token = bearer(&headers).ok_or_else(|| ApiError::new(401, "sign in first"))?;
     let v = if body.is_empty() { json!({}) } else { parse_json(&body)? };
     let post = v["post"] == json!(true);
+    let who = if v["node"] == json!(true) {
+        loopback_host(&headers)?;
+        if post {
+            return Err(ApiError::new(400, "a node view is read-only"));
+        }
+        s.node.verify_node(&token)?
+    } else {
+        s.node.verify(&token)?
+    };
     let seed = if post {
         let hex = v["seed"].as_str().ok_or_else(|| ApiError::new(400, "a posting key needs the agent's seed"))?;
         Some(islandmail_core::keys::Seed::from_hex(hex).map_err(|_| ApiError::new(400, "seed must be 64 hex digits"))?)
@@ -666,6 +697,60 @@ mod tests {
         // Another loopback address as listened on.
         let allowed = allowed_hosts("127.0.0.2:9000".parse().unwrap());
         assert!(host_allowed(&host("127.0.0.2:9000"), &allowed) && !host_allowed(&host("127.0.0.1:8787"), &allowed));
+    }
+
+    /// One request over TCP: the status code.
+    async fn status(addr: std::net::SocketAddr, method: &str, path: &str, auth: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: ui.example\r\nAuthorization: Bearer {auth}\r\n\
+                           Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).await.unwrap();
+        out.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn node_view_needs_the_nodes_own_key_and_ui_listen_serves_reads_only() {
+        use islandmail_core::agent_token::{Claims, NODE_VIEW_IMPLICIT};
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let now = islandmail_core::now_millis();
+        let token = |seed: &islandmail_core::keys::Seed, exp: i64| {
+            let c = Claims { sub: "node".into(), name: "node".into(), aud: islandmail_core::keys::fmt_key(&node.seed.public()),
+                             iat: islandmail_core::ts_from_millis(now - 1000), exp: islandmail_core::ts_from_millis(exp), nbf: None,
+                             jti: islandmail_core::b64u(&islandmail_core::random_bytes::<18>()) };
+            islandmail_core::paseto::sign(seed, &serde_json::to_vec(&c).unwrap(), NODE_VIEW_IMPLICIT)
+        };
+        let good = token(&node.seed, now + 3_600_000);
+        assert!(node.verify(&good).is_err(), "a node view token is not an agent token");
+        let who = node.verify_node(&good).unwrap();
+        assert!(who.is_node_view() && (who.exp_ms - (now + 3_600_000)).abs() < 1000);
+        assert!(node.verify_node(&good).is_err(), "single use");
+        assert!(node.verify_node(&token(&alice, now + 3_600_000)).is_err(), "signed by an agent key");
+        assert!(node.verify_node(&token(&islandmail_core::keys::Seed::generate(), now + 3_600_000)).is_err());
+        assert!(node.verify_node(&token(&node.seed, now - 1)).is_err(), "expired");
+        assert!(node.verify_node(&token(&node.seed, now + 13 * 3_600_000)).is_err(), "over 12 h");
+
+        let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()) };
+        let (key, _) = state.ui.open(who, false);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, ui_router(state), 8, std::future::pending()));
+        let view = format!("ui.{key}");
+        for path in ["/", "/ui", "/ui/api/me", "/ui/api/rooms"] {
+            assert_eq!(status(addr, "GET", path, &view).await, 200, "{path}");
+        }
+        assert_eq!(status(addr, "GET", "/ui/api/rooms", "ui.wrong").await, 401);
+        for path in ["/api/node", "/api/me", "/api/messages", "/api/agents", "/api/ui-sessions", "/api/stream", "/mcpl", "/ui/api/read",
+                     "/ui/api/rooms/new"] {
+            assert_eq!(status(addr, "GET", path, &view).await, 404, "GET {path}");
+            assert_eq!(status(addr, "POST", path, &view).await, 404, "POST {path}");
+        }
+        for path in ["/ui", "/ui/api/me", "/ui/api/rooms", "/ui/api/messages"] {
+            assert_eq!(status(addr, "POST", path, &view).await, 405, "POST {path}");
+        }
     }
 
     #[test]

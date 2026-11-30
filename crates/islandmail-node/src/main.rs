@@ -96,11 +96,8 @@ async fn run(path: &Path) -> Result<()> {
         .init();
     let open_files = raise_open_files();
     let cfg = config::Config::load(path)?;
-    let listen: std::net::SocketAddr = match cfg.api_listen.strip_prefix("localhost:") {
-        Some(port) => ([127, 0, 0, 1], port.parse::<u16>().context("invalid api_listen port")?).into(),
-        None => cfg.api_listen.parse().context("api_listen needs a loopback socket address")?,
-    };
-    anyhow::ensure!(listen.ip().is_loopback(), "api_listen must be a loopback address");
+    let listen = loopback(&cfg.api_listen, "api_listen")?;
+    let ui_listen = cfg.ui_listen.as_deref().map(|a| loopback(a, "ui_listen")).transpose()?;
     let listener = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("binding {listen}"))?;
     private_fs::create_dir(&cfg.data_dir)?;
     anyhow::ensure!(cfg.data_dir.symlink_metadata()?.is_dir(), "data_dir must be a directory");
@@ -128,6 +125,7 @@ async fn run(path: &Path) -> Result<()> {
         public_url: format!("http://{}", cfg.api_listen),
         members_file: Some(cfg.members_file.clone()),
         relay: cfg.relay.clone(),
+        ui_names: cfg.ui_names.clone(),
     };
     store.bind_roster(&seed.public(), &members)?;
     let node = Arc::new(node::Node::new(store, members, seed, opts, out_tx));
@@ -154,6 +152,11 @@ async fn run(path: &Path) -> Result<()> {
         streams: Arc::new(Mutex::new(Default::default())),
         sockets: Arc::new(Default::default()),
     };
+    if let Some(addr) = ui_listen {
+        let l = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
+        tracing::info!("read-only UI on http://{addr}/ui");
+        tokio::spawn(api::serve(l, api::ui_router(state.clone()), 64, std::future::pending()));
+    }
     tracing::info!("HTTP API on http://{} ({} envelopes stored)", cfg.api_listen, node.store.count()?);
     let cap = api::max_connections(open_files);
     let hosts = api::allowed_hosts(listen);
@@ -163,6 +166,16 @@ async fn run(path: &Path) -> Result<()> {
     })
     .await;
     net.shutdown().await
+}
+
+/// A config listen address ("localhost:PORT" or a socket address), which must be loopback.
+fn loopback(addr: &str, what: &str) -> Result<std::net::SocketAddr> {
+    let a: std::net::SocketAddr = match addr.strip_prefix("localhost:") {
+        Some(port) => ([127, 0, 0, 1], port.parse::<u16>().with_context(|| format!("invalid {what} port"))?).into(),
+        None => addr.parse().with_context(|| format!("{what} needs a loopback socket address"))?,
+    };
+    anyhow::ensure!(a.ip().is_loopback(), "{what} must be a loopback address");
+    Ok(a)
 }
 
 /// Raises this process's open-file limit toward its hard limit (at most 65536, and 10240 where the system caps
