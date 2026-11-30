@@ -581,7 +581,7 @@ impl Node {
             Some(_) => return Err(ApiError::new(400, "meta must be the JSON text of the room fields")),
         };
         let meta = islandmail_core::room::Meta::parse(&meta_raw).map_err(|e| ApiError::new(400, format!("{e}")))?;
-        let bookkeeping = meta.receipt.is_some();
+        let bookkeeping = meta.receipt.is_some() || meta.ui_consent.is_some();
         if bookkeeping {
             self.rate(&who.sub, "receipt", 5000)?;
         } else {
@@ -1009,7 +1009,7 @@ impl Node {
         Ok(Some(row))
     }
 
-    /* Receipts and undelivered notices */
+    /* Receipts, undelivered notices and node-view consent */
 
     /// The readers who owe receipts for a row: private mail or a room post (not a broadcast) from an agent to at most
     /// MAX_RECEIPT_READERS others. Normalized names, without the sender.
@@ -1094,7 +1094,7 @@ impl Node {
         Ok(())
     }
 
-    /// A receipt in a stored row counts when its sender is one of the message's readers.
+    /// Receipts and consents in a stored row: a receipt counts when its sender is one of the message's readers.
     fn take_bookkeeping(&self, row: &Row, meta: &islandmail_core::room::Meta, writer: &str) {
         if let Some(rc) = &meta.receipt {
             let reader = self.store.row_of(&rc.of).ok().flatten()
@@ -1104,6 +1104,11 @@ impl Node {
                     tracing::warn!("receipt {}: {e:#}", islandmail_core::short_id(&row.env_id));
                 }
                 self.receipt_node(writer);
+            }
+        }
+        if let Some(c) = meta.ui_consent {
+            if let Err(e) = self.store.set_consent(&row.sender, c, &row.ts) {
+                tracing::warn!("consent {}: {e:#}", islandmail_core::short_id(&row.env_id));
             }
         }
     }
@@ -1184,6 +1189,14 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// Posts `name`'s consent (or its withdrawal) to the node view: members-mode mail, so every node learns it.
+    pub fn post_consent(&self, who: &Caller, consent: bool) -> Result<Posted, ApiError> {
+        let meta = json!({ "ui_consent": consent }).to_string();
+        let text = if consent { "consents to showing its mail on its node owners' read-only view" }
+                   else { "withdraws its consent to showing its mail on its node owners' read-only view" };
+        self.post(who, &json!({ "to": who.name, "thread": "ui-consent", "mode": "members", "text": text, "meta": meta }))
     }
 
     /* Names */

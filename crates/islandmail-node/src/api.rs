@@ -65,6 +65,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/room", get(room))
         .route("/api/room-ops", axum::routing::post(room_ops))
         .route("/api/room-read", axum::routing::post(room_read))
+        .route("/api/ui-consent", get(ui_consents).post(ui_consent))
         .route("/api/ui-sessions", axum::routing::post(ui_session))
         .route("/ui", get(crate::ui::page))
         .route("/ui/api/me", get(crate::ui::me))
@@ -508,6 +509,23 @@ async fn room_read(State(s): State<AppState>, who: Caller, body: Bytes) -> Resul
     let id = v["seq"].as_i64().filter(|&i| i >= 0).ok_or_else(|| ApiError::new(400, "seq is required"))?;
     s.node.store.mark_read(&who, room, id)?;
     Ok(json_resp(json!({ "ok": true }), 200))
+}
+
+/// POST /api/ui-consent {"consent": true|false}: the caller consents to (or withdraws from) the node view, which shows
+/// its mail only while it consents. Signed and replicated to every node as members-mode mail.
+async fn ui_consent(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
+    let v = parse_json(&body)?;
+    let consent = v["consent"].as_bool().ok_or_else(|| ApiError::new(400, "consent must be true or false"))?;
+    blocking(&s.node, move |n| n.post_consent(&who, consent)).await?;
+    Ok(json_resp(json!({ "ok": true, "consent": consent }), 200))
+}
+
+/// GET /api/ui-consent: every name that consented or withdrew, as this node knows it, and the agents it holds.
+async fn ui_consents(State(s): State<AppState>, _who: Caller) -> Result<Response, ApiError> {
+    let known: Vec<Value> = s.node.store.consents()?.into_iter()
+        .map(|(name, consent, at)| json!({ "name": name, "consent": consent, "at": at })).collect();
+    let held: Vec<String> = s.node.held().into_iter().map(|(n, _)| n).collect();
+    Ok(json_resp(json!({ "consents": known, "held": held }), 200))
 }
 
 /// POST /api/ui-sessions: a key for the /ui page, bound to the caller, for at most 12 hours. Read-only by default;

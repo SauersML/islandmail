@@ -270,8 +270,20 @@ def main():
         rc, out = cl("alice", "ui", "--node", owner_cfg)
         nkey = out.split("#k=")[1].split()[0] if "#k=" in out else ""
         st, body = req("GET", api["mac"], "/ui/api/rooms", "ui." + nkey)
-        check("ui --node (the node key) opens a view of every room the node holds", rc == 0 and nkey and st == 200
-              and {"alice/plan", "release"} <= {r["id"] for r in body.get("rooms", [])}, out[-160:])
+        check("a node view shows no agent's mail before it consents", rc == 0 and nkey and st == 200
+              and not {"alice/plan", "release"} & {r["id"] for r in body.get("rooms", [])}, json.dumps(body)[:200])
+        for agent in ("alice", "ops.bob", "dev.carol"):
+            cl(agent, "ui-consent", "on")
+        rc, out = cl("alice", "ui", "--node", owner_cfg)
+        nkey = out.split("#k=")[1].split()[0] if "#k=" in out else ""
+        got, _ = wait_for(lambda: {"alice/plan", "release"} <= {r["id"] for r in req("GET", api["mac"], "/ui/api/rooms",
+                                                                                      "ui." + nkey)[1].get("rooms", [])}, timeout=20)
+        check("ui --node (the node key) opens a view of every room the node holds, once its agents consent", rc == 0 and got,
+              out[-160:])
+        cl("ops.bob", "ui-consent", "off")
+        got, _ = wait_for(lambda: not [m for m in req("GET", api["mac"], "/ui/api/messages?room=alice/plan&limit=50",
+                                                      "ui." + nkey)[1].get("messages", []) if m["from"] == "ops.bob"], timeout=20)
+        check("a withdrawn consent hides that agent's mail and the private rooms it reads", got)
         st, _ = req("POST", api["mac"], "/ui/api/messages", "ui." + nkey, {"room": "release", "text": "from the node view"})
         check("a node view never posts", st == 403, str(st))
         # A local agent of a member's node that is not in the room learns nothing about it from /ui, as from GET /api/room.

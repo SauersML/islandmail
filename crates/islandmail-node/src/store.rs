@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS receipt_nodes (node TEXT PRIMARY KEY, seen INTEGER NO
 CREATE TABLE IF NOT EXISTS receipts_waiting (of TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, node TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (of, agent, kind));
 CREATE INDEX IF NOT EXISTS receipts_waiting_node ON receipts_waiting (node);
 CREATE TABLE IF NOT EXISTS alarms (env_id TEXT PRIMARY KEY, due INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS ui_consent (name TEXT PRIMARY KEY, consent INTEGER NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS queue_missing_blobs AFTER INSERT ON messages WHEN NEW.blobs != '[]' BEGIN
   INSERT OR IGNORE INTO pending_blobs SELECT value FROM json_each(NEW.blobs)
@@ -145,7 +146,7 @@ impl Extra {
             return Extra { kind: "mail", ..Default::default() };
         }
         let kind = if !meta.grant.is_empty() { "grant" } else if meta.event.is_some() { "event" }
-                   else if meta.receipt.is_some() { "receipt" }
+                   else if meta.receipt.is_some() { "receipt" } else if meta.ui_consent.is_some() { "consent" }
                    else if meta.room.is_some() { "post" } else { "mail" };
         let mentions = (!meta.mentions.is_empty())
             .then(|| format!(",{},", meta.mentions.iter().map(|m| norm(m)).collect::<Vec<_>>().join(",")));
@@ -233,6 +234,8 @@ pub struct Query {
 
 pub struct Store {
     db: Mutex<Connection>,
+    /// Names that consent to the node view (`ui_consent`), for the `ui_shown` SQL function.
+    consent: std::sync::Arc<std::sync::RwLock<HashSet<String>>>,
     _exclusive: std::fs::File,
 }
 
@@ -242,17 +245,18 @@ const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode,
                      UNION SELECT key FROM grants WHERE grants.env_id = messages.env_id)), \
                     kind, meta, mentions, reply_to, received, json_extract(env, '$.node')";
 
-/// Kinds no reader is shown: key grants and receipts (shown with the message they are for).
-pub const HIDDEN_KINDS: [&str; 2] = ["grant", "receipt"];
+/// Kinds no reader is shown: key grants, receipts (shown with the message they are for) and view consents.
+pub const HIDDEN_KINDS: [&str; 3] = ["grant", "receipt", "consent"];
 
 /// A viewer sees a row its node can read, whose content key was wrapped to the viewer's key (in the envelope or
 /// in a key grant), private rows only when addressed to it; never a key grant itself. A node view sees every row this
-/// node can read (the same three parameters, unused).
+/// node can read (the same three parameters, unused) whose sender and private readers all consent to it (`ui_consent`).
 fn visible_sql(viewer: &Caller) -> &'static str {
     if viewer.is_node_view() {
-        return "(text IS NOT NULL AND kind NOT IN ('grant', 'receipt') AND coalesce(?, ?, ?) IS NOT NULL)";
+        return "(text IS NOT NULL AND kind NOT IN ('grant', 'receipt', 'consent') AND coalesce(?, ?, ?) IS NOT NULL \
+                 AND ui_shown(sender, sender_sub, mode, readers))";
     }
-    "(text IS NOT NULL AND kind NOT IN ('grant', 'receipt') \
+    "(text IS NOT NULL AND kind NOT IN ('grant', 'receipt', 'consent') \
       AND (mode = 'members' OR (mode = 'private' AND instr(readers, ?) > 0)) \
       AND (EXISTS (SELECT 1 FROM json_each(audience) WHERE value = ?) \
            OR EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id AND g.key = ?)))"
@@ -367,9 +371,25 @@ impl Store {
         db.create_scalar_function("addressed_to", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
             |c| Ok(islandmail_core::addr::addressed_to(c.get_raw(0).as_str()?, &[c.get_raw(1).as_str()?])))?;
 
+        let consent = std::sync::Arc::new(std::sync::RwLock::new(HashSet::new()));
+        let shown = consent.clone();
+        // A node view shows a row only when its sender and (private mail) every reader consented. Local notices
+        // (sender_sub node:…) need only their readers.
+        db.create_scalar_function("ui_shown", 4, FunctionFlags::SQLITE_UTF8, move |c| {
+            let set = shown.read().unwrap();
+            let (sender, sub, mode) = (c.get_raw(0).as_str()?, c.get_raw(1).as_str()?, c.get_raw(2).as_str()?);
+            let readers = c.get_raw(3).as_str_or_null()?.unwrap_or("");
+            Ok((sub.starts_with("node:") || set.contains(&norm(sender)))
+               && (mode != "private" || readers.split(',').filter(|r| !r.is_empty()).all(|r| set.contains(r))))
+        })?;
         db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('receipts_since', ?)", [islandmail_core::now_millis().to_string()])?;
+        {
+            let mut st = db.prepare("SELECT name FROM ui_consent WHERE consent = 1")?;
+            let names = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+            *consent.write().unwrap() = names;
+        }
         crate::invite::init(&db)?;
-        Ok(Store { db: Mutex::new(db), _exclusive: exclusive })
+        Ok(Store { db: Mutex::new(db), consent, _exclusive: exclusive })
     }
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -940,7 +960,7 @@ impl Store {
     /// Distinct senders of a thread's readable rows (an open room's participants).
     pub fn room_senders(&self, thread: &str) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT DISTINCT sender FROM messages WHERE thread = ? AND text IS NOT NULL AND kind NOT IN ('grant', 'receipt') ORDER BY sender")?;
+        let mut st = db.prepare("SELECT DISTINCT sender FROM messages WHERE thread = ? AND text IS NOT NULL AND kind NOT IN ('grant', 'receipt', 'consent') ORDER BY sender")?;
         let rows = st.query_map([thread], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -974,7 +994,8 @@ impl Store {
 
     /// The visible row of an envelope (for quotes and replies).
     pub fn by_env(&self, env_id: &str, viewer: &Caller) -> Result<Option<Row>> {
-        Ok(row_by(&self.db.lock().unwrap(), "env_id = ?", params![MAX_TEXT, env_id])?.filter(|r| r.visible_to(viewer)))
+        let row = row_by(&self.db.lock().unwrap(), "env_id = ?", params![MAX_TEXT, env_id])?;
+        Ok(row.filter(|r| r.visible_to(viewer) && (!viewer.is_node_view() || self.ui_shown(r))))
     }
 
     /// Content keys of a room's private rows the viewer can see, oldest first, for re-wrapping (key grants): the key
@@ -1070,8 +1091,36 @@ impl Store {
 /// (agent, writing node, delivered, read) of a message's receipts from one reader's node.
 pub type ReceiptRow = (String, String, Option<String>, Option<String>);
 
-/// Receipts, undelivered alarms and local notices.
+/// Receipts, undelivered alarms, local notices and node-view consent.
 impl Store {
+    /// Whether a node view may show this row (`ui_shown` in SQL).
+    pub fn ui_shown(&self, r: &Row) -> bool {
+        let set = self.consent.read().unwrap();
+        (r.sender_sub.starts_with("node:") || set.contains(&norm(&r.sender)))
+            && (r.mode != "private"
+                || r.readers.as_deref().unwrap_or("").split(',').filter(|x| !x.is_empty()).all(|x| set.contains(x)))
+    }
+
+    /// Records a signed consent (or its withdrawal) of `name`; a later statement replaces an earlier one.
+    pub fn set_consent(&self, name: &str, consent: bool, at: &str) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        let n = db.execute("INSERT INTO ui_consent (name, consent, at) VALUES (?1, ?2, ?3) ON CONFLICT(name) DO UPDATE \
+                            SET consent = ?2, at = ?3 WHERE excluded.at > ui_consent.at", params![norm(name), consent, at])?;
+        if n > 0 {
+            let mut set = self.consent.write().unwrap();
+            if consent { set.insert(norm(name)); } else { set.remove(&norm(name)); }
+        }
+        Ok(n > 0)
+    }
+
+    /// (name, consents, since) for every name that said either.
+    pub fn consents(&self) -> Result<Vec<(String, bool, String)>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT name, consent, at FROM ui_consent ORDER BY name")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     /// When this store started sending receipts (ms): mail received before then gets none.
     pub fn receipts_since(&self) -> Result<i64> {
         let db = self.db.lock().unwrap();
@@ -1191,6 +1240,34 @@ mod tests {
         assert_eq!((n.sender.as_str(), n.recipient.as_str(), n.readers.as_deref()), ("islandmail", "alice", Some(",alice,")));
         assert!(store.day_hashes()?.is_empty() && store.envelopes(std::slice::from_ref(&n.env_id))?.is_empty()
                 && store.heads("undelivered")?.is_empty());
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn consent_is_the_latest_statement_and_survives_a_restart() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("consent-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("store");
+        let store = Store::open(&path)?;
+        let row = |sender: &str, mode: &str, readers: Option<&str>| Row {
+            id: 1, env_id: String::new(), ts: String::new(), sender: sender.into(), sender_sub: format!("agent:{sender}"),
+            recipient: String::new(), thread: "t".into(), mode: mode.into(), text: Some("x".into()), len: 1,
+            files: "[]".into(), readers: readers.map(String::from), wrapped_to: String::new(), kind: "mail".into(),
+            meta: None, mentions: None, reply_to: None, received: 0, writer: String::new() };
+        assert!(!store.ui_shown(&row("alice", "members", None)));
+        assert!(store.set_consent("Alice", true, "2026-11-30T00:00:01.000Z")?);
+        assert!(!store.set_consent("alice", false, "2026-11-30T00:00:00.000Z")?, "an older statement loses");
+        assert!(store.ui_shown(&row("alice", "members", None)));
+        assert!(!store.ui_shown(&row("alice", "private", Some(",alice,bob,"))), "every private reader must consent");
+        store.set_consent("bob", true, "2026-11-30T00:00:02.000Z")?;
+        assert!(store.ui_shown(&row("alice", "private", Some(",alice,bob,"))));
+        drop(store);
+        let store = Store::open(&path)?;
+        assert!(store.ui_shown(&row("alice", "private", Some(",alice,bob,"))), "consent is kept across restarts");
+        store.set_consent("bob", false, "2026-11-30T00:00:03.000Z")?;
+        assert!(!store.ui_shown(&row("alice", "private", Some(",alice,bob,"))));
         drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())
