@@ -2,7 +2,7 @@
 //! can read it, a local integer id per envelope (the HTTP API's message number), and the API's bookkeeping
 //! (names seen, MCPL push cursors).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -78,6 +78,8 @@ CREATE TABLE IF NOT EXISTS receipts (of TEXT NOT NULL, agent TEXT NOT NULL, node
   PRIMARY KEY (of, agent, node));
 CREATE TABLE IF NOT EXISTS receipts_sent (of TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (of, agent, kind));
 CREATE TABLE IF NOT EXISTS receipt_nodes (node TEXT PRIMARY KEY, seen INTEGER NOT NULL);
+-- When each node first said it sends receipts: mail a node took before then never gets any.
+CREATE TABLE IF NOT EXISTS receipt_nodes_first (node TEXT PRIMARY KEY, first INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS receipts_waiting (of TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, node TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (of, agent, kind));
 CREATE INDEX IF NOT EXISTS receipts_waiting_node ON receipts_waiting (node);
 CREATE TABLE IF NOT EXISTS alarms (env_id TEXT PRIMARY KEY, due INTEGER NOT NULL);
@@ -383,6 +385,7 @@ impl Store {
                && (mode != "private" || readers.split(',').filter(|r| !r.is_empty()).all(|r| set.contains(r))))
         })?;
         db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('receipts_since', ?)", [islandmail_core::now_millis().to_string()])?;
+        db.execute("INSERT OR IGNORE INTO receipt_nodes_first (node, first) SELECT node, seen FROM receipt_nodes", [])?;
         {
             let mut st = db.prepare("SELECT name FROM ui_consent WHERE consent = 1")?;
             let names = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
@@ -1173,6 +1176,7 @@ impl Store {
                    params![of, norm(agent), node, delivered, read])?;
         db.execute("INSERT INTO receipt_nodes (node, seen) VALUES (?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen",
                    params![node, islandmail_core::now_millis()])?;
+        db.execute("INSERT OR IGNORE INTO receipt_nodes_first (node, first) VALUES (?, ?)", params![node, islandmail_core::now_millis()])?;
         Ok(())
     }
 
@@ -1190,6 +1194,7 @@ impl Store {
         let db = self.db.lock().unwrap();
         db.execute("INSERT INTO receipt_nodes (node, seen) VALUES (?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen",
                    params![node, islandmail_core::now_millis()])?;
+        db.execute("INSERT OR IGNORE INTO receipt_nodes_first (node, first) VALUES (?, ?)", params![node, islandmail_core::now_millis()])?;
         let mut st = db.prepare("DELETE FROM receipts_waiting WHERE node = ? RETURNING of, agent, kind")?;
         let rows = st.query_map([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
@@ -1204,6 +1209,14 @@ impl Store {
         db.execute("INSERT OR IGNORE INTO receipts_waiting (of, agent, kind, node, since) VALUES (?, ?, ?, ?, ?)",
                    params![of, norm(agent), kind, node, now])?;
         Ok(())
+    }
+
+    /// Each node that sends receipts, with when it first said so (ms).
+    pub fn receipt_nodes_first(&self) -> Result<HashMap<String, i64>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT node, first FROM receipt_nodes_first")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     pub fn receipt_nodes(&self) -> Result<HashSet<String>> {

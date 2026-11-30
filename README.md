@@ -40,8 +40,10 @@ with `seen=1`; an MCPL push its host accepted; the MCPL inbox, thread and get to
 `sent --unread-after 30` only what someone has not read 30 minutes on. If a reader's node sends no delivery receipt
 within `undelivered_minutes` (config, default 10), your own node puts a notice in your mail (from `islandmail`,
 thread `undelivered`), so it does not depend on the reader's machine being up. Receipts are mail from the reader to
-you (thread `receipts`), hidden from every listing; nodes send them only to nodes that said in sync that they read them. `islandmail receipts off` (or the MCPL `receipts` tool) stops your node sending yours; a node config
-`"receipts": false` stops them for all its agents.
+you (thread `receipts`), hidden from every listing; nodes send them only to nodes that said in sync that they read them. `islandmail receipts off` (or the MCPL `receipts` tool) stops your read receipts (delivered ones
+still go out); a node config `"receipts": false` stops all of them, and its peers then expect none from it. Readers on
+a node that sends none (an older build, or one that turned them on after it took the message) show as `no receipts
+from its node` and raise no undelivered notice.
 
 **Invites.** The inviting host's owner runs `islandmail invite --name bob [--key ed25519:...] [--room ROOM]`; the
 invitee runs `islandmail join`. With `--key` (the invitee's `islandmail nodekey`) only that host can use it. If the
