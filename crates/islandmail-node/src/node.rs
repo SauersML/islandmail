@@ -85,6 +85,8 @@ pub struct Opts {
     pub members_file: Option<std::path::PathBuf>,
     /// Config "relay", told to invited nodes.
     pub relay: Vec<String>,
+    /// Config "undelivered_minutes": after this long without a delivery receipt the sender gets a notice (0: 10).
+    pub undelivered_minutes: u64,
     /// Config "ui_names": display names and thread titles for /ui.
     pub ui_names: Option<std::path::PathBuf>,
 }
@@ -132,7 +134,17 @@ pub struct Node {
     refused: Mutex<HashMap<String, u64>>,
     /// Writing nodes whose sealed envelopes were logged (`note_sealed`).
     sealed_seen: Mutex<HashSet<String>>,
+    /// Receipts this node's agents owe (envelope id, agent name, kind), sent by `run_receipts`.
+    receipt_tx: mpsc::UnboundedSender<Owed>,
+    receipt_rx: Mutex<Option<mpsc::UnboundedReceiver<Owed>>>,
 }
+
+/// A receipt to send: (envelope id, the agent that owes it, "delivered" or "read").
+pub type Owed = (String, String, &'static str);
+/// Mail to more readers than this gets no receipts (and no undelivered notice).
+pub const MAX_RECEIPT_READERS: usize = 8;
+pub const RECEIPTS_THREAD: &str = "receipts";
+pub const UNDELIVERED_THREAD: &str = "undelivered";
 
 impl Node {
     pub fn new(
@@ -144,6 +156,7 @@ impl Node {
     ) -> Node {
         let (events, _) = broadcast::channel(4096);
         let (trust_out, _) = broadcast::channel(256);
+        let (receipt_tx, receipt_rx) = mpsc::unbounded_channel();
         let node = Node {
             store,
             encryption_key: RwLock::new(None),
@@ -165,6 +178,8 @@ impl Node {
             lent: Mutex::new(HashMap::new()),
             refused: Mutex::new(HashMap::new()),
             sealed_seen: Mutex::new(HashSet::new()),
+            receipt_tx,
+            receipt_rx: Mutex::new(Some(receipt_rx)),
         };
         node.refresh();
         node
@@ -556,12 +571,6 @@ impl Node {
             None => Mode::Private,
             Some(v) => serde_json::from_value(v.clone()).map_err(|_| ApiError::new(400, "mode must be private or members"))?,
         };
-        self.rate(&who.sub, "message", 120)?;
-        if is_broadcast(&to) {
-            self.rate(&who.sub, "broadcast", 20)?;
-        }
-        let _ = self.store.seen(&who.name, &who.sub, now_millis());
-
         let members = self.members.read().unwrap().clone();
         let agents = self.agents();
         let me_agent = self.agent_of(&agents, who)?;
@@ -572,6 +581,16 @@ impl Node {
             Some(_) => return Err(ApiError::new(400, "meta must be the JSON text of the room fields")),
         };
         let meta = islandmail_core::room::Meta::parse(&meta_raw).map_err(|e| ApiError::new(400, format!("{e}")))?;
+        let bookkeeping = meta.receipt.is_some();
+        if bookkeeping {
+            self.rate(&who.sub, "receipt", 5000)?;
+        } else {
+            self.rate(&who.sub, "message", 120)?;
+            if is_broadcast(&to) {
+                self.rate(&who.sub, "broadcast", 20)?;
+            }
+            let _ = self.store.seen(&who.name, &who.sub, now_millis());
+        }
         // A reply never widens who can read: an answer to private mail is private (in its room, or a DM side reply).
         if let Some(orig) = meta.reply_to.as_deref().map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
             if orig.mode == "private" && mode != Mode::Private {
@@ -658,6 +677,12 @@ impl Node {
         };
         if !meta.grant.is_empty() {
             self.apply_grant(&env, &o.header, &meta, &agents)?;
+        }
+        self.take_bookkeeping(&row, &meta, &env.node);
+        if !bookkeeping && !self.receipt_readers(&row).is_empty() {
+            let minutes = if self.opts.undelivered_minutes == 0 { 10 } else { self.opts.undelivered_minutes };
+            let _ = self.store.add_alarm(&row.env_id, now_millis() + minutes as i64 * 60_000);
+            self.owe_receipts(std::slice::from_ref(&row), "delivered", None);
         }
         let _ = self.events.send(row.id);
         let _ = self.outbound.try_send(env);
@@ -977,9 +1002,188 @@ impl Node {
             self.apply_grant(env, h, &meta, &agents)?;
         }
         let _ = self.store.seen(&h.from, &v.sender_sub, env.ts_ms());
+        self.take_bookkeeping(&row, &meta, &env.node);
+        self.owe_receipts(std::slice::from_ref(&row), "delivered", None);
         let row = Arc::new(row);
         let _ = self.events.send(row.id);
         Ok(Some(row))
+    }
+
+    /* Receipts and undelivered notices */
+
+    /// The readers who owe receipts for a row: private mail or a room post (not a broadcast) from an agent to at most
+    /// MAX_RECEIPT_READERS others. Normalized names, without the sender.
+    pub fn receipt_readers(&self, r: &Row) -> Vec<String> {
+        if !(r.kind == "mail" || r.kind == "post") || r.mode != "private" || r.sender_sub.starts_with("node:")
+            || is_broadcast(&r.recipient) || r.thread == RECEIPTS_THREAD {
+            return vec![];
+        }
+        let sender = norm(&r.sender);
+        let names: Vec<String> = r.readers.as_deref().unwrap_or("").split(',')
+            .filter(|n| !n.is_empty() && **n != *sender).map(String::from).collect();
+        if names.len() > MAX_RECEIPT_READERS { vec![] } else { names }
+    }
+
+    /// Queues the receipts of `kind` this node's agents owe for `rows` (only `reader`'s, when given): for mail received
+    /// since this node sends receipts, written by a node that reads them (this one, or one that said so in sync).
+    pub fn owe_receipts(&self, rows: &[Row], kind: &'static str, reader: Option<&Caller>) {
+        let Ok(since) = self.store.receipts_since() else { return };
+        let held_now = || -> HashSet<String> { self.held().into_iter().map(|(n, _)| norm(&n)).collect() };
+        let mut held = held_now();
+        let mut reloaded = false;
+        let me = fmt_key(&self.seed.public());
+        let mut capable: Option<HashSet<String>> = None;
+        for r in rows.iter().filter(|r| r.received >= since && r.text.is_some()) {
+            for name in self.receipt_readers(r) {
+                if let Some(w) = reader {
+                    // The reader is signed in here; send_receipt still signs only with a key this node holds.
+                    if norm(&w.name) != name { continue; }
+                } else if !held.contains(&name) {
+                    // An identity file written a moment ago (the agent's first command) is read now.
+                    if reloaded { continue; }
+                    reloaded = true;
+                    self.reload_identities();
+                    held = held_now();
+                    if !held.contains(&name) { continue; }
+                }
+                let nodes = capable.get_or_insert_with(|| self.store.receipt_nodes().unwrap_or_default());
+                let kinds: &[&'static str] = if kind == "read" { &["delivered", "read"] } else { &[kind] };
+                for k in kinds {
+                    if r.writer == me || nodes.contains(&r.writer) {
+                        let _ = self.receipt_tx.send((r.env_id.clone(), name.clone(), k));
+                    } else if let Err(e) = self.store.wait_receipt(&r.env_id, &name, k, &r.writer) {
+                        tracing::warn!("receipt {}: {e:#}", islandmail_core::short_id(&r.env_id));
+                    }
+                }
+            }
+        }
+    }
+
+    /// `node` said in sync that it reads receipts: the receipts that waited for that are sent now.
+    pub fn receipt_node(&self, node: &str) {
+        match self.store.note_receipt_node(node) {
+            Ok(waiting) => for (of, agent, kind) in waiting {
+                let kind = if kind == "read" { "read" } else { "delivered" };
+                let _ = self.receipt_tx.send((of, agent, kind));
+            },
+            Err(e) => tracing::warn!("receipts: {e:#}"),
+        }
+    }
+
+    /// Sends one owed receipt (once per message, agent and kind) as private mail from that agent to the sender.
+    pub fn send_receipt(&self, of: &str, name: &str, kind: &str) -> Result<()> {
+        let Some(orig) = self.store.row_of(of)? else { return Ok(()) };
+        if !self.store.claim_receipt(of, name, kind)? {
+            return Ok(());
+        }
+        let agents = self.agents();
+        let who = members::named(&agents, name)
+            .map(|a| Caller { key: fmt_key(&a.key), name: a.name.clone(), sub: a.sub.clone(), exp_ms: i64::MAX })
+            .find(|w| self.local_key(w).is_some() && self.active(w));
+        let Some(who) = who else { return Ok(()) };
+        let at = now_ts();
+        let meta = json!({ "receipt": { "of": of, "kind": kind, "at": at } }).to_string();
+        let what = if kind == "read" { "was read by" } else { "reached the node of" };
+        // Short and of a fixed shape (no thread name), so a receipt stays in the smallest padding bucket.
+        let text = format!("{kind} receipt: your message {} {what} {} at {}Z", islandmail_core::short_id(of), who.name, &at[..16]);
+        let body = json!({ "to": orig.sender, "thread": RECEIPTS_THREAD, "mode": "private", "text": text, "meta": meta });
+        if let Err(e) = self.post(&who, &body) {
+            self.store.unclaim_receipt(of, name, kind)?;
+            tracing::warn!("{kind} receipt from {} for {}: {}", who.name, islandmail_core::short_id(of), e.message);
+        }
+        Ok(())
+    }
+
+    /// A receipt in a stored row counts when its sender is one of the message's readers.
+    fn take_bookkeeping(&self, row: &Row, meta: &islandmail_core::room::Meta, writer: &str) {
+        if let Some(rc) = &meta.receipt {
+            let reader = self.store.row_of(&rc.of).ok().flatten()
+                .is_some_and(|orig| self.receipt_readers(&orig).contains(&norm(&row.sender)));
+            if reader {
+                if let Err(e) = self.store.record_receipt(&rc.of, &row.sender, writer, &rc.kind, &rc.at) {
+                    tracing::warn!("receipt {}: {e:#}", islandmail_core::short_id(&row.env_id));
+                }
+                self.receipt_node(writer);
+            }
+        }
+    }
+
+    /// The receipts of a message for its sender: one entry per reader (name, host, delivered, read), readers with
+    /// none yet included (null times).
+    pub fn receipts_json(&self, r: &Row) -> Value {
+        let readers = self.receipt_readers(r);
+        let got = self.store.receipts_for(&r.env_id).unwrap_or_default();
+        let mut out: Vec<Value> = got.iter().map(|(agent, node, delivered, read)| json!({
+            "to": agent, "host": self.host_name(node), "delivered": delivered.clone().or_else(|| read.clone()), "read": read,
+        })).collect();
+        out.extend(readers.iter().filter(|n| !got.iter().any(|g| g.0 == **n))
+            .map(|n| json!({ "to": n, "host": null, "delivered": null, "read": null })));
+        Value::Array(out)
+    }
+
+    /// Undelivered notices: for each alarm now due, the readers whose home nodes send receipts but sent no delivery
+    /// receipt are named in a local notice to the sender. Needs nothing from the recipients' machines.
+    pub fn check_alarms(&self) {
+        let due = match self.store.take_due_alarms(now_millis()) {
+            Ok(d) if !d.is_empty() => d,
+            Ok(_) => return,
+            Err(e) => return tracing::warn!("alarms: {e:#}"),
+        };
+        let agents = self.agents();
+        let capable = self.store.receipt_nodes().unwrap_or_default();
+        let me = fmt_key(&self.seed.public());
+        let minutes = if self.opts.undelivered_minutes == 0 { 10 } else { self.opts.undelivered_minutes };
+        for env_id in due {
+            let Ok(Some(row)) = self.store.row_of(&env_id) else { continue };
+            let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
+            let missing: Vec<String> = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n)).filter_map(|n| {
+                let homes: Vec<String> = members::named(&agents, &n).flat_map(|a| a.homes.iter().map(fmt_key)).collect();
+                homes.iter().any(|h| *h == me || capable.contains(h)).then(|| {
+                    let mut hosts: Vec<String> = homes.iter().map(|h| self.host_name(h)).collect();
+                    hosts.dedup();
+                    format!("{n} (node {})", hosts.join(" or "))
+                })
+            }).collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let Some(sender) = agents.iter().find(|a| norm(&a.name) == norm(&row.sender) && a.sub == row.sender_sub) else { continue };
+            let text = format!(
+                "undelivered after {minutes} min: your message {} to {} (thread \"{}\", sent {}Z) has no delivery receipt \
+                 from {}. That node has not taken it: it may be down or unreachable. The message stays queued and goes \
+                 out when the node is back; there is no further notice.",
+                islandmail_core::short_id(&env_id), row.recipient, row.thread, &row.ts[..16.min(row.ts.len())], missing.join(", "));
+            match self.store.insert_notice(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text) {
+                Ok(Some(n)) => {
+                    tracing::info!("undelivered: {} to {} ({})", islandmail_core::short_id(&env_id), row.recipient, missing.join(", "));
+                    let _ = self.events.send(n.id);
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("undelivered notice for {}: {e:#}", islandmail_core::short_id(&env_id)),
+            }
+        }
+    }
+
+    /// The node's receipt worker: sends owed receipts as they are queued and checks alarms every 20 seconds.
+    pub async fn run_receipts(self: Arc<Self>) {
+        let Some(mut rx) = self.receipt_rx.lock().unwrap().take() else { return };
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
+        loop {
+            tokio::select! {
+                owed = rx.recv() => {
+                    let Some((of, name, kind)) = owed else { return };
+                    let n = self.clone();
+                    let r = tokio::task::spawn_blocking(move || n.send_receipt(&of, &name, kind)).await;
+                    if let Ok(Err(e)) = r {
+                        tracing::warn!("receipt: {e:#}");
+                    }
+                }
+                _ = tick.tick() => {
+                    let n = self.clone();
+                    let _ = tokio::task::spawn_blocking(move || n.check_alarms()).await;
+                }
+            }
+        }
     }
 
     /* Names */

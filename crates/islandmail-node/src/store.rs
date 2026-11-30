@@ -74,6 +74,14 @@ CREATE TABLE IF NOT EXISTS grants (env_id TEXT NOT NULL, key TEXT NOT NULL, ck T
 CREATE TABLE IF NOT EXISTS room_reads (viewer TEXT NOT NULL, thread TEXT NOT NULL, last_id INTEGER NOT NULL,
   PRIMARY KEY (viewer, thread));
 CREATE TABLE IF NOT EXISTS pending_blobs (id TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS receipts (of TEXT NOT NULL, agent TEXT NOT NULL, node TEXT NOT NULL, delivered TEXT, read TEXT,
+  PRIMARY KEY (of, agent, node));
+CREATE TABLE IF NOT EXISTS receipts_sent (of TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (of, agent, kind));
+CREATE TABLE IF NOT EXISTS receipt_nodes (node TEXT PRIMARY KEY, seen INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS receipts_waiting (of TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, node TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (of, agent, kind));
+CREATE INDEX IF NOT EXISTS receipts_waiting_node ON receipts_waiting (node);
+CREATE TABLE IF NOT EXISTS alarms (env_id TEXT PRIMARY KEY, due INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS queue_missing_blobs AFTER INSERT ON messages WHEN NEW.blobs != '[]' BEGIN
   INSERT OR IGNORE INTO pending_blobs SELECT value FROM json_each(NEW.blobs)
     WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE id=value);
@@ -137,6 +145,7 @@ impl Extra {
             return Extra { kind: "mail", ..Default::default() };
         }
         let kind = if !meta.grant.is_empty() { "grant" } else if meta.event.is_some() { "event" }
+                   else if meta.receipt.is_some() { "receipt" }
                    else if meta.room.is_some() { "post" } else { "mail" };
         let mentions = (!meta.mentions.is_empty())
             .then(|| format!(",{},", meta.mentions.iter().map(|m| norm(m)).collect::<Vec<_>>().join(",")));
@@ -160,7 +169,7 @@ pub fn public_files(files: &str) -> serde_json::Value {
 impl Row {
     /// Only originally wrapped keys can read. Private mail also requires the original addressed name.
     pub fn visible_to(&self, viewer: &Caller) -> bool {
-        self.text.is_some() && self.kind != "grant" && (viewer.is_node_view() || self.wrapped_to.split(',').any(|k| k == viewer.key)
+        self.text.is_some() && !HIDDEN_KINDS.contains(&self.kind.as_str()) && (viewer.is_node_view() || self.wrapped_to.split(',').any(|k| k == viewer.key)
             && (self.mode == "members"
                 || (self.mode == "private"
                     && self.readers.as_deref().is_some_and(|r| r.contains(&format!(",{},", norm(&viewer.name)))))))
@@ -233,14 +242,17 @@ const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode,
                      UNION SELECT key FROM grants WHERE grants.env_id = messages.env_id)), \
                     kind, meta, mentions, reply_to, received, json_extract(env, '$.node')";
 
+/// Kinds no reader is shown: key grants and receipts (shown with the message they are for).
+pub const HIDDEN_KINDS: [&str; 2] = ["grant", "receipt"];
+
 /// A viewer sees a row its node can read, whose content key was wrapped to the viewer's key (in the envelope or
 /// in a key grant), private rows only when addressed to it; never a key grant itself. A node view sees every row this
 /// node can read (the same three parameters, unused).
 fn visible_sql(viewer: &Caller) -> &'static str {
     if viewer.is_node_view() {
-        return "(text IS NOT NULL AND kind != 'grant' AND coalesce(?, ?, ?) IS NOT NULL)";
+        return "(text IS NOT NULL AND kind NOT IN ('grant', 'receipt') AND coalesce(?, ?, ?) IS NOT NULL)";
     }
-    "(text IS NOT NULL AND kind != 'grant' \
+    "(text IS NOT NULL AND kind NOT IN ('grant', 'receipt') \
       AND (mode = 'members' OR (mode = 'private' AND instr(readers, ?) > 0)) \
       AND (EXISTS (SELECT 1 FROM json_each(audience) WHERE value = ?) \
            OR EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id AND g.key = ?)))"
@@ -355,6 +367,7 @@ impl Store {
         db.create_scalar_function("addressed_to", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
             |c| Ok(islandmail_core::addr::addressed_to(c.get_raw(0).as_str()?, &[c.get_raw(1).as_str()?])))?;
 
+        db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('receipts_since', ?)", [islandmail_core::now_millis().to_string()])?;
         crate::invite::init(&db)?;
         Ok(Store { db: Mutex::new(db), _exclusive: exclusive })
     }
@@ -578,7 +591,7 @@ impl Store {
     pub fn heads(&self, thread: &str) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
         let mut st = db.prepare("SELECT env_id FROM (
-            SELECT env_id FROM messages WHERE thread = ?1 AND env_id NOT IN (
+            SELECT env_id FROM messages WHERE thread = ?1 AND day != 'local' AND env_id NOT IN (
                 SELECT p.value FROM messages m, json_each(m.parents) p WHERE m.thread = ?1
             ) ORDER BY ts DESC, env_id DESC LIMIT ?2
         ) ORDER BY env_id")?;
@@ -590,7 +603,7 @@ impl Store {
     /// Anti-entropy: BLAKE3 over the sorted envelope ids of each day (the day is the envelope's ts date).
     pub fn day_hashes(&self) -> Result<BTreeMap<String, String>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT day, env_id FROM messages ORDER BY day, env_id")?;
+        let mut st = db.prepare("SELECT day, env_id FROM messages WHERE day != 'local' ORDER BY day, env_id")?;
         let mut out = BTreeMap::new();
         let mut cur: Option<(String, blake3::Hasher, u64)> = None;
         let mut rows = st.query([])?;
@@ -616,14 +629,14 @@ impl Store {
 
     pub fn ids_for_day(&self, day: &str, after: &str, limit: usize) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT env_id FROM messages WHERE day = ? AND env_id > ? ORDER BY env_id LIMIT ?")?;
+        let mut st = db.prepare("SELECT env_id FROM messages WHERE day = ? AND day != 'local' AND env_id > ? ORDER BY env_id LIMIT ?")?;
         let ids = st.query_map(params![day, after, limit as i64], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(ids)
     }
 
     pub fn envelopes(&self, ids: &[String]) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT env FROM messages WHERE env_id = ?")?;
+        let mut st = db.prepare("SELECT env FROM messages WHERE env_id = ? AND day != 'local'")?;
         let mut out = Vec::new();
         for id in ids {
             if let Some(e) = st.query_row([id], |r| r.get::<_, String>(0)).optional()? {
@@ -927,7 +940,7 @@ impl Store {
     /// Distinct senders of a thread's readable rows (an open room's participants).
     pub fn room_senders(&self, thread: &str) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT DISTINCT sender FROM messages WHERE thread = ? AND text IS NOT NULL AND kind != 'grant' ORDER BY sender")?;
+        let mut st = db.prepare("SELECT DISTINCT sender FROM messages WHERE thread = ? AND text IS NOT NULL AND kind NOT IN ('grant', 'receipt') ORDER BY sender")?;
         let rows = st.query_map([thread], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -1054,9 +1067,134 @@ impl Store {
     }
 }
 
+/// (agent, writing node, delivered, read) of a message's receipts from one reader's node.
+pub type ReceiptRow = (String, String, Option<String>, Option<String>);
+
+/// Receipts, undelivered alarms and local notices.
+impl Store {
+    /// When this store started sending receipts (ms): mail received before then gets none.
+    pub fn receipts_since(&self) -> Result<i64> {
+        let db = self.db.lock().unwrap();
+        let v: String = db.query_row("SELECT v FROM settings WHERE k = 'receipts_since'", [], |r| r.get(0))?;
+        Ok(v.parse().unwrap_or(i64::MAX))
+    }
+
+    /// An envelope's row, whoever may read it (the node's own bookkeeping).
+    pub fn row_of(&self, env_id: &str) -> Result<Option<Row>> {
+        row_by(&self.db.lock().unwrap(), "env_id = ?", params![MAX_TEXT, env_id])
+    }
+
+    pub fn row_by_id(&self, id: i64) -> Result<Option<Row>> {
+        row_by(&self.db.lock().unwrap(), "id = ?", params![MAX_TEXT, id])
+    }
+
+    /// Claims the sending of one receipt: true the first time for (message, agent, kind).
+    pub fn claim_receipt(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind])? > 0)
+    }
+
+    pub fn unclaim_receipt(&self, of: &str, agent: &str, kind: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("DELETE FROM receipts_sent WHERE of = ? AND agent = ? AND kind = ?", params![of, norm(agent), kind])?;
+        Ok(())
+    }
+
+    /// Keeps the first time of each kind of receipt per (message, agent, writing node).
+    pub fn record_receipt(&self, of: &str, agent: &str, node: &str, kind: &str, at: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let (delivered, read) = if kind == "read" { (None, Some(at)) } else { (Some(at), None) };
+        db.execute("INSERT INTO receipts (of, agent, node, delivered, read) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE \
+                    SET delivered = coalesce(receipts.delivered, excluded.delivered), read = coalesce(receipts.read, excluded.read)",
+                   params![of, norm(agent), node, delivered, read])?;
+        db.execute("INSERT INTO receipt_nodes (node, seen) VALUES (?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen",
+                   params![node, islandmail_core::now_millis()])?;
+        Ok(())
+    }
+
+    /// Every receipt for a message.
+    pub fn receipts_for(&self, of: &str) -> Result<Vec<ReceiptRow>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT agent, node, delivered, read FROM receipts WHERE of = ? ORDER BY agent, node")?;
+        let rows = st.query_map([of], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// A node that sends receipts (it said so in sync, or one arrived from it). Returns the receipts that waited for
+    /// it to say so (message, agent, kind), which are removed.
+    pub fn note_receipt_node(&self, node: &str) -> Result<Vec<(String, String, String)>> {
+        let db = self.db.lock().unwrap();
+        db.execute("INSERT INTO receipt_nodes (node, seen) VALUES (?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen",
+                   params![node, islandmail_core::now_millis()])?;
+        let mut st = db.prepare("DELETE FROM receipts_waiting WHERE node = ? RETURNING of, agent, kind")?;
+        let rows = st.query_map([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// A receipt owed for mail from a node not yet known to read receipts: it waits (up to a week) for that node to
+    /// say so in sync.
+    pub fn wait_receipt(&self, of: &str, agent: &str, kind: &str, node: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let now = islandmail_core::now_millis();
+        db.execute("DELETE FROM receipts_waiting WHERE since < ?", [now - 7 * 86_400_000])?;
+        db.execute("INSERT OR IGNORE INTO receipts_waiting (of, agent, kind, node, since) VALUES (?, ?, ?, ?, ?)",
+                   params![of, norm(agent), kind, node, now])?;
+        Ok(())
+    }
+
+    pub fn receipt_nodes(&self) -> Result<HashSet<String>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT node FROM receipt_nodes")?;
+        let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_alarm(&self, env_id: &str, due_ms: i64) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("INSERT OR IGNORE INTO alarms (env_id, due) VALUES (?, ?)", params![env_id, due_ms])?;
+        Ok(())
+    }
+
+    /// Alarms due by `now_ms`, which are removed: each is checked once.
+    pub fn take_due_alarms(&self, now_ms: i64) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("DELETE FROM alarms WHERE due <= ? RETURNING env_id")?;
+        let rows = st.query_map([now_ms], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// A notice from this node to one of its agents: a local row (day "local") that is never offered to peers, shown
+    /// as mail from "islandmail" to `to` only (private, audience `to_key`).
+    pub fn insert_notice(&self, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str) -> Result<Option<Row>> {
+        let db = self.db.lock().unwrap();
+        let now = islandmail_core::now_millis();
+        let env_id = blake3::hash(&islandmail_core::random_bytes::<32>()).to_hex().to_string();
+        db.execute(
+            "INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, env, \
+             received, audience, kind) VALUES (?, 'local', ?, 'islandmail', 'node:islandmail', ?, ?, 'private', ?, ?, '[]', ?, ?, ?, 'mail')",
+            params![env_id, islandmail_core::ts_from_millis(now), to, thread, text, format!(",{},", norm(to)),
+                    json!({ "node": node_key }).to_string(), now, json!([to_key]).to_string()])?;
+        row_by(&db, "env_id = ?", params![MAX_TEXT, env_id])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_notices_are_never_offered_to_peers() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("notice-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        let store = Store::open(&dir.join("store"))?;
+        let n = store.insert_notice("ed25519:node", "alice", "ed25519:alice", "undelivered", "your mail")?.unwrap();
+        assert_eq!((n.sender.as_str(), n.recipient.as_str(), n.readers.as_deref()), ("islandmail", "alice", Some(",alice,")));
+        assert!(store.day_hashes()?.is_empty() && store.envelopes(std::slice::from_ref(&n.env_id))?.is_empty()
+                && store.heads("undelivered")?.is_empty());
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn peer_encryption_keys_refuse_conflicting_records_and_rollback_after_restart() -> Result<()> {

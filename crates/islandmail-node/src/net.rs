@@ -73,6 +73,9 @@ struct Resp {
     /// For `get`: how many of the requested ids this answer covers (the rest did not fit; ask again for them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     taken: Option<usize>,
+    /// For `certs`: this node sends and reads receipts (so its peers send it theirs and expect its delivery receipts).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    receipts: bool,
 }
 
 /// Rejects every connection (both directions) from or to a key that is not a node on the current member list, and
@@ -257,6 +260,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         }
         Req::Blob { id } => r.blob = node.store.get_blob(&id)?.map(|b| islandmail_core::b64u(&b)),
         Req::Certs => {
+            r.receipts = true;
             r.encryption_key = node.current_encryption_key();
             (r.certs, r.revocations, r.more_trust) = node.store.sync_trust(None, crate::store::MAX_SYNC_CERTS)?;
         }
@@ -419,6 +423,10 @@ impl Ctx {
             .await.context("connect timed out")??;
         let network = node.members.read().unwrap().network.clone();
         let trust = call(&conn, &network, &Req::Certs).await?;
+        if trust.receipts {
+            let (n, key) = (node.clone(), islandmail_core::keys::fmt_key(peer.as_bytes()));
+            tokio::task::spawn_blocking(move || n.receipt_node(&key)).await?;
+        }
         if let Some(record) = &trust.encryption_key {
             // A stale announcement near a clock boundary must not interrupt mail or revocation sync.
             if let Err(e) = record.verify(peer.as_bytes(), &network, islandmail_core::now_millis())

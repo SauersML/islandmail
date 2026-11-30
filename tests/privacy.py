@@ -58,10 +58,10 @@ def main():
         p = subprocess.run([sys.executable, im, *args], env=env, capture_output=True, text=True, timeout=120, cwd=work)
         return p.returncode, (p.stdout + p.stderr).strip()
 
-    def rows(h):
+    def rows(h, q="SELECT sender, recipient, thread, mode, text, env FROM messages"):
         db = sqlite3.connect("file:%s?mode=ro" % os.path.join(work, "data-" + h, "mail.sqlite"), uri=True, timeout=10)
         try:
-            return db.execute("SELECT sender, recipient, thread, mode, text, env FROM messages").fetchall()
+            return db.execute(q).fetchall()
         finally:
             db.close()
 
@@ -86,18 +86,21 @@ def main():
         got, _ = wait_for(lambda: "hello everyone" in texts("c") or None, timeout=30)
         check("carol reads the members mail at c", got)
         check("carol does not see the private mail", "the quiet words" not in texts("c"))
+        # bob's node sends alice delivered and read receipts (bob read it), themselves private mail that c holds sealed.
+        wait_for(lambda: sum(r[3] == "sealed" for r in rows("c")) >= 3 or None, timeout=30)
         sealed = [r for r in rows("c") if r[3] == "sealed"]
-        check("c keeps the private mail as one sealed row", len(sealed) == 1, str([r[:5] for r in rows("c")]))
-        if sealed:
-            sender, recipient, thread, _, text, env = sealed[0]
+        check("c keeps the private mail and its two receipts as sealed rows", len(sealed) == 3, str([r[:5] for r in rows("c")]))
+        for sender, recipient, thread, _, text, env in sealed:
             check("the sealed row has no sender, recipient, thread or text", (sender, recipient, thread, text) == ("", "", "", None))
-            leaks = [w for w in ("alice", "bob", "merger", "quiet", "private", '"to"', '"from"', '"thread"') if w in env]
+            leaks = [w for w in ("alice", "bob", "merger", "quiet", "private", "receipt", '"to"', '"from"', '"thread"') if w in env]
             check("the stored envelope names none of them", not leaks, str(leaks))
             e = json.loads(env)
             ct = base64.urlsafe_b64decode(e["ciphertext"] + "=" * (-len(e["ciphertext"]) % 4))
             check("its ciphertext is a padding bucket", padded(len(ct) - 40), str(len(ct)))
             check("its slots are a power of two", len(e["keys"]) >= 2 and len(e["keys"]) & (len(e["keys"]) - 1) == 0)
-        sizes = {len(json.loads(r[5])["ciphertext"]) for r in rows("c")}
+        receipts = {r[0] for r in rows("a", "SELECT env_id FROM messages WHERE kind = 'receipt'")}
+        check("alice's node holds bob's two receipts", len(receipts) == 2, str(receipts))
+        sizes = {len(json.loads(r[1])["ciphertext"]) for r in rows("c", "SELECT env_id, env FROM messages") if r[0] not in receipts}
         check("a short and a shorter message have the same size", len(sizes) == 1, str(sizes))
         log = open(os.path.join(work, "c.log")).read() if os.path.exists(os.path.join(work, "c.log")) else ""
         check("c's log does not show the private thread", "merger" not in log)
