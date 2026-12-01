@@ -537,7 +537,8 @@ def security_review_checks(cl, js, req, api, token):
         return out
     hidden, missing = answer("alice/vault"), answer("alice/nonesuch")
     check("a non-member gets exactly the answer for a nonexistent room (post, leave, add, remove, read, MCPL room_send)",
-          hidden == missing and all(x[1] in (404, True) for x in hidden), json.dumps([hidden, missing])[:900])
+          hidden == missing and all(x[1] in (404, True) for x in hidden),
+          json.dumps([[a, b] for a, b in zip(hidden, missing) if a != b or a[1] not in (404, True)])[:1500])
     check("and its post was not stored", "let me in" not in [m["text"] for m in (js("ops.bob", "room", "read", "alice/vault") or {}).get("messages", [])])
 
     # (3) A plain thread with no room events: private mail ops.eve cannot read, and members mail she can.
