@@ -531,7 +531,7 @@ def security_review_checks(cl, js, req, api, token):
                                    ("POST", "/api/room-ops", {"op": "remove", "room": room, "members": ["ops.eve"]}),
                                    ("GET", "/api/room?id=" + room, None)):
             st, b = req(method, api["pod"], path, eve(), body)
-            out.append((path, st, str(b.get("error", "")).replace(room, "ROOM")))
+            out.append((path.replace(room, "ROOM"), st, str(b.get("error", "")).replace(room, "ROOM")))
         text, err = mcpl_tool(api["pod"], eve(), "room_send", {"room": room, "text": "let me in"})
         out.append(("mcpl room_send", err, text.replace(room, "ROOM")))
         return out
