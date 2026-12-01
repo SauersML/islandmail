@@ -702,7 +702,7 @@ impl Node {
         let _ = self.outbound.try_send(env);
         let reaches = match &meta.room {
             Some(_) if !to.starts_with("room:") => self.reaches(&to, &who.sub),
-            Some(room) => self.room_reaches(room, &who.name),
+            Some(room) => self.room_reaches(room, who),
             None => self.reaches(&to, &who.sub),
         };
         Ok(Posted { row, reaches, repeated: false })
@@ -1587,8 +1587,12 @@ impl Node {
     pub fn room_plan(&self, room: &str, from: &str, event: Option<&islandmail_core::room::Event>, members: &MemberList,
                      agents: &[Agent]) -> Result<Plan, ApiError> {
         let state = self.room_state(room)?;
+        // A private room is hidden from anyone who is not (and was not) a member: every refusal to such a caller is the
+        // answer for a room that does not exist (same status, same text), as `room_view` gives.
+        let hidden = state.as_ref().is_some_and(|s| s.created && s.private() && !s.is_member(from) && !s.former.contains(&norm(from)));
         let (private, names) = islandmail_core::room::plan(room, state.as_ref(), from, event).map_err(|e| {
-            if e.to_string().contains("no room") { ApiError::new(404, self.room_absent(from, room)) } else { ApiError::new(403, format!("{e}")) }
+            if hidden || e.to_string().contains("no room") { ApiError::new(404, self.room_absent(from, room)) }
+            else { ApiError::new(403, format!("{e}")) }
         })?;
         // Members this host knows only through the creator's vouch: sealed to as well, in this room only.
         let vouched = self.room_vouched(room, members)?;
@@ -1616,13 +1620,13 @@ impl Node {
     }
 
     /// Who a room post reaches: the members (private) or the room's participants, not the sender.
-    pub fn room_reaches(&self, room: &str, from: &str) -> Vec<String> {
+    pub fn room_reaches(&self, room: &str, who: &Caller) -> Vec<String> {
         let state = self.room_state(room).ok().flatten();
         let mut out: Vec<String> = match state {
             Some(s) if s.private() || !s.members.is_empty() => s.members.keys().cloned().collect(),
-            _ => self.store.room_senders(room).unwrap_or_default(),
+            _ => self.store.room_senders(room, who).unwrap_or_default(),
         };
-        out.retain(|n| !islandmail_core::addr::same(n, from));
+        out.retain(|n| !islandmail_core::addr::same(n, &who.name));
         out.sort();
         out.dedup();
         out
@@ -1715,9 +1719,16 @@ impl Node {
                     _ => room.to_string(),
                 };
                 let members: Vec<&String> = s.members.keys().collect();
-                json!({ "id": room, "label": label, "kind": s.kind, "topic": s.topic, "creator": s.creator,
+                let mut info = json!({ "id": room, "label": label, "kind": s.kind, "topic": s.topic, "creator": s.creator,
                         "history": s.history.as_str(), "members": members, "former": s.former,
-                        "member": s.is_member(&who.name), "created": s.created })
+                        "member": s.is_member(&who.name), "created": s.created });
+                // Named a member by someone else and never posted here: not accepted. The creator vouches for the
+                // members' nodes, so this agent may get mail in the room from nodes its own host does not list.
+                if s.is_member(&who.name) && s.creator.as_deref().is_some_and(|c| c != me) && !self.store.wrote_in(room, &who.name)? {
+                    info["accepted"] = json!(false);
+                    info["added_by"] = json!(self.added_by(room, &me));
+                }
+                info
             }
             None => json!({ "id": room, "label": room, "kind": "open", "topic": "", "creator": null, "history": "full",
                             "members": senders, "participants": true, "member": senders.iter().any(|n| norm(n) == me),
@@ -1725,11 +1736,21 @@ impl Node {
         })
     }
 
+    /// Who last named `name` (normalized) a member of `room`, in a create or add event this node can read.
+    fn added_by(&self, room: &str, name: &str) -> Option<String> {
+        use islandmail_core::room::{Event, Meta};
+        self.store.room_events(room).unwrap_or_default().into_iter()
+            .filter(|(_, _, _, raw)| matches!(Meta::parse(raw).ok().and_then(|m| m.event),
+                Some(Event::Create { members, .. }) | Some(Event::Add { members }) if members.iter().any(|m| norm(m) == name)))
+            .max_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)))
+            .map(|(_, _, from, _)| from)
+    }
+
     /// `room_info` for a room the caller may see, else 404. An undiscoverable private room: only a member (or a former
     /// one) learns that it exists, its members or its topic. The node folds the events it can read for any of its
     /// agents, so every view of `room_info` goes through here.
     pub fn room_view(&self, who: &Caller, room: &str) -> Result<Value, ApiError> {
-        let info = self.room_info(who, room, &self.store.room_senders(room)?)?;
+        let info = self.room_info(who, room, &self.store.room_senders(room, who)?)?;
         let me = norm(&who.name);
         if who.is_node_view() {
             return Ok(info); // every room this node holds, a room whose creation has not reached it included
@@ -1816,7 +1837,7 @@ fn is_line_break(c: char) -> bool {
 }
 
 /// A header field kept on the header line: line breaks and other control characters become spaces.
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     s.chars().map(|c| if c.is_control() || is_line_break(c) || is_bidi(c) { ' ' } else { c }).collect()
 }
 

@@ -170,6 +170,11 @@ pub fn public_files(files: &str) -> serde_json::Value {
 }
 
 impl Row {
+    /// The room this row is shown in: its thread, unless it is plain mail naming a room's thread (`room_shaped`).
+    pub fn room(&self) -> Option<&str> {
+        (self.kind != "mail" || !room_shaped(&self.thread)).then_some(self.thread.as_str())
+    }
+
     /// Only originally wrapped keys can read. Private mail also requires the original addressed name.
     pub fn visible_to(&self, viewer: &Caller) -> bool {
         self.text.is_some() && !HIDDEN_KINDS.contains(&self.kind.as_str()) && (viewer.is_node_view() || self.wrapped_to.split(',').any(|k| k == viewer.key)
@@ -249,6 +254,15 @@ const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode,
 
 /// Kinds no reader is shown: key grants, receipts (shown with the message they are for) and view consents.
 pub const HIDDEN_KINDS: [&str; 3] = ["grant", "receipt", "consent"];
+
+/// A thread named like a CREATOR/NAME room or a DM. Anyone may name any thread, so plain mail (no room fields) in one
+/// is not a post in that room: it is shown as plain mail, never in the room (`Row::room`, `IN_ROOM`).
+pub fn room_shaped(thread: &str) -> bool {
+    islandmail_core::room::creator_of(thread).is_some() || islandmail_core::room::dm_pair(thread).is_some()
+}
+
+/// The rows a room's thread shows: everything but plain mail in a room-shaped thread (`room_shaped`).
+const IN_ROOM: &str = "NOT (kind = 'mail' AND room_shaped(thread))";
 
 /// A viewer sees a row its node can read, whose content key was wrapped to the viewer's key (in the envelope or
 /// in a key grant), private rows only when addressed to it; never a key grant itself. A node view sees every row this
@@ -370,6 +384,8 @@ impl Store {
         tx.execute_batch(&format!("PRAGMA user_version = {STORE_VERSION}"))?;
         tx.commit()?;
         use rusqlite::functions::FunctionFlags;
+        db.create_scalar_function("room_shaped", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |c| Ok(c.get_raw(0).as_str_or_null()?.is_some_and(room_shaped)))?;
         db.create_scalar_function("addressed_to", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
             |c| Ok(islandmail_core::addr::addressed_to(c.get_raw(0).as_str()?, &[c.get_raw(1).as_str()?])))?;
 
@@ -532,7 +548,7 @@ impl Store {
             args.push(Value::Integer(b));
         }
         if let Some(t) = &q.thread {
-            wh.push("thread = ?".into());
+            wh.push(format!("thread = ? AND {IN_ROOM}"));
             args.push(Value::Text(t.clone()));
         }
         if let Some(f) = &q.from {
@@ -604,7 +620,7 @@ impl Store {
         if q.latest.is_some() { window.reverse(); }
         let limit = q.latest.or(q.limit).unwrap_or(PAGE).clamp(0, PAGE) as usize;
         let name = format!(",{},", norm(&viewer.name));
-        let mut read = db.prepare(&format!("SELECT {COLS} FROM messages WHERE id=? AND {}", visible_sql(viewer)))?;
+        let mut read = db.prepare(&format!("SELECT {COLS} FROM messages WHERE id=? AND {IN_ROOM} AND {}", visible_sql(viewer)))?;
         page(window.iter().filter_map(|&i| {
             read.query_row(params![text_cap, nodes[i].0, name, viewer.key, viewer.key], read_row).optional().transpose()
         }), limit, q.latest.is_some())
@@ -941,7 +957,7 @@ impl Store {
              FROM (SELECT thread, COUNT(*) AS n, COALESCE(MAX(CASE WHEN kind != 'event' THEN id END), MAX(id)) AS last,
                           json_group_array(DISTINCT sender) AS senders
                    FROM messages WHERE {vis} GROUP BY thread) t
-             JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?", vis = visible_sql(viewer)))?;
+             JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?", vis = format!("{IN_ROOM} AND {}", visible_sql(viewer))))?;
         let k = &viewer.key;
         let rows = st
             .query_map(params![k, viewer.sub, name, k, k, name, k, viewer.sub, name, k, k, name, k, k, limit], |r| {
@@ -960,12 +976,23 @@ impl Store {
         Ok(rows)
     }
 
-    /// Distinct senders of a thread's readable rows (an open room's participants).
-    pub fn room_senders(&self, thread: &str) -> Result<Vec<String>> {
+    /// Distinct senders of a thread's rows the viewer can see (an open room's participants): a sender of mail the
+    /// viewer cannot read is not named to it.
+    pub fn room_senders(&self, thread: &str, viewer: &Caller) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT DISTINCT sender FROM messages WHERE thread = ? AND text IS NOT NULL AND kind NOT IN ('grant', 'receipt', 'consent') ORDER BY sender")?;
-        let rows = st.query_map([thread], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = db.prepare(&format!("SELECT DISTINCT sender FROM messages WHERE thread = ? AND {IN_ROOM} AND {} ORDER BY sender",
+                                         visible_sql(viewer)))?;
+        let rows = st.query_map(params![thread, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// Whether `name` wrote a room post or membership event in `thread` (it took part in the room, not only was added).
+    pub fn wrote_in(&self, thread: &str, name: &str) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT DISTINCT sender FROM messages WHERE thread = ? AND kind IN ('post', 'event') AND text IS NOT NULL")?;
+        let senders = st.query_map([thread], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(senders.iter().any(|s| islandmail_core::addr::same(s, name)))
     }
 
     pub fn mark_read(&self, viewer: &Caller, thread: &str, id: i64) -> Result<()> {
@@ -1258,6 +1285,23 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_mail_naming_a_room_thread_is_not_in_the_room() {
+        assert!(room_shaped("alice/plan") && room_shaped("dm:alice+bob"));
+        assert!(!room_shaped("general") && !room_shaped("dm:bob+alice") && !room_shaped("a/b/c"));
+        let row = |kind: &str, thread: &str| Row {
+            id: 1, env_id: String::new(), ts: String::new(), sender: "eve".into(), sender_sub: String::new(),
+            recipient: "bob".into(), thread: thread.into(), mode: "private".into(), text: Some("x".into()), len: 1,
+            files: "[]".into(), readers: None, wrapped_to: String::new(), kind: kind.into(), meta: None, mentions: None,
+            reply_to: None, received: 0, writer: String::new(),
+        };
+        assert_eq!(row("mail", "alice/plan").room(), None);
+        assert_eq!(row("mail", "dm:alice+bob").room(), None);
+        assert_eq!(row("mail", "general").room(), Some("general"));
+        assert_eq!(row("post", "alice/plan").room(), Some("alice/plan"));
+        assert_eq!(row("event", "alice/plan").room(), Some("alice/plan"));
+    }
 
     #[test]
     fn local_notices_are_never_offered_to_peers() -> Result<()> {

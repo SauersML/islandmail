@@ -1112,7 +1112,16 @@ def show_room_header(ident, info):
         line += "\ntopic: " + _one_line(info["topic"])
     if info["kind"] == "private":
         line += "\nnew members see " + ("the full history" if info.get("history") == "full" else "only later messages")
+    if info.get("accepted") is False:
+        line += "\n" + not_accepted(info)
     print(line + "\n")
+
+
+def not_accepted(info):
+    # Named a member by someone else, never posted here: the creator's vouch lets nodes this host does not list write
+    # to the room.
+    return "added by %s, not accepted: you have not posted here; mail in it may come from nodes your host does not " \
+           "list (leave to stop it)" % _one_line(info.get("added_by") or "someone")
 
 
 def show_compact(m, me, out=sys.stdout):
@@ -1180,6 +1189,8 @@ def cmd_rooms(a):
         if last.get("kind") == "event":
             said = "membership: %s %s" % (_one_line(last["from"]), snippet)
         print("%s %-30s %-24s %s · %s" % (mark, _one_line(label)[:30], unread, ago(last["ts"]), said))
+        if r.get("accepted") is False:
+            print("  " + not_accepted(r))
 
 
 def cmd_dm(a):
@@ -1199,7 +1210,8 @@ def cmd_reply(a):
             raise Fail("that is your own message; --dm answers its author")
         room_post(ident, dm_id(ident["name"], m["from"]), text, a.file, reply_to=m["env"])
         return
-    if m.get("room") or m["thread"].startswith("dm:"):
+    # Only a room post answers in its room: plain mail can name any thread, a room's or a DM's included.
+    if m.get("room"):
         room_post(ident, m["thread"], text, a.file, reply_to=m["env"])
         return
     # Plain mail: back to the sender and the other recipients, in its thread and mode.

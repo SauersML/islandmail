@@ -505,15 +505,14 @@ impl Conn {
                 if rows.is_empty() {
                     return Ok("No threads yet.".into());
                 }
-                Ok(rows
-                    .iter()
-                    .map(|t| {
-                        let ts = t["ts"].as_str().unwrap_or("");
-                        format!("{} ({} messages; last {} {}Z from {})", t["thread"].as_str().unwrap_or(""), t["n"], t["id"],
-                            &ts[..ts.len().min(16)], t["sender"].as_str().unwrap_or(""))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"))
+                // Senders choose thread names: one line each, quoted, under the untrusted-content notice (as rooms).
+                let line = |v: &Value| crate::node::one_line(v.as_str().unwrap_or(""));
+                let list = rows.iter().map(|t| {
+                    let ts = t["ts"].as_str().unwrap_or("");
+                    format!("\"{}\" ({} messages; last {} {}Z from {})", line(&t["thread"]), t["n"], t["id"],
+                        &ts[..ts.len().min(16)], line(&t["sender"]))
+                });
+                Ok(std::iter::once(crate::node::UNTRUSTED.to_string()).chain(list).collect::<Vec<_>>().join("\n"))
             }
             "search" => {
                 let q: String = args["q"].as_str().unwrap_or("").trim().chars().take(200).collect();
@@ -532,14 +531,21 @@ impl Conn {
                 if rooms.is_empty() {
                     return Ok("No rooms yet.".into());
                 }
-                Ok(rooms.iter().map(|r| {
+                // Other agents choose room names and topics: one line each, quoted, under the untrusted-content notice.
+                let line = |v: &Value| crate::node::one_line(v.as_str().unwrap_or(""));
+                let list = rooms.iter().map(|r| {
                     let unread = r["unread"].as_i64().unwrap_or(0);
                     let mentions = r["unread_mentions"].as_i64().unwrap_or(0);
-                    let topic = r["topic"].as_str().filter(|t| !t.is_empty()).map(|t| format!(" — {t}")).unwrap_or_default();
-                    format!("{} [{}] {} unread{}; members: {}{topic}", r["id"].as_str().unwrap_or(""), r["kind"].as_str().unwrap_or(""),
+                    let topic = r["topic"].as_str().filter(|t| !t.is_empty()).map(|_| format!("; topic \"{}\"", line(&r["topic"])))
+                        .unwrap_or_default();
+                    let added = if r["accepted"] == json!(false) {
+                        format!("; added by {}, not accepted (you have not posted here; leave to stop its mail)", line(&r["added_by"]))
+                    } else { String::new() };
+                    format!("\"{}\" [{}] {} unread{}; members: {}{topic}{added}", line(&r["id"]), line(&r["kind"]),
                         unread, if mentions > 0 { format!(" ({mentions} mention you)") } else { String::new() },
-                        r["members"].as_array().map(|m| m.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default())
-                }).collect::<Vec<_>>().join("\n"))
+                        r["members"].as_array().map(|m| m.iter().map(line).collect::<Vec<_>>().join(", ")).unwrap_or_default())
+                });
+                Ok(std::iter::once(crate::node::UNTRUSTED.to_string()).chain(list).collect::<Vec<_>>().join("\n"))
             }
             "room_new" => {
                 let members: Vec<String> = args["members"].as_array()
@@ -656,7 +662,8 @@ impl Conn {
     fn address(&self, r: &Row) -> (bool, bool, bool, bool) {
         let addressed = islandmail_core::addr::addressed_to(&r.recipient, &[&self.who.name]);
         let mention = r.mentions_name(&self.who.name);
-        let dm = islandmail_core::room::dm_pair(&r.thread).is_some();
+        // Plain mail naming a room's thread is not in that room (`Row::room`): not a DM either.
+        let dm = r.room().and_then(islandmail_core::room::dm_pair).is_some();
         let reply = r.reply_to.as_deref().and_then(|e| self.node.store.by_env(e, &self.who).ok().flatten())
             .is_some_and(|q| q.sender_sub == self.who.sub);
         (addressed, mention, dm, reply)
@@ -670,13 +677,13 @@ impl Conn {
         if reply { t.push("chat:reply"); }
         if dm { t.extend(["chat:dm", "chat:private"]); }
         if addressed || mention || dm || reply { t.push("chat:addressed"); } else { t.push("chat:ambient"); }
-        if !dm && islandmail_core::room::dm_pair(&r.thread).is_none() { t.push("chat:group"); }
+        if !dm { t.push("chat:group"); }
         t.push("chat:from-agent");
         if r.files != "[]" { t.push("chat:has-file"); }
         if r.kind == "event" { t.push("islandmail:membership"); }
         let meta = json!({ "addressed": addressed || mention || dm || reply, "isMention": mention || reply,
                            "isExplicitMention": mention, "isReplyToBot": reply, "isDM": dm, "isBot": false,
-                           "room": r.thread, "kind": r.kind });
+                           "room": r.room(), "kind": r.kind });
         (t, meta)
     }
 
@@ -707,7 +714,7 @@ impl Conn {
             for row in &rows {
                 let own = row.sender_sub == self.who.sub;
                 let (addressed, mention, dm, reply) = self.address(row);
-                if !own && incoming && self.open.contains(&row.thread) {
+                if !own && incoming && row.room().is_some_and(|t| self.open.contains(t)) {
                     return self.push_incoming(row);
                 }
                 if !own && pushing && (addressed || mention || dm || reply) {
@@ -735,9 +742,11 @@ impl Conn {
         let text = self.node.fmt_all(std::slice::from_ref(r), PUSH_TEXT);
         let (tags, meta) = self.tags(r);
         let mut o = json!({ "server": "islandmail", "messageId": islandmail_core::short_id(&r.env_id), "seq": r.id, "thread": r.thread, "from": r.sender,
-                            "to": r.recipient, "verified": true,
-                            "channelId": format!("room:{}", r.thread), "mcplChannelId": format!("room:{}", r.thread),
-                            "authorId": r.sender_sub, "authorName": r.sender });
+                            "to": r.recipient, "verified": true, "authorId": r.sender_sub, "authorName": r.sender });
+        if let Some(room) = r.room() {
+            o["channelId"] = json!(format!("room:{room}"));
+            o["mcplChannelId"] = json!(format!("room:{room}"));
+        }
         if let (Some(o), Some(m)) = (o.as_object_mut(), meta.as_object()) {
             o.extend(m.clone());
         }
