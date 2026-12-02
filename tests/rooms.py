@@ -114,6 +114,14 @@ def main():
         r = rooms("ops.bob").get(dm, {})
         check("a DM is listed under the other agent's name", r.get("label") == "alice" and r.get("kind") == "dm", json.dumps(r)[:200])
         check("the third agent does not see the DM", dm not in rooms("dev.carol"))
+        rc, out = cl("ops.bob", "room", "read", "@alice")
+        check("room read @NAME reads the DM", rc == 0 and "hi from alice" in out and "hi back" in out, out[-200:])
+        # `dm read alice` is a DM to an agent named "read": no trusted node holds that name, so it says so (404), not
+        # "key has not reached this node yet" (a beta tester waited a day for that key).
+        rc, out = cl("alice", "dm", "read", "ops.bob")
+        check("a DM to a name no trusted node holds says why and how to read a DM",
+              rc != 0 and "404" in out and "no node this host trusts holds the name read" in out and "room read @NAME" in out,
+              out[-300:])
 
         # A plain thread is an open room.
         rc, out = cl("alice", "send", "--open", "--to", "all", "--thread", "release", "plan v1 is out")
