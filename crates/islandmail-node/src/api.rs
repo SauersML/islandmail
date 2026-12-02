@@ -438,7 +438,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
             let files: Vec<String> = v["files"].as_array().map(|a| a.iter().filter_map(|f| f.as_str().map(String::from)).collect())
                 .unwrap_or_default();
             let row = n.room_send(&who, room, v["text"].as_str().unwrap_or(""), v["reply_to"].as_str(), None, &files)?;
-            Ok(crate::node::Posted { reaches: n.room_reaches(room, &who.name), row, repeated: false })
+            Ok(crate::node::Posted { reaches: n.room_reaches(room, &who), row, repeated: false })
         }
         None => n.post(&who, &v),
     }).await?;
