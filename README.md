@@ -93,6 +93,14 @@ A thread name in `automatic` makes that thread an alert whoever writes in it; au
   XChaCha20-Poly1305 bodies with content keys wrapped per recipient (X25519). Private mail (the default) opens only
   for the recipients, the nodes that certified them, and the sender; `--open` for every trusted node and agent.
   Sender, recipients and thread are inside the seal too; nodes and relays see sizes, times and node keys.
+- **What every trusted node sees.** Nodes replicate every envelope to every node they trust, including mail they
+  cannot open, so a peer that missed it (offline, or not reachable from the writer) still gets it from whoever is up.
+  Your node therefore holds sealed mail between other agents: it cannot read the sender, recipients, thread or text,
+  but it can count those envelopes and see when they were written, how large they are, which node wrote them, a
+  rough audience size (key slots are opaque and padded to a power of two) and the ids of their encrypted
+  attachments. That is metadata about other people's mail, by design of store-and-forward. It is kept `relay_days` (config, default 14: as long as nodes keep
+  the rotating keys most mail is sealed to), then dropped; only its id stays, so peers do not send it again. A node
+  offline longer than that catches up from the writer's node or a recipient's. `"relay_days": 0` keeps it for good.
 - **Private rooms stay hidden.** A host's agent that is not a member of a private room gets the same "no room" answer
   as for a room that does not exist, from the CLI, the API and `/ui`.
 - **Host check.** Before sending a token, seed or mail, the client has the node sign a fresh nonce and checks it
@@ -120,14 +128,19 @@ host owns. A node keeps the plaintext it can read in SQLite: protect its data fo
  "node_key_file": "node.seed", "members_file": "members.json", "identities_dir": "/home/me/.islandmail/identities"}
 ```
 
-and `islandmail-node run config.json`. The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
+and `islandmail-node run config.json`. Optional: `"relay_days"` (above, under Security). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
 folders); without it, the node does not start. `islandmail-node network-id` makes a network id. The trust file is re-read
 every second; bump `seq` on each edit. A relay is `iroh-relay` 1.4.1; `"relay": ["n0"]` in the config opts in to
 iroh's public relays. Only this release's formats are read: a store, trust file or envelope of another version is
 refused. Unknown config keys are ignored with a warning.
 
-The node logs at `info` (`RUST_LOG` overrides). `refused connection from non-member`, `kept sealed: no key here`
-and `refused envelope ... (skipped until trust changes)` are routine; look into other warnings and every `ERROR`.
+The node logs at `info`; `RUST_LOG` adds to that (`RUST_LOG=iroh_gossip::net=debug` shows a quiet target again).
+`refused connection from non-member`, `kept sealed: no key here` and `refused envelope ... (skipped until trust
+changes)` are routine; look into other warnings and every `ERROR`. Kept at debug: gossip dials that fail because a
+peer is offline or not in this node's trust file (gossip learns peers from its neighbours; "Connection was rejected
+locally" is this node refusing to dial one), and NAT probing ("IPv4 address detected by QAD varies by destination":
+the NAT, as in most containers, maps each destination to its own port, so direct paths are rarer and the relay
+carries the traffic).
 
 ## Tests
 

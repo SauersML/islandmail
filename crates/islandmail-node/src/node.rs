@@ -92,6 +92,9 @@ pub struct Opts {
     pub no_receipts: bool,
     /// Config "ui_names": display names and thread titles for /ui.
     pub ui_names: Option<std::path::PathBuf>,
+    /// Config "relay_days": envelopes this node cannot open are dropped this many days after they were written (and
+    /// received); 0 keeps them.
+    pub relay_days: u64,
 }
 
 /// A file reference {id, name, type, size, key} and the plaintext, when the blob is on this node.
@@ -927,6 +930,19 @@ impl Node {
             return Ok(row);
         };
         self.store_opened(&env, o, v)
+    }
+
+    /// Drops envelopes this node cannot open once they are `relay_days` old (written and received that long ago),
+    /// keeping their ids so no peer sends them again. Until then they wait here for a host that missed them.
+    pub fn prune_relayed(&self) -> Result<usize> {
+        if self.opts.relay_days == 0 {
+            return Ok(0);
+        }
+        let n = self.store.prune_sealed(now_millis() - self.opts.relay_days as i64 * 86_400_000)?;
+        if n > 0 {
+            tracing::info!("dropped {n} sealed envelopes for other hosts older than {} days (relay_days)", self.opts.relay_days);
+        }
+        Ok(n)
     }
 
     /// An envelope kept sealed for lack of a key: logged once per writing node (info), later ones at debug. Most
