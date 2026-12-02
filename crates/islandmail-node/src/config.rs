@@ -44,10 +44,14 @@ pub struct Config {
     pub undelivered_minutes: u64,
     #[serde(default = "default_true")]
     pub receipts: bool,
+    /// Days this node keeps envelopes it cannot open (mail for other hosts, kept to pass on to peers that missed it);
+    /// 0 keeps them for good. Default 14, the life of a node's rotating encryption keys.
+    #[serde(default = "default_relay_days")]
+    pub relay_days: u64,
 }
 
-const KEYS: [&str; 12] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
-                          "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "receipts"];
+const KEYS: [&str; 13] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
+                          "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "receipts", "relay_days"];
 
 fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
     #[derive(Deserialize)]
@@ -70,6 +74,10 @@ fn default_true() -> bool {
 
 fn default_undelivered() -> u64 {
     10
+}
+
+fn default_relay_days() -> u64 {
+    crate::store::RELAY_DAYS
 }
 
 impl Config {
