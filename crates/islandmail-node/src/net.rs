@@ -85,6 +85,9 @@ struct Resp {
 struct MemberGate {
     node: Arc<Node>,
     open: Arc<std::sync::Mutex<Vec<WeakConnectionHandle>>>,
+    /// Non-member keys already logged at info (later attempts are debug): a peer whose own trust file lists this node
+    /// keeps dialing, which is routine (README) and would otherwise fill the log.
+    refused: Arc<std::sync::Mutex<std::collections::HashSet<EndpointId>>>,
 }
 
 impl MemberGate {
@@ -128,7 +131,12 @@ impl EndpointHooks for MemberGate {
             open.push(conn.weak_handle());
             AfterHandshakeOutcome::accept()
         } else {
-            tracing::warn!("refused connection from non-member {}", id.fmt_short());
+            let mut seen = self.refused.lock().unwrap();
+            if seen.len() < 10_000 && seen.insert(id) {
+                tracing::info!("refused connection from non-member {} (later ones at debug)", id.fmt_short());
+            } else {
+                tracing::debug!("refused connection from non-member {}", id.fmt_short());
+            }
             AfterHandshakeOutcome::Reject { error_code: 403u32.into(), reason: b"not a member node".to_vec() }
         }
     }
@@ -598,7 +606,7 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
     let network = node.members.read().unwrap().network.clone();
     *node.encryption_key.write().unwrap() = Some(keys.rotate(&node.seed, &network, islandmail_core::now_millis())?);
     *node.epoch_keys.write().unwrap() = keys.retained()?;
-    let gate = MemberGate { node: node.clone(), open: Default::default() };
+    let gate = MemberGate { node: node.clone(), open: Default::default(), refused: Default::default() };
     let lookup = MemoryLookup::new();
     let mode = relay_mode(&relay_entries(&node.members.read().unwrap(), &cfg.relay))?;
     let relay_map = mode.relay_map();
@@ -707,6 +715,22 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
             tokio::time::sleep(Duration::from_secs(2)).await;
             let n = held.clone();
             let _ = tokio::task::spawn_blocking(move || crate::invite::complete_held(&n)).await;
+        }
+    }));
+
+    // Mail for other hosts is kept relay_days, then dropped (first pass a minute after start, then hourly).
+    let pruning = node.clone();
+    tasks.push(tokio::spawn(async move {
+        let mut wait = Duration::from_secs(60);
+        loop {
+            tokio::time::sleep(wait).await;
+            wait = Duration::from_secs(3600);
+            let n = pruning.clone();
+            match tokio::task::spawn_blocking(move || n.prune_relayed()).await {
+                Ok(Err(e)) => tracing::error!("dropping old sealed envelopes: {e:#}"),
+                Err(e) => tracing::error!("dropping old sealed envelopes: {e}"),
+                Ok(Ok(_)) => {}
+            }
         }
     }));
 

@@ -83,17 +83,26 @@ fn revoke(path: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Routine on any network, so not warnings here (README): gossip dials to peers that are offline or that this node's
+/// trust file does not list (iroh-gossip learns peers from its neighbours; the member gate refuses the others:
+/// "Connection was rejected locally"), refused or failed handshakes from keys that are not members, relay throttling at
+/// start, and NAT probing ("IPv4 address detected by QAD varies by destination": a NAT that maps each destination to
+/// its own port, as in most containers; the relay carries the traffic). RUST_LOG adds to these instead of replacing
+/// them, so `RUST_LOG=info` stays quiet; name a target to see it again (`RUST_LOG=iroh_gossip::net=debug`).
+const QUIET: &str = "islandmail_node=info,iroh=warn,iroh_gossip=warn,iroh_gossip::net=error,iroh::protocol=error,\
+                     iroh::socket::transports::relay::actor=error,iroh::socket::remote_map=error,iroh::net_report=error";
+
+fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    let extra = rust_log.map(str::trim).filter(|s| !s.is_empty());
+    let directives = extra.map_or_else(|| QUIET.to_string(), |e| format!("{QUIET},{e}"));
+    tracing_subscriber::EnvFilter::try_new(&directives).unwrap_or_else(|e| {
+        eprintln!("RUST_LOG {extra:?} ignored: {e}");
+        tracing_subscriber::EnvFilter::new(QUIET)
+    })
+}
+
 async fn run(path: &Path) -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                // Routine on any network, so not warnings here (README "Logs"): gossip dials to peers that are offline,
-                // refused or failed handshakes from keys that are not members, relay throttling at start.
-                .unwrap_or_else(|_| "islandmail_node=info,iroh=warn,iroh_gossip=warn,iroh_gossip::net=error,\
-                                     iroh::protocol=error,iroh::socket::transports::relay::actor=error,\
-                                     iroh::socket::remote_map=error".into()),
-        )
-        .init();
+    tracing_subscriber::fmt().with_env_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref())).init();
     let open_files = raise_open_files();
     let cfg = config::Config::load(path)?;
     let listen = loopback(&cfg.api_listen, "api_listen")?;
@@ -128,6 +137,7 @@ async fn run(path: &Path) -> Result<()> {
         ui_names: cfg.ui_names.clone(),
         undelivered_minutes: cfg.undelivered_minutes.max(1),
         no_receipts: !cfg.receipts,
+        relay_days: cfg.relay_days,
     };
     store.bind_roster(&seed.public(), &members)?;
     let node = Arc::new(node::Node::new(store, members, seed, opts, out_tx));
@@ -209,4 +219,22 @@ fn raise_open_files() -> u64 {
 #[cfg(not(unix))]
 fn raise_open_files() -> u64 {
     8192
+}
+
+#[cfg(test)]
+mod tests {
+    /// Beta report: behind NAT in a container (RUST_LOG=info) the log filled with "gossip dial failed: Connection was
+    /// rejected locally" and "IPv4 address detected by QAD varies by destination": RUST_LOG replaced the quiet
+    /// defaults. It now adds to them, and still overrides a target it names.
+    #[test]
+    fn rust_log_adds_to_the_quiet_targets() {
+        let quiet = super::log_filter(Some("info")).to_string();
+        for t in ["iroh_gossip::net=error", "iroh::net_report=error", "iroh::protocol=error"] {
+            assert!(quiet.contains(t), "{t} missing from {quiet}");
+        }
+        let asked = super::log_filter(Some("iroh_gossip::net=debug")).to_string();
+        assert!(asked.contains("iroh_gossip::net=debug") && !asked.contains("iroh_gossip::net=error"), "{asked}");
+        assert_eq!(super::log_filter(None).to_string(), super::log_filter(Some(" ")).to_string());
+        assert!(super::log_filter(Some("=[bad")).to_string().contains("iroh::net_report=error"));
+    }
 }

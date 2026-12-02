@@ -21,6 +21,9 @@ pub const MAX_TEXT: i64 = 100_000;
 pub const MAX_CERTS_PER_NODE: i64 = 1000;
 /// Most certificates (and revocations) one sync answer carries.
 pub const MAX_SYNC_CERTS: usize = 10_000;
+/// Default days to keep envelopes this node cannot open (config "relay_days"): as long as nodes keep the rotating
+/// encryption keys most mail is sealed to (`encryption_keys`), so a node offline for less still catches up here.
+pub const RELAY_DAYS: u64 = 14;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS node_encryption_keys (node TEXT PRIMARY KEY, epoch INTEGER NOT NULL, record TEXT NOT NULL);
@@ -85,6 +88,9 @@ CREATE INDEX IF NOT EXISTS receipts_waiting_node ON receipts_waiting (node);
 CREATE TABLE IF NOT EXISTS alarms (env_id TEXT PRIMARY KEY, due INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS ui_consent (name TEXT PRIMARY KEY, consent INTEGER NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+-- Envelopes this node could not open and dropped after relay_days: only the id and day, so anti-entropy counts them
+-- as held (no peer sends them again) and day hashes still match peers that keep them.
+CREATE TABLE IF NOT EXISTS pruned (env_id TEXT PRIMARY KEY, day TEXT NOT NULL) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS queue_missing_blobs AFTER INSERT ON messages WHEN NEW.blobs != '[]' BEGIN
   INSERT OR IGNORE INTO pending_blobs SELECT value FROM json_each(NEW.blobs)
     WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE id=value);
@@ -435,9 +441,36 @@ impl Store {
         Ok(())
     }
 
+    /// Held here, or dropped after relay_days (not fetched again).
     pub fn has(&self, env_id: &str) -> Result<bool> {
         let db = self.db.lock().unwrap();
-        Ok(db.query_row("SELECT 1 FROM messages WHERE env_id = ?", [env_id], |_| Ok(())).optional()?.is_some())
+        Ok(db.query_row("SELECT 1 FROM messages WHERE env_id = ?1 UNION ALL SELECT 1 FROM pruned WHERE env_id = ?1",
+                        [env_id], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// Drops envelopes this node cannot open (sealed rows: mail for other hosts) written and received before
+    /// `cutoff_ms`, keeping only their ids (`pruned`), and the attachment blobs no remaining message or upload names.
+    /// Sealed rows a key grant names stay. Returns how many envelopes went.
+    pub fn prune_sealed(&self, cutoff_ms: i64) -> Result<usize> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let cutoff_ts = islandmail_core::ts_from_millis(cutoff_ms);
+        let old = "FROM messages WHERE mode = 'sealed' AND text IS NULL AND day != 'local' AND ts < ?1 AND received < ?2
+                   AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id)";
+        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS prune_blobs (id TEXT PRIMARY KEY) WITHOUT ROWID;
+                          DELETE FROM prune_blobs;")?;
+        let with_blobs = old.replacen("FROM messages", "FROM messages, json_each(messages.blobs) j", 1);
+        tx.execute(&format!("INSERT OR IGNORE INTO prune_blobs SELECT j.value {with_blobs}"), params![cutoff_ts, cutoff_ms])?;
+        tx.execute(&format!("INSERT OR IGNORE INTO pruned (env_id, day) SELECT env_id, day {old}"), params![cutoff_ts, cutoff_ms])?;
+        let n = tx.execute(&format!("DELETE {old}"), params![cutoff_ts, cutoff_ms])?;
+        for t in ["blobs", "pending_blobs"] {
+            tx.execute(&format!("DELETE FROM {t} WHERE {t}.id IN (SELECT p.id FROM prune_blobs p)
+                                 AND NOT EXISTS (SELECT 1 FROM messages m, json_each(m.blobs) j WHERE j.value = {t}.id)
+                                 AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.id = {t}.id)"), [])?;
+        }
+        tx.execute("DELETE FROM prune_blobs", [])?;
+        tx.commit()?;
+        Ok(n)
     }
 
     /// The visible row of an agent-signed message, by its sender signature (canonical base64url).
@@ -642,7 +675,9 @@ impl Store {
     /// Anti-entropy: BLAKE3 over the sorted envelope ids of each day (the day is the envelope's ts date).
     pub fn day_hashes(&self) -> Result<BTreeMap<String, String>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT day, env_id FROM messages WHERE day != 'local' ORDER BY day, env_id")?;
+        // Dropped envelopes (`pruned`) count as held: the hash matches peers that keep them, and no peer resends them.
+        let mut st = db.prepare("SELECT day, env_id FROM messages WHERE day != 'local'
+                                 UNION SELECT day, env_id FROM pruned ORDER BY day, env_id")?;
         let mut out = BTreeMap::new();
         let mut cur: Option<(String, blake3::Hasher, u64)> = None;
         let mut rows = st.query([])?;
@@ -1054,6 +1089,8 @@ impl Store {
     /// Record a key grant: `keys` may now read `env_id` with content key `ck`. Ok(true) when new.
     pub fn put_grant(&self, env_id: &str, keys: &[String], ck: &str, grant_env: &str, thread: &str) -> Result<bool> {
         let db = self.db.lock().unwrap();
+        // A grant for an envelope dropped after relay_days: forget the drop, so the next sync fetches it again.
+        db.execute("DELETE FROM pruned WHERE env_id = ?", [env_id])?;
         let mut n = 0;
         for k in keys {
             n += db.execute("INSERT OR IGNORE INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, ?, ?)",
@@ -1285,6 +1322,56 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Beta report: a node kept every envelope it could not open (mail for other hosts) for good, so it could count
+    /// and time other people's mail indefinitely. Sealed rows past relay_days go, their ids stay: day hashes still
+    /// match peers that keep them and sync does not fetch them again; a key grant for one makes sync fetch it again.
+    #[test]
+    fn sealed_mail_for_others_is_dropped_after_relay_days() -> Result<()> {
+        use islandmail_core::envelope::Draft;
+        use islandmail_core::keys::{fmt_key, Seed};
+        use islandmail_core::{Attest, Body, Mode};
+        let dir = std::env::temp_dir().join(format!("prune-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        let store = Store::open(&dir.join("store"))?;
+        let (writer, reader) = (Seed::generate(), Seed::generate());
+        let day_ms = 86_400_000;
+        let now = islandmail_core::now_millis();
+        let seal = |ms: i64, blob: &str| -> Envelope {
+            let body = Body { text: "for another host".into(), files: vec![], salt: islandmail_core::b64u(&[7u8; 16]), meta: String::new() };
+            let attest = Attest { key: fmt_key(&reader.public()), digest: String::new(), sig: "s".into(), cert: None };
+            Envelope::seal(Draft { thread: "t", parents: vec![], ts: islandmail_core::ts_from_millis(ms), from: "bob", to: "bob",
+                                   mode: Mode::Private, body: &body, blobs: vec![blob.into()], attest,
+                                   recipients: &[reader.public()] }, &writer).unwrap()
+        };
+        let (old, fresh, granted) = (seal(now - 20 * day_ms, "blob-old"), seal(now - day_ms, "blob-fresh"), seal(now - 20 * day_ms, "blob-g"));
+        let sealed = Extra { kind: "mail", ..Default::default() };
+        for e in [&old, &fresh, &granted] {
+            let received = islandmail_core::parse_ts(&e.ts).unwrap();
+            store.insert_with(e, None, None, "[]", None, received, &sealed)?.unwrap();
+        }
+        for b in ["blob-old", "blob-fresh", "blob-g"] {
+            store.put_blob(b, b"ciphertext", now)?;
+        }
+        store.put_grant(&granted.id, &["k".into()], "ck", "grant-env", "t")?;
+        let before = store.day_hashes()?;
+
+        assert_eq!(store.prune_sealed(now - 14 * day_ms)?, 1, "only the old sealed envelope without a grant");
+        assert!(store.envelopes(std::slice::from_ref(&old.id))?.is_empty() && store.get_blob("blob-old")?.is_none());
+        assert!(store.has(&old.id)?, "counted as held: sync does not fetch it again");
+        assert!(store.get_blob("blob-fresh")?.is_some() && store.get_blob("blob-g")?.is_some());
+        assert_eq!(store.envelopes(&[fresh.id.clone(), granted.id.clone()])?.len(), 2);
+        assert_eq!(store.day_hashes()?, before, "day hashes still match peers that keep it");
+        assert!(store.ids_for_day(old.day(), "", 100)?.iter().all(|i| *i != old.id), "never offered to peers");
+        assert_eq!(store.prune_sealed(now - 14 * day_ms)?, 0);
+
+        // A key grant for it later (a room this host was added to): forget the drop, so sync fetches it again.
+        store.put_grant(&old.id, &["k".into()], "ck", "grant-env-2", "t")?;
+        assert!(!store.has(&old.id)? && store.day_hashes()? != before);
+        drop(store);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 
     #[test]
     fn plain_mail_naming_a_room_thread_is_not_in_the_room() {

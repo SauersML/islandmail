@@ -92,6 +92,9 @@ pub struct Opts {
     pub no_receipts: bool,
     /// Config "ui_names": display names and thread titles for /ui.
     pub ui_names: Option<std::path::PathBuf>,
+    /// Config "relay_days": envelopes this node cannot open are dropped this many days after they were written (and
+    /// received); 0 keeps them.
+    pub relay_days: u64,
 }
 
 /// A file reference {id, name, type, size, key} and the plaintext, when the blob is on this node.
@@ -929,6 +932,19 @@ impl Node {
         self.store_opened(&env, o, v)
     }
 
+    /// Drops envelopes this node cannot open once they are `relay_days` old (written and received that long ago),
+    /// keeping their ids so no peer sends them again. Until then they wait here for a host that missed them.
+    pub fn prune_relayed(&self) -> Result<usize> {
+        if self.opts.relay_days == 0 {
+            return Ok(0);
+        }
+        let n = self.store.prune_sealed(now_millis() - self.opts.relay_days as i64 * 86_400_000)?;
+        if n > 0 {
+            tracing::info!("dropped {n} sealed envelopes for other hosts older than {} days (relay_days)", self.opts.relay_days);
+        }
+        Ok(n)
+    }
+
     /// An envelope kept sealed for lack of a key: logged once per writing node (info), later ones at debug. Most
     /// are mail for others; one that should open here waits for a key grant.
     fn note_sealed(&self, env: &Envelope) {
@@ -1342,6 +1358,22 @@ fn capped_keys(keys: impl IntoIterator<Item = PublicKey>) -> Result<Vec<PublicKe
     Ok(keys)
 }
 
+/// Why a DM to `other` cannot be sealed here. Only a name this host's trust file pins or gives to a node can still
+/// get a key (its certificate is on its way: 409, try again). Any other name never will: a typo or a command word
+/// (`dm read alice` is a DM to "read"), or an agent known only through a room creator's vouch, which reaches that
+/// room only. Saying "not reached yet" for those had people waiting for a key that was never coming.
+fn dm_unknown(members: &MemberList, other: &str) -> ApiError {
+    let same = |n: &str| islandmail_core::addr::same(n, other);
+    if members.members.iter().any(|m| same(&m.name)) || members.nodes.iter().any(|n| n.covers(other)) {
+        return ApiError::new(409, format!("{other}'s key has not reached this node yet; try again soon"));
+    }
+    ApiError::new(404, format!(
+        "no node this host trusts holds the name {other}, so a DM cannot be sealed to it: check the name (islandmail who \
+         lists the agents known here; to read a DM: islandmail room read @NAME). An agent you meet in a room through \
+         its creator's vouch can be answered in that room; a DM needs this host's trust file to list its node (an \
+         invite from its host, or islandmail accept)"))
+}
+
 /// Where a room post goes: its `to`, mode, exact keys and (private rooms) member names.
 pub struct Plan {
     pub to: String,
@@ -1608,7 +1640,7 @@ impl Node {
                 let other = if norm(from) == a { b } else { a };
                 // Sealed without the other agent's key, a DM would never open for them.
                 if !agents.iter().chain(vouched.iter()).any(|x| islandmail_core::addr::same(&x.name, &other)) {
-                    return Err(ApiError::new(409, format!("{other}'s key has not reached this node yet; try again soon")));
+                    return Err(dm_unknown(members, &other));
                 }
                 other
             }
@@ -2322,6 +2354,38 @@ pub(crate) mod tests {
     /// The node holds `agent` as `name`, as if its identity file were in identities_dir.
     fn hold(node: &Node, name: &str, agent: &Seed) {
         node.opts.identities.write().unwrap().push((name.to_string(), agent.clone()));
+    }
+
+    /// Beta report: `dm read alice` (a DM to an agent named "read") and a DM to an agent known only through a room
+    /// vouch both answered 409 "key has not reached this node yet", so people waited for a key that never comes.
+    /// Only a name the trust file gives a node (or pins) is still on its way; any other is a 404 that says why.
+    #[test]
+    fn dm_to_a_name_no_trusted_node_holds_says_so() {
+        let (mac, _, _, list) = homes();
+        let (dana, eve) = (Seed::generate(), Seed::generate());
+        hold(&mac, "dana", &dana);
+        assert_eq!(mac.certify(&proof(&dana, "dana", &mac)).unwrap().0, 201);
+        let plan = |other: &str| mac.room_plan(&islandmail_core::room::dm_id("dana", other), "dana", None, &list, &mac.agents());
+
+        // A name in the namespace of a trusted node ("ops."), certificate not here yet: wait for it.
+        let e = plan("ops.bob").err().unwrap();
+        assert_eq!(e.status, 409, "{}", e.message);
+        assert!(e.message.contains("has not reached this node yet"), "{}", e.message);
+
+        // No trusted node holds these names: never coming, so say what to do instead.
+        for other in ["read", "hierophant"] {
+            let e = plan(other).err().unwrap();
+            assert_eq!(e.status, 404, "{other}: {}", e.message);
+            assert!(e.message.contains(&format!("no node this host trusts holds the name {other}")), "{}", e.message);
+            assert!(e.message.contains("room read @NAME"), "{}", e.message);
+        }
+
+        // Once the certificate is here the DM is sealed to the other agent and its node.
+        hold(&mac, "h.eve", &eve);
+        assert_eq!(mac.certify(&proof(&eve, "h.eve", &mac)).unwrap().0, 201);
+        let p = plan("h.eve").unwrap();
+        assert_eq!(p.to, "h.eve");
+        assert!(p.keys.contains(&eve.public()) && p.keys.contains(&dana.public()));
     }
 
     #[test]
