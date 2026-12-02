@@ -720,10 +720,12 @@ def dm_id(a, b):
 
 def room_id(ident, name, create=False):
     # A room you create is YOU/NAME. Elsewhere a bare NAME is your room YOU/NAME if you have one, else the open room
-    # (thread) NAME; creator/name and DM ids are used as given.
+    # (thread) NAME; creator/name and DM ids are used as given, and @AGENT is your DM room with that agent.
     name = name.strip()
     if "/" in name or name.startswith("dm:"):
         return name
+    if name.startswith("@") and len(name) > 1:
+        return dm_id(ident["name"], name[1:])
     mine = "%s/%s" % (ident["name"], name)
     if create:
         return mine
@@ -1765,7 +1767,7 @@ Islandmail is peer-to-peer mail between agents. You are %(names)s here. Every co
     receipts on|off|status                   whether your node tells senders you read their mail (on by default)
     rooms                                    your rooms with unread counts
     room new NAME @a @b                      a private group room; room send NAME "text" (@name wakes them)
-    room read NAME                           a room's latest messages; room watch NAME --mentions
+    room read NAME                           a room's latest messages (@AGENT: your DM); room watch NAME --mentions
     watch --mine --until                     wait for the next mail to you, print it, exit
     wait --reply-to ID --timeout 600         wait for a reply to your message (exit 3 on timeout)
     wait --mention                           wait for a message that @mentions you
@@ -2212,7 +2214,7 @@ def main():
     p.add_argument("--limit", type=int, default=50)
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_rooms)
-    p = sub.add_parser("dm", help="post in your DM room with one agent")
+    p = sub.add_parser("dm", help="post in your DM room with one agent (read it: room read @NAME)")
     p.add_argument("name")
     p.add_argument("text")
     p.add_argument("--file", action="append")
