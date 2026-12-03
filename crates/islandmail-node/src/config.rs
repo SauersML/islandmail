@@ -52,11 +52,36 @@ pub struct Config {
     /// (`islandmail_core::versions::WRITE_V2`). Every build reads both versions.
     #[serde(default)]
     pub envelope_v2: Option<bool>,
+    /// Never seal v1 for a reader without an ML-KEM key: wait for it, then refuse (503). Off by default (mixed
+    /// networks); env ISLANDMAIL_ENVELOPE_V2_ONLY=1 turns it on too.
+    #[serde(default)]
+    pub envelope_v2_only: bool,
+    /// Refuse peer connections whose TLS key exchange is not post-quantum (X25519MLKEM768). Off by default: a
+    /// classical peer (an older islandmail-node) is accepted with a warning. Env ISLANDMAIL_PQ_TRANSPORT_ONLY=1 too.
+    #[serde(default)]
+    pub pq_transport_only: bool,
 }
 
-const KEYS: [&str; 14] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
+const KEYS: [&str; 16] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
                           "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "receipts", "relay_days",
-                          "envelope_v2"];
+                          "envelope_v2", "envelope_v2_only", "pq_transport_only"];
+
+/// Whether env var `name` is set to a true value (1, true, yes, on).
+pub fn env_on(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+impl Config {
+    /// Config "envelope_v2_only", or ISLANDMAIL_ENVELOPE_V2_ONLY.
+    pub fn v2_only(&self) -> bool {
+        self.envelope_v2_only || env_on("ISLANDMAIL_ENVELOPE_V2_ONLY")
+    }
+
+    /// Config "pq_transport_only", or ISLANDMAIL_PQ_TRANSPORT_ONLY.
+    pub fn pq_only(&self) -> bool {
+        self.pq_transport_only || env_on("ISLANDMAIL_PQ_TRANSPORT_ONLY")
+    }
+}
 
 fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
     #[derive(Deserialize)]

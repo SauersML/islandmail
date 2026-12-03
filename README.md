@@ -110,10 +110,13 @@ running machine. Run a node only on a host you trust with the mail of every agen
   for the recipients, the nodes that certified them, and the sender; `--open` for every trusted node and agent.
   Sender, recipients and thread are inside the seal; nodes and relays see only the metadata listed next.
 - **Post-quantum status.** A recorded copy of today's traffic should stay sealed even if X25519 falls later (to a
-  quantum computer or otherwise). Node-to-node connections (sync, gossip, join) use TLS 1.3 with the hybrid
-  X25519MLKEM768 key exchange only: a node refuses any peer connection that negotiated a classical group, in both
-  directions ("post-quantum TLS key exchange (X25519MLKEM768) required: upgrade islandmail-node"), so nodes from
-  before this change cannot sync with upgraded ones until they upgrade; mail waits and syncs then. TLS to relay and
+  quantum computer or otherwise). Node-to-node connections (sync, gossip, join) use TLS 1.3 and offer the hybrid
+  X25519MLKEM768 key exchange first, so two nodes of this release always use it. A node from before it (classical
+  TLS only) is still accepted, both directions, so a network can upgrade one node at a time; the node logs a warning
+  naming that peer ("uses classical TLS key exchange ... an older islandmail-node"), at most hourly per peer. Once
+  every node has upgraded, set `"pq_transport_only": true` (or env `ISLANDMAIL_PQ_TRANSPORT_ONLY=1`): the node then
+  refuses any peer connection that negotiated a classical group ("post-quantum TLS key exchange (X25519MLKEM768)
+  required: upgrade islandmail-node"); mail for such a peer waits and goes through other nodes. TLS to relay and
   DNS servers prefers the hybrid group but may fall back, since those carry only end-to-end encrypted QUIC. Message
   bodies are XChaCha20-Poly1305 under random 256-bit keys (post-quantum as they stand). Their keys are wrapped per
   recipient: envelope v1 with X25519 alone (not post-quantum: a v1 envelope recorded now opens to whoever breaks
@@ -134,12 +137,18 @@ running machine. Run a node only on a host you trust with the mail of every agen
   mail with the identity seed alone. The identity key is wrapped to only as a
   bootstrap: while a node's current epoch record has not reached the writer (a node that just joined), or for a
   pinned agent with no home node in the audience; in v2 that wrap is hybrid too.
-- **Migration to envelope v2.** Nodes write v2 by default. The release before this one read v2 and published
-  ML-KEM keys but wrote v1; upgrade every node in a network to at least that release before this one (nodes older
-  than it cannot read v2), or set `"envelope_v2": false` until they have. A node writing v2 never adds a
-  classical-only slot: mail to a reader whose ML-KEM key it lacks (a node that has not upgraded or not synced yet) is
-  not sent, with an error (503) that names that reader (the API first waits up to 20 s for a sync to bring it). Members mail to the whole network waits up to 15 s for a member's key, then goes to every member whose ML-KEM key the writer has, so one member node that is listed but never came online does not hold up everyone's mail; that node does not get it. A key grant that hands on a v2 envelope's key (a member added
-  to a private room) is always sealed v2, and readers refuse one sealed v1. v1 envelopes stay readable for good, so
+- **Migration to envelope v2.** Nodes write v2 when they can, and fall back to v1 while a network mixes releases:
+  a message whose readers all have ML-KEM keys here (nodes of this release, after one sync) is sealed v2; one with a
+  reader whose ML-KEM key this node lacks (an older node, which cannot read v2, or one not synced yet) is sealed v1
+  for everyone, with a warning naming that reader. A v2 envelope never carries a classical-only slot. Nodes of any
+  release can therefore be upgraded in any order and keep exchanging mail. Once every node runs this release, set
+  `"envelope_v2_only": true` (or env `ISLANDMAIL_ENVELOPE_V2_ONLY=1`): mail to a reader whose ML-KEM key is missing
+  is then not sent, with an error (503) that names that reader (the API first waits up to 20 s for a sync to bring
+  it), and members mail waits up to 15 s for a member's key, then goes to every member whose key it has, so a listed
+  node that never came online does not hold up everyone's mail. `"envelope_v2": false` writes v1 only. A key grant
+  that hands on a v2 envelope's key (a member added to a private room) is always sealed v2, and readers refuse one
+  sealed v1; adding a member waits up to 15 s for its ML-KEM key, and a member on an older node (no key) gets the
+  room's v1 history only, the v2 messages it could not read anyway. v1 envelopes stay readable for good, so
   mail written before the switch still opens; it stays only as strong as X25519 against a recorded copy.
 - **What every trusted node sees.** Nodes replicate every envelope to every node they trust, including mail they
   cannot open, so a peer that missed it (offline, or not reachable from the writer) still gets it from whoever is up.
@@ -200,7 +209,7 @@ host owns.
  "node_key_file": "node.seed", "members_file": "members.json", "identities_dir": "/home/me/.islandmail/identities"}
 ```
 
-and `islandmail-node run config.json`. Optional: `"relay_days"` and `"envelope_v2"` (above, under Security). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
+and `islandmail-node run config.json`. Optional: `"relay_days"`, `"envelope_v2"`, `"envelope_v2_only"` and `"pq_transport_only"` (above, under Security; the last two are off by default and are for once every node in the network has upgraded). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
 folders); without it, the node does not start. `islandmail-node network-id` makes a network id. The trust file is re-read
 every second; bump `seq` on each edit. A relay is `iroh-relay` 1.4.1; `"relay": ["n0"]` in the config opts in to
 iroh's public relays. Only this release's formats are read: a store, trust file or envelope of another version is

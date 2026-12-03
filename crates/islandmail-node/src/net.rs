@@ -93,14 +93,15 @@ struct Resp {
     receipts: bool,
 }
 
-/// The one TLS key exchange a peer connection may use: hybrid X25519 + ML-KEM-768 (post-quantum), so recorded peer
-/// traffic stays sealed against a future quantum computer or a break of X25519 alone.
+/// The TLS key exchange peer connections use: hybrid X25519 + ML-KEM-768 (post-quantum), so recorded peer traffic
+/// stays sealed against a future quantum computer or a break of X25519 alone. Offered first, so two nodes of this
+/// release always agree on it; a classical peer (an older node) is accepted with a warning unless `pq_transport_only`.
 pub const PEER_KEY_EXCHANGE: rustls::NamedGroup = rustls::NamedGroup::X25519MLKEM768;
 
 /// TLS for iroh: aws-lc-rs, hybrid group first. The classical groups after it are offered only so TLS to relay and
 /// DNS-over-HTTPS servers (which iroh runs with this same provider) works with servers that lack ML-KEM; those carry
-/// no peer plaintext (peer QUIC through a relay is end-to-end encrypted). `RequirePostQuantum` holds every peer
-/// connection to PEER_KEY_EXCHANGE.
+/// no peer plaintext (peer QUIC through a relay is end-to-end encrypted). `PostQuantumGate` watches (or, strict,
+/// holds) every peer connection to PEER_KEY_EXCHANGE.
 pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
     Arc::new(rustls::crypto::CryptoProvider {
@@ -109,9 +110,11 @@ pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     })
 }
 
-/// Every endpoint this node binds: the provider above and the post-quantum gate.
-pub fn endpoint_builder() -> iroh::endpoint::Builder {
-    Endpoint::builder(presets::Minimal).crypto_provider(crypto_provider()).hooks(RequirePostQuantum)
+/// Every endpoint this node binds: the provider above and the post-quantum gate (`strict`: config
+/// `pq_transport_only`, refuse classical peers; otherwise accept them with a warning).
+pub fn endpoint_builder(strict: bool) -> iroh::endpoint::Builder {
+    Endpoint::builder(presets::Minimal).crypto_provider(crypto_provider())
+        .hooks(PostQuantumGate { strict, warned: Default::default() })
 }
 
 /// The key exchange group a connection's TLS handshake negotiated.
@@ -119,18 +122,41 @@ pub fn key_exchange(conn: &Connection) -> Option<rustls::NamedGroup> {
     conn.handshake_data()?.downcast::<noq_proto::crypto::rustls::HandshakeData>().ok()?.negotiated_key_exchange_group
 }
 
-/// Closes every peer connection, both directions and every protocol (join too), whose handshake did not use
-/// PEER_KEY_EXCHANGE: a node built before it (ring, classical only) is refused with a reason that says to upgrade.
-#[derive(Debug, Clone, Copy)]
-struct RequirePostQuantum;
+/// Every peer connection, both directions and every protocol (join too), whose handshake did not use
+/// PEER_KEY_EXCHANGE (a node built before it: ring, classical only): strict, it is closed with a reason that says to
+/// upgrade; otherwise it is accepted and the peer named in a warning (once an hour per peer), so a network can move
+/// to this release one node at a time.
+#[derive(Debug, Clone)]
+struct PostQuantumGate {
+    strict: bool,
+    warned: Arc<std::sync::Mutex<std::collections::HashMap<EndpointId, std::time::Instant>>>,
+}
 
 /// Close code for a peer whose TLS key exchange was not post-quantum (HTTP's "426 Upgrade Required").
 const NOT_POST_QUANTUM: u32 = 426;
 
-impl EndpointHooks for RequirePostQuantum {
+impl EndpointHooks for PostQuantumGate {
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
         match key_exchange(conn) {
             Some(PEER_KEY_EXCHANGE) => AfterHandshakeOutcome::accept(),
+            group if !self.strict => {
+                let peer = conn.remote_id();
+                let fresh = {
+                    let mut w = self.warned.lock().unwrap();
+                    let fresh = w.get(&peer).is_none_or(|t| t.elapsed() > Duration::from_secs(3600));
+                    if fresh {
+                        w.retain(|_, t| t.elapsed() < Duration::from_secs(3600));
+                        w.insert(peer, std::time::Instant::now());
+                    }
+                    fresh
+                };
+                if fresh {
+                    tracing::warn!("connection with {} uses classical TLS key exchange ({group:?}), not post-quantum: \
+                                    an older islandmail-node; upgrade it (pq_transport_only refuses such peers)",
+                                   peer.fmt_short());
+                }
+                AfterHandshakeOutcome::accept()
+            }
             group => {
                 tracing::info!("refused connection with {} over {group:?}: not post-quantum (an older islandmail-node?)",
                                conn.remote_id().fmt_short());
@@ -710,7 +736,7 @@ fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &
 }
 
 pub async fn start(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envelope>) -> Result<Net> {
-    let builder = endpoint_builder()
+    let builder = endpoint_builder(cfg.pq_only())
         .bind_addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, cfg.iroh_port))?;
     start_with(builder, cfg, node, outbound).await
 }
@@ -925,11 +951,11 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         let node = Arc::new(Node::new(Store::open(&dir.join("n.sqlite"))?, list, key.clone(), Opts::default(), tx));
         let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
-        let ep = endpoint_builder().bind_addr(local)?.relay_mode(RelayMode::Disabled)
+        let ep = endpoint_builder(false).bind_addr(local)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(key.bytes())).bind().await?;
         let router = Router::builder(ep.clone()).accept(JOIN_ALPN, JoinProto::new(node.clone())).spawn();
         let addr = EndpointAddr::new(ep.id()).with_ip_addr(ep.bound_sockets()[0]);
-        let outsider = endpoint_builder().bind_addr(local)?.relay_mode(RelayMode::Disabled).bind().await?;
+        let outsider = endpoint_builder(false).bind_addr(local)?.relay_mode(RelayMode::Disabled).bind().await?;
         // Any key may open join connections (keys are free); each sends one byte of a request and then nothing.
         let extra = 8;
         let mut held = Vec::new();
@@ -960,9 +986,10 @@ mod tests {
     }
 
     /// Two nodes' endpoints negotiate X25519MLKEM768, seen from both ends. A classical-only peer (an older node: ring,
-    /// no ML-KEM) is refused whichever side dials, with a reason that says to upgrade.
+    /// no ML-KEM) is accepted by default whichever side dials (a network upgrades one node at a time), and refused
+    /// with a reason that says to upgrade by a strict (pq_transport_only) node.
     #[tokio::test]
-    async fn peers_use_post_quantum_tls_and_refuse_classical_peers() -> Result<()> {
+    async fn peers_use_post_quantum_tls_and_strict_nodes_refuse_classical_peers() -> Result<()> {
         use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
         const ALPN: &[u8] = b"islandmail/test-pq";
         #[derive(Debug, Clone)]
@@ -983,11 +1010,11 @@ mod tests {
             b.bind_addr(local)?.relay_mode(RelayMode::Disabled).bind().await.map_err(anyhow::Error::from)
         };
         let (tx, mut rx) = mpsc::channel(4);
-        let server = bind(endpoint_builder()).await?;
+        let server = bind(endpoint_builder(true)).await?;
         let router = Router::builder(server.clone()).accept(ALPN, Seen(tx)).spawn();
         let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
 
-        let client = bind(endpoint_builder()).await?;
+        let client = bind(endpoint_builder(true)).await?;
         let conn = client.connect(addr.clone(), ALPN).await?;
         assert_eq!(key_exchange(&conn), Some(rustls::NamedGroup::X25519MLKEM768), "dialer side");
         let at_server = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?.context("server saw no connection")?;
@@ -1013,7 +1040,23 @@ mod tests {
         let dial = tokio::time::timeout(Duration::from_secs(10), client.connect(old_addr, ALPN)).await?;
         assert!(dial.is_err(), "a classical session was accepted by the new node");
 
+        // The default (not strict) accepts the older node both ways, over classical key exchange.
+        let (lax_tx, mut lax_rx) = mpsc::channel(4);
+        let lax = bind(endpoint_builder(false)).await?;
+        let lax_router = Router::builder(lax.clone()).accept(ALPN, Seen(lax_tx)).spawn();
+        let lax_addr = EndpointAddr::new(lax.id()).with_ip_addr(lax.bound_sockets()[0]);
+        let in_conn = tokio::time::timeout(Duration::from_secs(10), old.connect(lax_addr, ALPN)).await??;
+        assert_eq!(key_exchange(&in_conn), Some(rustls::NamedGroup::X25519), "older node dialing");
+        let seen = tokio::time::timeout(Duration::from_secs(10), lax_rx.recv()).await?.context("lax node saw nothing")?;
+        assert_eq!(seen, Some(rustls::NamedGroup::X25519), "accepted by the default node");
+        let old_addr = EndpointAddr::new(old.id()).with_ip_addr(old.bound_sockets()[0]);
+        let out_conn = tokio::time::timeout(Duration::from_secs(10), lax.connect(old_addr, ALPN)).await??;
+        assert_eq!(key_exchange(&out_conn), Some(rustls::NamedGroup::X25519), "dialing the older node");
+        in_conn.close(0u32.into(), b"done");
+        out_conn.close(0u32.into(), b"done");
+
         client.close().await;
+        lax_router.shutdown().await?;
         old_router.shutdown().await?;
         router.shutdown().await?;
         Ok(())
@@ -1075,20 +1118,20 @@ mod tests {
         for (i, key) in keys.into_iter().enumerate() {
             cfg.data_dir = dir.join(format!("node-{i}"));
             let (tx, rx) = mpsc::channel(4);
-            // Node 0 writes envelope v2 (the post-quantum release); node 1 keeps the default, so it reads v2 and writes v1.
+            // Node 0 writes envelope v2 only (no v1 fallback); node 1 writes v1, and reads v2.
             let opts = Opts { identities: std::sync::RwLock::new(vec![(format!("a{i}"), agents[i].clone())]),
-                              envelope_v2: Some(i == 0), ..Opts::default() };
+                              envelope_v2: Some(i == 0), envelope_v2_only: i == 0, ..Opts::default() };
             let start = if i == 0 { with_relay.clone() } else { list.clone() };
             let node = Arc::new(Node::new(Store::open(&dir.join(format!("{i}.sqlite")))?, start, key, opts, tx));
             node.certify_identities();
-            let net = start_with(endpoint_builder().clear_ip_transports(), &cfg, node.clone(), rx).await?;
+            let net = start_with(endpoint_builder(false).clear_ip_transports(), &cfg, node.clone(), rx).await?;
             hosts.push((node, net));
         }
         std::fs::write(&file, serde_json::to_vec(&with_relay)?)?;
         let (sender, _) = &hosts[0];
         let tok = islandmail_core::agent_token::mint(&agents[0], "a0", "agent:a0", &sender.seed.public(), islandmail_core::now_millis(), 60);
         let who = sender.verify(&tok).map_err(|e| anyhow::anyhow!(e.message))?;
-        // A v2 writer holds mail until it has every reader's ML-KEM key (node 1's, from a sync).
+        // A v2-only writer holds mail until it has every reader's ML-KEM key (node 1's, from a sync).
         let mail = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 match sender.post(&who, &serde_json::json!({"to": "all", "mode": "members", "text": "relay delivery"})) {
@@ -1147,7 +1190,7 @@ mod tests {
         let page = call(&peer, &network, &Req::CertsFor { issuer: issuer.clone() }).await?;
         assert!(!page.more_trust && page.certs.len() == 1 && page.certs[0].node == issuer);
 
-        let outsider = endpoint_builder().clear_ip_transports()
+        let outsider = endpoint_builder(false).clear_ip_transports()
             .relay_mode(relay_mode(std::slice::from_ref(&url))?).bind().await?;
         let attempt = tokio::time::timeout(Duration::from_secs(10), async {
             let conn = outsider.connect(at_relay, SYNC_ALPN).await?;
