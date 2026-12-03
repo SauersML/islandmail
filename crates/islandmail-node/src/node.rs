@@ -762,15 +762,23 @@ impl Node {
         let b = Body { text: text.clone(), files: files.clone(), salt: islandmail_core::b64u(&salt), meta: meta_raw.clone() };
         // Content keys of v2 envelopes travel only in v2 grants, whatever this node writes otherwise.
         let hybrid = self.writes_v2() || self.grants_v2(&meta);
-        let targets = self.wrap_targets(&members, &agents, &recipients, hybrid)?;
-        if let Some((key, _)) = targets.iter().find(|(_, t)| hybrid && t.kem.is_none()) {
-            // Envelope v2 never carries a classical-only slot: hold the send rather than weaken it.
-            let who = members.node_by_key(key).map(|n| format!("node {}", n.name))
-                .or_else(|| agents.iter().find(|a| a.key == *key).map(|a| format!("agent {}", a.name)))
-                .unwrap_or_else(|| fmt_key(key));
-            return Err(ApiError { status: 503, retry_after: Some(30), message: format!(
-                "{NO_KEM}{who}; that identity's node must run an islandmail-node that publishes ML-KEM keys and sync with \
-                 this one first") });
+        let mut targets = self.wrap_targets(&members, &agents, &recipients, hybrid)?;
+        let label = |key: &PublicKey| members.node_by_key(key).map(|n| format!("node {}", n.name))
+            .or_else(|| agents.iter().find(|a| a.key == *key).map(|a| format!("agent {}", a.name)))
+            .unwrap_or_else(|| fmt_key(key));
+        if hybrid && targets.iter().any(|(_, t)| t.kem.is_none()) {
+            // Envelope v2 never carries a classical-only slot. Mail to the whole network goes to every member whose
+            // ML-KEM key this node has (one never heard from, or offline since before it published one, does not hold
+            // up everyone's mail); mail to named readers is not sent until each of their keys is here.
+            if mode == Mode::Members && targets.iter().any(|(k, t)| t.kem.is_some() && *k != self.me()) {
+                let left: Vec<String> = targets.iter().filter(|(_, t)| t.kem.is_none()).map(|(k, _)| label(k)).collect();
+                tracing::warn!("members mail sealed without {} (no ML-KEM key from them yet)", left.join(", "));
+                targets.retain(|(_, t)| t.kem.is_some());
+            } else if let Some((key, _)) = targets.iter().find(|(_, t)| t.kem.is_none()) {
+                return Err(ApiError { status: 503, retry_after: Some(30), message: format!(
+                    "{NO_KEM}{}; that identity's node must run an islandmail-node that publishes ML-KEM keys and sync \
+                     with this one first", label(key)) });
+            }
         }
         let draft = Draft {
                 thread: &thread,
