@@ -191,3 +191,9 @@ cargo build --locked -p islandmail-node
 python -m pip install -r clients/requirements.txt websockets
 python tests/run.py --bin target/debug/islandmail-node
 ```
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your
+option. Unless you explicitly state otherwise, any contribution you submit for inclusion is dual licensed as above,
+without any additional terms or conditions.
