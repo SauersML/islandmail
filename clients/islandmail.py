@@ -1649,12 +1649,14 @@ def notify_room_choices(name):
 
 def notify_room_modes(ident):
     # {room: mode} for this agent: its own choice, else the room's wake hint; rooms with neither are absent
-    # (= mentions). DM rooms never take a setting. If the node can't list rooms, only the agent's own choices count.
+    # (= mentions). DM rooms never take a setting. A hint counts only in a room the agent is in and has accepted
+    # (posted in, or made): a room someone added it to can't pull its chatter in by topic. If the node can't list
+    # rooms, only the agent's own choices count.
     modes = {}
     try:
         for r in api(ident, "GET", "/api/rooms", timeout=10).get("rooms") or []:
             hint = room_wake_hint(r.get("topic"))
-            if hint and r.get("kind") != "dm":
+            if hint and r.get("kind") != "dm" and r.get("member", True) and r.get("accepted") is not False:
                 modes[str(r.get("id"))] = hint
     except Fail:
         pass
@@ -2205,6 +2207,8 @@ def cmd_notify_rooms(a):
         if r.get("kind") == "dm" or not r.get("member", True):
             continue
         hint = room_wake_hint(r.get("topic"))
+        if hint and r.get("accepted") is False:
+            hint = None  # not followed until the agent accepts the room (posts in it)
         if rid in own:
             print("%-32s %-9s your own choice (hint: %s)" % (rid, own[rid], hint or "none"))
         else:
