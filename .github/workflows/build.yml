@@ -157,6 +157,41 @@ jobs:
 
 
   # A pushed tag v* publishes a release from the binaries built and tested above at that exact commit.
+  # Mixed releases: this build's node and one built from a31b891 (before post-quantum TLS and envelope v2) exchange
+  # mail both ways on one network, as during a rollout one node at a time (tests/interop.py).
+  interop:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      OLD_REF: a31b8910aa39486271b103eeb0413ce5c6458b16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: interop
+          workspaces: |
+            . -> target
+            old -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build this node and the older one
+        run: |
+          git worktree add old "$OLD_REF"
+          cargo build --locked -p islandmail-node
+          (cd old && cargo build --locked -p islandmail-node)
+      - name: Old and new nodes exchange mail
+        run: |
+          python3 -m venv "$RUNNER_TEMP/interop"
+          "$RUNNER_TEMP/interop/bin/python" -m pip install -r clients/requirements.txt
+          "$RUNNER_TEMP/interop/bin/python" tests/interop.py --bin target/debug/islandmail-node \
+            --islandmail clients/islandmail.py --old-bin old/target/debug/islandmail-node \
+            --old-islandmail old/clients/islandmail.py
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build]

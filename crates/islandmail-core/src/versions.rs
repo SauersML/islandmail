@@ -1,7 +1,8 @@
 //! The formats this build reads and writes. Files and envelopes of any other version are refused.
 
-/// The envelope version written by default: v2 (hybrid X25519 + ML-KEM-1024 key wrap, post-quantum). This build
-/// reads v1 and v2; config `envelope_v2: false` writes v1 for a network that still has nodes reading only v1.
+/// The envelope version written by default: v2 (hybrid X25519 + ML-KEM-1024 key wrap, post-quantum) for readers
+/// whose ML-KEM keys the writer has, v1 for an audience with one it lacks (an older node) unless the node's config
+/// says `envelope_v2_only`. This build reads v1 and v2; config `envelope_v2: false` writes v1 only.
 pub const ENVELOPE: u32 = 2;
 /// Envelope versions this build opens.
 pub const ENVELOPES_READ: [u32; 2] = [1, 2];

@@ -98,15 +98,19 @@ pub struct Opts {
     pub relay_days: u64,
     /// Config "envelope_v2": write envelope v2 (hybrid, post-quantum key wrap); None: `versions::WRITE_V2`.
     pub envelope_v2: Option<bool>,
+    /// Config "envelope_v2_only" (or ISLANDMAIL_ENVELOPE_V2_ONLY=1): never fall back to v1 for a reader with no
+    /// ML-KEM key; such mail waits for the key, then is refused (503). Off by default while networks still mix
+    /// releases: a v2 writer then seals v1 for an audience with a reader whose ML-KEM key it lacks.
+    pub envelope_v2_only: bool,
 }
 
 /// A file reference {id, name, type, size, key} and the plaintext, when the blob is on this node.
 type FileRef = (Value, Option<Vec<u8>>);
 
-/// Start of the 503 a v2 writer answers when it lacks a reader's ML-KEM key (the API waits for a sync, then retries).
-/// How long members mail waits for a member's ML-KEM key (a sync with a node that just started) before it goes
-/// without that member.
+/// How long v2-only members mail waits for a member's ML-KEM key (a sync with a node that just started) before it
+/// goes without that member, and how long a room add waits for a new member's key before its v2 history is left out.
 const KEM_GRACE_MS: i64 = 15_000;
+/// Start of the 503 a v2 writer answers when it lacks a reader's ML-KEM key (the API waits for a sync, then retries).
 pub const NO_KEM: &str = "not sent: this node writes post-quantum envelopes (v2) and has no ML-KEM key for ";
 /// The one attachment limit, the same on every node: uploads, blobs fetched from peers and the peer response cap.
 pub const MAX_FILE: usize = 100 * 1024 * 1024;
@@ -281,6 +285,18 @@ impl Node {
     /// Whether this node writes envelope v2 (hybrid key wrap).
     pub fn writes_v2(&self) -> bool {
         self.opts.envelope_v2.unwrap_or(islandmail_core::versions::WRITE_V2)
+    }
+
+    /// Whether this node writes only v2 (no v1 fallback for a reader without an ML-KEM key).
+    pub fn v2_only(&self) -> bool {
+        self.opts.envelope_v2_only && self.writes_v2()
+    }
+
+    /// Whether every key that private mail from `who` to `to` is wrapped to has an ML-KEM key here (so it can be v2).
+    fn reads_v2(&self, who: &Caller, to: &str) -> Result<bool, ApiError> {
+        let (members, agents) = (self.members.read().unwrap().clone(), self.agents());
+        let recipients = Self::recipients(&members, &agents, to, &who.name, islandmail_core::Mode::Private)?;
+        Ok(self.wrap_targets(&members, &agents, &recipients, true)?.iter().all(|(_, t)| t.kem.is_some()))
     }
 
     /// The keys a message for `audience` is wrapped to (forward secrecy where possible), each with the identity it
@@ -776,11 +792,32 @@ impl Node {
         let parents = self.store.heads(&thread)?;
         let b = Body { text: text.clone(), files: files.clone(), salt: islandmail_core::b64u(&salt), meta: meta_raw.clone() };
         // Content keys of v2 envelopes travel only in v2 grants, whatever this node writes otherwise.
-        let hybrid = self.writes_v2() || self.grants_v2(&meta);
+        let grants_v2 = self.grants_v2(&meta);
+        let mut hybrid = self.writes_v2() || grants_v2;
         let mut targets = self.wrap_targets(&members, &agents, &recipients, hybrid)?;
         let label = |key: &PublicKey| members.node_by_key(key).map(|n| format!("node {}", n.name))
             .or_else(|| agents.iter().find(|a| a.key == *key).map(|a| format!("agent {}", a.name)))
             .unwrap_or_else(|| fmt_key(key));
+        if hybrid && !grants_v2 && !self.v2_only() && targets.iter().any(|(_, t)| t.kem.is_none()) {
+            // A mixed network (the default until every node runs a release that publishes ML-KEM keys): a reader whose
+            // ML-KEM key is not here (an older node, or one not synced yet) gets this message, sealed v1 for everyone.
+            let left: Vec<PublicKey> = targets.iter().filter(|(_, t)| t.kem.is_none()).map(|(k, _)| *k).collect();
+            let now = now_millis();
+            let new: Vec<String> = {
+                let mut missing = self.kem_missing.lock().unwrap();
+                left.iter().filter(|k| {
+                    let fresh = missing.get(k).is_none_or(|t| now - *t > 3_600_000);
+                    if fresh { missing.insert(**k, now); }
+                    fresh
+                }).map(label).collect()
+            };
+            if !new.is_empty() {
+                tracing::warn!("sealing v1 (classical key wrap): no ML-KEM key from {} (an older islandmail-node, or not \
+                                synced yet); v2 once every reader has one", new.join(", "));
+            }
+            hybrid = false;
+            targets = self.wrap_targets(&members, &agents, &recipients, false)?;
+        }
         if hybrid && targets.iter().any(|(_, t)| t.kem.is_none()) {
             // Envelope v2 never carries a classical-only slot. Mail to the whole network goes to every member whose
             // ML-KEM key this node has (one never heard from, or offline since before it published one, does not hold
@@ -945,6 +982,25 @@ impl Node {
         let ev = Event::Add { members: names.to_vec() };
         let (members, agents) = (self.members.read().unwrap().clone(), self.agents());
         let plan = self.room_plan(room, &who.name, Some(&ev), &members, &agents)?;
+        // Mixed network (not v2-only): a new member whose ML-KEM key is not here is waited for (a node that just
+        // joined syncs it within seconds), checked before anything is posted; after KEM_GRACE_MS it is taken for an
+        // older node, which gets the room and its v1 history (it cannot read v2 envelopes anyway).
+        let mut classical: HashSet<String> = HashSet::new();
+        if plan.mode == Mode::Private && self.writes_v2() && !self.v2_only() {
+            static WAITING: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
+            for n in names {
+                if self.reads_v2(who, n)? {
+                    continue;
+                }
+                let now = now_millis();
+                let first = *WAITING.lock().unwrap().get_or_insert_default().entry(format!("{room}|{}", norm(n))).or_insert(now);
+                if now - first < KEM_GRACE_MS {
+                    return Err(ApiError { status: 503, retry_after: Some(5), message: format!(
+                        "{NO_KEM}{n} yet (waiting a few seconds for it to sync before adding them to {room})") });
+                }
+                classical.insert(n.clone());
+            }
+        }
         let text = format!("added {}", names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(", "));
         self.post(who, &json!({ "to": plan.to, "thread": room, "text": text, "mode": plan.mode.as_str(), "room": room, "event": ev }))?;
         let mut note = String::new();
@@ -952,6 +1008,13 @@ impl Node {
             let full = self.room_state(room)?.is_some_and(|s| s.history == islandmail_core::room::History::Full);
             let keys = self.room_keys(who, room)?;
             for n in names {
+                let keys: Vec<Value> = if classical.contains(n) {
+                    let v1: Vec<Value> = keys.iter().filter(|k| self.stored_version(k["env"].as_str().unwrap_or(""))
+                        < islandmail_core::envelope::V2).cloned().collect();
+                    tracing::warn!("{room}: {n} has no ML-KEM key here (an older islandmail-node?): granted {} v1 \
+                                    messages, not the {} v2 ones it could not read", v1.len(), keys.len() - v1.len());
+                    v1
+                } else { keys.clone() };
                 for chunk in keys.chunks(500) {
                     let meta = serde_json::to_string(&json!({ "grant": chunk })).expect("JSON");
                     self.post(who, &json!({ "to": n, "thread": room, "mode": "private", "meta": meta,
@@ -2813,8 +2876,14 @@ pub(crate) mod tests {
         let (mut mac, mut pod, ops, bob) = sealed_net();
         mac.store.conn().execute("DELETE FROM identity_kems", []).unwrap(); // as before any sync
         mac.opts.envelope_v2 = Some(true);
+        assert!(!mac.v2_only(), "v1 fallback is the default while networks mix releases");
+        // Nothing from the pod yet (an older node, or not synced): by default the mail is sealed v1 and still arrives.
+        let env = stored(&mac, &mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "mixed network"})).unwrap());
+        assert_eq!(env.v, islandmail_core::envelope::V1);
+        assert_eq!(pod.ingest(env).unwrap().unwrap().text.as_deref(), Some("mixed network"));
+        // v2 only: no ML-KEM key for the pod, so the mail is held, not sealed classically.
+        mac.opts.envelope_v2_only = true;
         let msg = json!({"to": "dana", "mode": "private", "text": "post-quantum"});
-        // Nothing from the pod yet: no ML-KEM key for it, so the mail is held, not sealed classically.
         let e = match mac.post(&bob, &msg) { Err(e) => e, Ok(_) => panic!("sealed without the pod's ML-KEM key") };
         assert_eq!(e.status, 503);
         assert!(e.message.contains("no ML-KEM key for node pod"), "{}", e.message);
