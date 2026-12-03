@@ -728,7 +728,9 @@ impl Node {
         // Room fields: built from room/reply_to/event, or (grants, which the node itself sends) the exact JSON.
         let meta_raw = match body.get("meta") {
             Some(Value::String(m)) => m.clone(),
-            Some(Value::Null) | None => build_meta(body, &text, &thread)?,
+            Some(Value::Null) | None => build_meta(body, &text, &thread, &who.name, |room| {
+                self.room_state(room).ok().flatten().map(|s| s.members.keys().cloned().collect()).unwrap_or_default()
+            })?,
             Some(_) => return Err(ApiError::new(400, "meta must be the JSON text of the room fields")),
         };
         let meta = islandmail_core::room::Meta::parse(&meta_raw).map_err(|e| ApiError::new(400, format!("{e}")))?;
@@ -1554,14 +1556,22 @@ pub fn names_with_keys(agents: &[Agent], keys: &[String]) -> Vec<String> {
 }
 
 /// The room fields of a post the node signs itself: from `room` (true, or the room id), `reply_to` and `event`,
-/// with the text's @mentions. Empty when there are none.
-fn build_meta(body: &Value, text: &str, thread: &str) -> Result<String, ApiError> {
-    let mut m = islandmail_core::room::Meta { mentions: islandmail_core::room::mentions_in(text), ..Default::default() };
+/// with the text's @mentions. In a room, "@room" at the start of a line also mentions every current member but the
+/// sender (`members` of the room), listed in `room_mentions` too; "room" itself is never a name. Empty when there
+/// are none.
+fn build_meta(body: &Value, text: &str, thread: &str, sender: &str, members: impl FnOnce(&str) -> Vec<String>)
+              -> Result<String, ApiError> {
+    use islandmail_core::room;
+    let mut m = room::Meta { mentions: room::mentions_in(text), ..Default::default() };
+    m.mentions.retain(|n| n != "room");
     match body.get("room") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => {}
         Some(Value::Bool(true)) => m.room = Some(thread.to_string()),
         Some(Value::String(r)) => m.room = Some(r.clone()),
         Some(_) => return Err(ApiError::new(400, "room must be true or the room id")),
+    }
+    if let Some(r) = m.room.clone().filter(|_| room::room_call(text)) {
+        (m.mentions, m.room_mentions) = room::expand_room_call(std::mem::take(&mut m.mentions), &members(&r), sender);
     }
     if let Some(r) = body.get("reply_to").and_then(|r| r.as_str()) {
         m.reply_to = Some(r.to_string());
@@ -2165,6 +2175,31 @@ pub(crate) mod tests {
     use super::*;
     use islandmail_core::keys::fmt_key;
     use islandmail_core::{Member, NodeEntry};
+
+    #[test]
+    fn room_call_in_build_meta() {
+        // The six example texts: "@room" at the start of a line calls the room's members but the sender.
+        let members = || vec!["alice".to_string(), "bob".into(), "carol".into()];
+        let body = json!({"room": true});
+        let meta = |text: &str| {
+            let raw = build_meta(&body, text, "dana/lab", "alice", |_| members()).unwrap();
+            islandmail_core::room::Meta::parse(&raw).unwrap()
+        };
+        for (text, called) in [("@room heads up", true), ("first line\n@room look at this", true),
+                               ("  @room indented", true), ("no @room on purpose", false),
+                               ("write at-room, not @room", false), ("@Room caps", true)] {
+            let m = meta(text);
+            assert!(!m.mentions.iter().any(|n| n == "room"), "\"room\" is never a name: {text}");
+            let want: Vec<String> = if called { vec!["bob".into(), "carol".into()] } else { vec![] };
+            assert_eq!(m.room_mentions, want, "{text}");
+            assert_eq!(m.mentions, want, "{text}");
+        }
+        let m = meta("hi @bob\n@room too");
+        assert_eq!(m.mentions, vec!["bob", "carol"]);
+        assert_eq!(m.room_mentions, vec!["carol"], "a name written directly is not a room mention");
+        let raw = build_meta(&json!({}), "@room hello", "general", "alice", |_| members()).unwrap();
+        assert!(raw.is_empty(), "outside a room there is no call: {raw}");
+    }
 
     pub(crate) fn setup() -> (Node, Seed, Seed, MemberList, mpsc::Receiver<Envelope>) {
         let (node_a, node_b, alice) = (Seed::generate(), Seed::generate(), Seed::generate());
