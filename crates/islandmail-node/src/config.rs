@@ -48,10 +48,15 @@ pub struct Config {
     /// 0 keeps them for good. Default 14, the life of a node's rotating encryption keys.
     #[serde(default = "default_relay_days")]
     pub relay_days: u64,
+    /// Write envelope v2 (hybrid X25519 + ML-KEM-1024 key wrap). Unset: this build's default
+    /// (`islandmail_core::versions::WRITE_V2`). Every build reads both versions.
+    #[serde(default)]
+    pub envelope_v2: Option<bool>,
 }
 
-const KEYS: [&str; 13] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
-                          "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "receipts", "relay_days"];
+const KEYS: [&str; 14] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
+                          "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "receipts", "relay_days",
+                          "envelope_v2"];
 
 fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
     #[derive(Deserialize)]

@@ -19,6 +19,8 @@ pub const PAGE: i64 = 1000;
 pub const PAGE_CHARS: usize = 4_000_000;
 pub const MAX_TEXT: i64 = 100_000;
 pub const MAX_CERTS_PER_NODE: i64 = 1000;
+/// Identity ML-KEM key records kept (agents and nodes this node may wrap to).
+pub const MAX_IDENTITY_KEMS: i64 = 100_000;
 /// Most certificates (and revocations) one sync answer carries.
 pub const MAX_SYNC_CERTS: usize = 10_000;
 /// Default days to keep envelopes this node cannot open (config "relay_days"): as long as nodes keep the rotating
@@ -27,6 +29,8 @@ pub const RELAY_DAYS: u64 = 14;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS node_encryption_keys (node TEXT PRIMARY KEY, epoch INTEGER NOT NULL, record TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS node_hybrid_keys (node TEXT PRIMARY KEY, epoch INTEGER NOT NULL, record TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS identity_kems (key TEXT PRIMARY KEY, record TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS local_trust (id INTEGER PRIMARY KEY CHECK(id=1), node TEXT NOT NULL, roster TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -765,6 +769,62 @@ impl Store {
             anyhow::ensure!(matches, "peer encryption key rolled back or changed within an interval");
         }
         Ok(())
+    }
+
+    /// `remember_encryption_key` for the hybrid record: the first one seen for a peer in an interval survives restarts.
+    pub fn remember_hybrid_key(&self, key: &islandmail_core::node_key::NodeHybridKey) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let record = serde_json::to_string(key)?;
+        let changed = db.execute("INSERT INTO node_hybrid_keys VALUES (?1,?2,?3)
+            ON CONFLICT(node) DO UPDATE SET epoch=excluded.epoch, record=excluded.record
+            WHERE excluded.epoch > node_hybrid_keys.epoch",
+            params![key.node, key.epoch, record])?;
+        if changed == 0 {
+            let matches = db.prepare("SELECT 1 FROM node_hybrid_keys WHERE node=? AND epoch=? AND record->>'x25519'=?
+                AND record->>'mlkem'=?")?.exists(params![key.node, key.epoch, key.x25519, key.mlkem])?;
+            anyhow::ensure!(matches, "peer hybrid encryption key rolled back or changed within an interval");
+        }
+        Ok(())
+    }
+
+    pub fn peer_hybrid_keys(&self, nodes: &[String], epoch: i64) -> Result<Vec<islandmail_core::node_key::NodeHybridKey>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT record FROM node_hybrid_keys
+            WHERE node IN (SELECT value FROM json_each(?)) AND epoch=? ORDER BY node")?;
+        let rows = st.query_map(params![serde_json::to_string(nodes)?, epoch], |r| r.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    /// Keeps an identity's self-signed ML-KEM key (checked by the caller). The first one for a key stays: an identity
+    /// derives exactly one, so another record for the same key is refused. Ok(true) when new.
+    pub fn put_identity_kem(&self, r: &islandmail_core::kem::IdentityKem) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        let held: i64 = db.query_row("SELECT count(*) FROM identity_kems", [], |row| row.get(0))?;
+        let known: Option<String> = db.query_row("SELECT record->>'mlkem' FROM identity_kems WHERE key = ?", [&r.key],
+                                                 |row| row.get(0)).optional()?;
+        match known {
+            Some(k) => {
+                anyhow::ensure!(k == r.mlkem, "another ML-KEM key is already known for {}", r.key);
+                Ok(false)
+            }
+            None => {
+                anyhow::ensure!(held < MAX_IDENTITY_KEMS, "this node already holds {MAX_IDENTITY_KEMS} ML-KEM key records");
+                Ok(db.execute("INSERT OR IGNORE INTO identity_kems (key, record) VALUES (?, ?)",
+                              params![r.key, serde_json::to_string(r)?])? > 0)
+            }
+        }
+    }
+
+    /// The ML-KEM key an identity published, if this node has its record.
+    pub fn identity_kem(&self, key: &islandmail_core::keys::PublicKey) -> Result<Option<islandmail_core::kem::KemPublic>> {
+        let db = self.db.lock().unwrap();
+        let record: Option<String> = db.query_row("SELECT record FROM identity_kems WHERE key = ?",
+            [islandmail_core::keys::fmt_key(key)], |row| row.get(0)).optional()?;
+        drop(db);
+        let Some(record) = record else { return Ok(None) };
+        let (signer, ek) = serde_json::from_str::<islandmail_core::kem::IdentityKem>(&record)?.verify()?;
+        anyhow::ensure!(signer == *key, "stored ML-KEM key record is for another key");
+        Ok(Some(ek))
     }
 
     pub fn peer_encryption_keys(&self, nodes: &[String], epoch: i64) -> Result<Vec<islandmail_core::node_key::NodeEncryptionKey>> {

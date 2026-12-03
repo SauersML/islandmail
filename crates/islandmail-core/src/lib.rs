@@ -6,6 +6,7 @@ pub mod agent_token;
 pub mod cert;
 pub mod crypto;
 pub mod envelope;
+pub mod kem;
 pub mod keys;
 pub mod members;
 pub mod node_key;

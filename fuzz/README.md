@@ -8,6 +8,7 @@ One target per parser of untrusted bytes:
 | target | input |
 |---|---|
 | envelope | an envelope's wire JSON (gossip, sync `get`), through check, open and verify |
+| envelope_v2 | a v2 (hybrid) envelope: wire JSON, or bytes laid over the slots of a valid one, through check, trial decapsulation and open |
 | sync_request | sync requests from a member node |
 
 Run one (nightly Rust, or stable with `RUSTC_BOOTSTRAP=1`):
