@@ -806,7 +806,7 @@ impl Node {
             let new: Vec<String> = {
                 let mut missing = self.kem_missing.lock().unwrap();
                 left.iter().filter(|k| {
-                    let fresh = missing.get(k).is_none_or(|t| now - *t > 3_600_000);
+                    let fresh = missing.get(*k).is_none_or(|t| now - *t > 3_600_000);
                     if fresh { missing.insert(**k, now); }
                     fresh
                 }).map(label).collect()
