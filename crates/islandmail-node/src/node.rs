@@ -2063,7 +2063,15 @@ pub(crate) mod tests {
         let store = Store::open(&path).unwrap();
         store.bind_roster(&node_a.public(), &list).unwrap();
         let node = Node::new(store, list.clone(), node_a, opts, tx);
+        knows(&node, &[&node_b]);
         (node, alice, node_b, list, rx)
+    }
+
+    /// What sync brings a node before it writes v2: the signed ML-KEM records of these identities.
+    fn knows(node: &Node, seeds: &[&Seed]) {
+        for s in seeds {
+            node.store.put_identity_kem(&s.kem_record()).unwrap();
+        }
     }
 
     fn envelope(writer: &Seed, list: &MemberList, agent: &Seed, text: &str) -> Envelope {
@@ -2259,7 +2267,9 @@ pub(crate) mod tests {
     #[test]
     fn a_wrong_key_for_a_blob_does_not_shadow_the_real_one() {
         let (node, agent, node_b, mut list, _rx) = setup();
-        let bob_key = fmt_key(&Seed::generate().public());
+        let bob_seed = Seed::generate();
+        knows(&node, &[&bob_seed]);
+        let bob_key = fmt_key(&bob_seed.public());
         list.members.push(Member { name:"a.bob".into(), sub:"agent:bob@t".into(), key:bob_key.clone() });
         *node.members.write().unwrap() = list.clone();
         node.refresh();
@@ -2320,6 +2330,7 @@ pub(crate) mod tests {
         let post = json!({"to":"all", "mode": "members","text":"meeting notes"});
         let before = node.post(&who, &post).unwrap();
         let bob = Seed::generate();
+        knows(&node, &[&bob]);
         list.seq += 1;
         list.members.push(Member { name: "a.bob".into(), sub: "agent:bob".into(), key: fmt_key(&bob.public()) });
         node.reload_members(&list).unwrap();
@@ -2356,7 +2367,9 @@ pub(crate) mod tests {
             let (tx, rx) = mpsc::channel(32);
             let opts = Opts { public_url: "http://x".into(), identities: RwLock::new(ids), ..Default::default() };
             let node_seed = Seed::from_bytes(*node_b.bytes());
-            (Node::new(Store::open(&path).unwrap(), list.clone(), node_seed, opts, tx), rx)
+            let node = Node::new(Store::open(&path).unwrap(), list.clone(), node_seed, opts, tx);
+            knows(&node, &[&_n.seed]);
+            (node, rx)
         };
         // Holding alice's key: a plain token post goes out signed by alice's key, and another node accepts it.
         let (node, mut rx) = mk(vec![("a.alice".into(), Seed::from_bytes(*alice.bytes()))]);
@@ -2447,7 +2460,10 @@ pub(crate) mod tests {
             let (tx, _rx) = mpsc::channel(32);
             Node::new(Store::open(&path).unwrap(), list.clone(), seed, Opts { public_url: "http://x".into(), ..Default::default() }, tx)
         };
-        (mk(mac), mk(pod), ops, list)
+        let (m, p) = (mk(mac.clone()), mk(pod.clone()));
+        knows(&m, &[&pod, &ops]);
+        knows(&p, &[&mac, &ops]);
+        (m, p, ops, list)
     }
 
     fn proof(agent: &Seed, name: &str, node: &Node) -> Value {
@@ -2671,6 +2687,7 @@ pub(crate) mod tests {
         pod.certify_identities();
         let path = std::env::temp_dir().join(format!("islandmail-node-test-{}.sqlite", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
         let ops = Node::new(Store::open(&path).unwrap(), list, ops_seed, Opts::default(), mpsc::channel(32).0);
+        knows(&ops, &[&mac.seed, &pod.seed]);
         let certs: Vec<Cert> = [&mac, &pod].iter().flat_map(|n| n.store.certs_at(None, i64::MAX).unwrap()).collect();
         for n in [&mac, &pod, &ops] {
             for c in &certs { n.take_cert(c).unwrap(); }
@@ -2731,6 +2748,7 @@ pub(crate) mod tests {
     #[test]
     fn a_v2_writer_wraps_hybrid_and_holds_mail_it_cannot_seal_post_quantum() {
         let (mut mac, mut pod, ops, bob) = sealed_net();
+        mac.store.conn().execute("DELETE FROM identity_kems", []).unwrap(); // as before any sync
         mac.opts.envelope_v2 = Some(true);
         let msg = json!({"to": "dana", "mode": "private", "text": "post-quantum"});
         // Nothing from the pod yet: no ML-KEM key for it, so the mail is held, not sealed classically.

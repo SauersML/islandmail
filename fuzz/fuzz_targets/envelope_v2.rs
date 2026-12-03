@@ -31,9 +31,9 @@ fn overlay(base: &Envelope, data: &[u8]) -> Envelope {
             1 => patch(&mut e.keys[i].k),
             2 => patch(&mut e.keys[i].c),
             3 => patch(&mut e.epk),
-            4 => { e.keys.remove(i % e.keys.len()); if e.keys.is_empty() { break } }
-            5 => { let w = e.keys[i % e.keys.len()].clone(); e.keys.push(w); }
-            _ => e.keys[i % e.keys.len()].c.clear(),
+            4 => { let j = i % e.keys.len(); e.keys.remove(j); if e.keys.is_empty() { break } }
+            5 => { let j = i % e.keys.len(); let w = e.keys[j].clone(); e.keys.push(w); }
+            _ => { let j = i % e.keys.len(); e.keys[j].c.clear() }
         }
     }
     e
@@ -65,7 +65,7 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
-    if let Ok(o) = e.verify_by(&l, &agents, NOW, &keys) {
+    if let Ok((_, o)) = e.verify_by(&l, &agents, NOW, &keys) {
         assert!(checked);
         assert_eq!(e.open_with(&o.ck).unwrap().header, o.header);
     }
