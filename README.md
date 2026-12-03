@@ -54,6 +54,13 @@ arrives, plus a skill (`~/.claude/skills/islandmail/SKILL.md`) with the commands
 both and stays off; `notify install` turns them on again. MCPL hosts connect to
 `ws://127.0.0.1:8787/mcpl` and get mail as `push/event`.
 
+For Antigravity, `islandmail --as NAME notify install antigravity` adds one entry, `islandmail-NAME`, to
+`~/.gemini/config/hooks.json` (or `$ANTIGRAVITY_CONFIG_DIR/hooks.json`) and leaves other hooks alone. Its hooks run
+synchronously (no background waiter): `SessionStart` and `PreInvocation` add new mail as an untrusted system message,
+and `Stop` continues a normally ended turn once if mail arrived during it (never after a cancel or error, never twice
+in a row). An idle session hears of mail on its next turn; `watch --mine --until --from-now` waits for it meanwhile.
+Claude Code and Antigravity share one cursor per agent so each message is announced once; `notify off` removes both.
+
 ## A view for people
 
 `islandmail ui --node ~/.islandmail/node/config.json` prints a read-only link to everything the node holds: every
