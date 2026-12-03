@@ -1,4 +1,8 @@
-//! Private encryption seeds live in a dedicated owner-only directory. Only signed public records leave it.
+//! Private encryption seeds live in a dedicated owner-only directory. Only signed public records leave it. Each
+//! six-hour epoch has its own random seed (never derived from the identity), from which its X25519 and ML-KEM-1024
+//! keys come; a seed past retention is deleted, so mail wrapped to it stays shut to whoever steals the node's files
+//! later, identity seed included. Before that, the node keeps the content keys of what it opened with it under its
+//! store key (`retiring`, `Node::rekey_before_retire`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,6 +51,12 @@ impl EncryptionKeys {
         Ok((NodeEncryptionKey::issue(identity, network, epoch, &secret), NodeHybridKey::issue(identity, network, epoch, &secret)))
     }
 
+    /// The seeds the next `rotate(.., now)` deletes (epoch, seed): past retention at `now`.
+    pub fn retiring(&self, now: i64) -> Result<Vec<(i64, Seed)>> {
+        let cutoff = now.div_euclid(ROTATION_MS) - RETENTION_EPOCHS;
+        Ok(self.retained()?.into_iter().filter(|(e, _)| *e <= cutoff).collect())
+    }
+
     /// Every encryption seed still kept (epoch, seed), newest first: what opens mail wrapped to this node's keys.
     pub fn retained(&self) -> Result<Vec<(i64, Seed)>> {
         let mut out = Vec::new();
@@ -79,8 +89,11 @@ mod tests {
         assert!(keys.rotate(&identity, "net", 0).is_err());
         let old = keys.dir.join("0.seed");
         fs::hard_link(&old, keys.dir.join(".islandmail-node-interrupted.tmp"))?;
+        assert!(keys.retiring(RETENTION_EPOCHS * ROTATION_MS - 1)?.is_empty());
         keys.rotate(&identity, "net", RETENTION_EPOCHS * ROTATION_MS - 1)?;
         assert!(old.is_file());
+        // What `retiring` names at a time is exactly what `rotate` then deletes.
+        assert_eq!(keys.retiring(RETENTION_EPOCHS * ROTATION_MS)?.iter().map(|(e, _)| *e).collect::<Vec<_>>(), vec![0]);
         keys.rotate(&identity, "net", RETENTION_EPOCHS * ROTATION_MS)?;
         assert!(!old.exists() && !keys.dir.join(".islandmail-node-interrupted.tmp").exists());
         assert!(keys.dir.join("1.seed").is_file());

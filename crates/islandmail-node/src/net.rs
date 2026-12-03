@@ -692,6 +692,23 @@ fn relay_mode(entries: &[String]) -> Result<RelayMode> {
     Ok(RelayMode::Custom(map))
 }
 
+/// Moves to the current epoch's encryption keys. Seeds past retention are deleted only after the node has kept,
+/// under its store key, the content key of every stored envelope they open (an error keeps them for the next try).
+fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &str, now: i64) -> Result<()> {
+    let retiring = keys.retiring(now)?;
+    if !retiring.is_empty() {
+        let n = node.rekey_before_retire(&retiring).context("keeping content keys before deleting old encryption keys")?;
+        if n > 0 {
+            tracing::info!("kept the content keys of {n} envelopes before deleting their epoch keys");
+        }
+    }
+    let (classical, hybrid) = keys.rotate(&node.seed, network, now)?;
+    *node.encryption_key.write().unwrap() = Some(classical);
+    *node.hybrid_key.write().unwrap() = Some(hybrid);
+    *node.epoch_keys.write().unwrap() = keys.retained()?;
+    Ok(())
+}
+
 pub async fn start(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envelope>) -> Result<Net> {
     let builder = endpoint_builder()
         .bind_addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, cfg.iroh_port))?;
@@ -701,10 +718,7 @@ pub async fn start(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envel
 async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Node>, mut outbound: mpsc::Receiver<Envelope>) -> Result<Net> {
     let keys = crate::encryption_keys::EncryptionKeys::new(&cfg.data_dir)?;
     let network = node.members.read().unwrap().network.clone();
-    let (classical, hybrid) = keys.rotate(&node.seed, &network, islandmail_core::now_millis())?;
-    *node.encryption_key.write().unwrap() = Some(classical);
-    *node.hybrid_key.write().unwrap() = Some(hybrid);
-    *node.epoch_keys.write().unwrap() = keys.retained()?;
+    rotate(&node, &keys, &network, islandmail_core::now_millis())?;
     let gate = MemberGate { node: node.clone(), open: Default::default(), refused: Default::default() };
     let lookup = MemoryLookup::new();
     let mode = relay_mode(&relay_entries(&node.members.read().unwrap(), &cfg.relay))?;
@@ -840,13 +854,8 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
             let now = islandmail_core::now_millis();
             let epoch = now.div_euclid(islandmail_core::node_key::ROTATION_MS);
             if rotating.encryption_key.read().unwrap().as_ref().is_some_and(|k| k.epoch == epoch) { continue; }
-            match keys.rotate(&rotating.seed, &network, now).and_then(|r| Ok((r, keys.retained()?))) {
-                Ok(((record, hybrid), retained)) => {
-                    *rotating.encryption_key.write().unwrap() = Some(record);
-                    *rotating.hybrid_key.write().unwrap() = Some(hybrid);
-                    *rotating.epoch_keys.write().unwrap() = retained;
-                }
-                Err(e) => tracing::error!("rotating node encryption key: {e:#}"),
+            if let Err(e) = rotate(&rotating, &keys, &network, now) {
+                tracing::error!("rotating node encryption key: {e:#}");
             }
         }
     }));

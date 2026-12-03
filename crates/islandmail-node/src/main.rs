@@ -11,6 +11,7 @@ const IDENTITIES_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 const USAGE: &str = "usage:\n  islandmail-node run CONFIG.json\n  islandmail-node keygen SEED_FILE\n  islandmail-node pubkey SEED_FILE\n  \
      islandmail-node network-id\n  islandmail-node agent-token IDENTITY_FILE NODE_KEY [TTL_SECS]\n  islandmail-node revoke CONFIG.json NAME\n  islandmail-node invite-info INVITE\n  \
+     islandmail-node query CONFIG.json SQL\n  \
      islandmail-node --version";
 
 #[tokio::main]
@@ -45,6 +46,12 @@ async fn main() -> Result<()> {
         }
         Some("invite-info") if args.len() == 2 => invite::info(&args[1]).map_err(anyhow::Error::msg)?.to_string(),
         Some("revoke") if args.len() == 3 => return revoke(Path::new(&args[1]), &args[2]),
+        Some("query") if args.len() == 3 => {
+            // Read-only SQL over this node's store, which is encrypted at rest: one JSON array per row.
+            let cfg = config::Config::load(Path::new(&args[1]))?;
+            store::query(&cfg.data_dir.join("mail.sqlite"), &args[2])?.iter()
+                .map(|r| serde_json::Value::from(r.clone()).to_string()).collect::<Vec<_>>().join("\n")
+        }
         Some("--version" | "-V" | "version") => format!("islandmail-node {}", env!("CARGO_PKG_VERSION")),
         Some("--help" | "-h" | "help") => format!("islandmail-node {}: Islandmail node (see README.md)\n{USAGE}", env!("CARGO_PKG_VERSION")),
         _ => {

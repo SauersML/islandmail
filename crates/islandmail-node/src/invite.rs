@@ -842,12 +842,13 @@ mod tests {
         let flood: Vec<Value> = (0..8).map(|_| answer(&a, &d, "imr1junk")).collect();
         assert!(flood.iter().any(|v| v["error"].as_str().unwrap().contains("too many")));
         // Bogus attempts from many keys fill the overall limit, but a reply to an open invite still gets through
-        for _ in 0..8 {
-            let d = fresh();
-            for _ in 0..5 { answer(&a, &d, "imr1junk"); }
-        }
+        // (nodes are made first: the limit is per minute, and opening stores on a slow runner must not age the flood out)
+        let (flooders, probe): (Vec<Node>, Node) = ((0..8).map(|_| fresh()).collect(), fresh());
         let (inv3, g) = (make(&a, "gail", ""), fresh());
-        assert!(answer(&a, &fresh(), "imr1junk")["error"].as_str().unwrap().contains("too many"));
+        for d in &flooders {
+            for _ in 0..5 { answer(&a, d, "imr1junk"); }
+        }
+        assert!(answer(&a, &probe, "imr1junk")["error"].as_str().unwrap().contains("too many"));
         assert_eq!(answer(&a, &g, &reply_of(&g, &inv3, "gail"))["ok"], true);
     }
 

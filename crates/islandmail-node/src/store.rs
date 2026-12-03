@@ -253,6 +253,9 @@ pub struct Query {
 
 pub struct Store {
     db: Mutex<Connection>,
+    /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
+    /// they outlive the epoch keys that opened them (deleted at retention) without being kept in the clear.
+    ck_key: zeroize::Zeroizing<[u8; 32]>,
     /// Names that consent to the node view (`ui_consent`), for the `ui_shown` SQL function.
     consent: std::sync::Arc<std::sync::RwLock<HashSet<String>>>,
     _exclusive: std::fs::File,
@@ -380,13 +383,11 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
         }
+        let keys = StoreKeys::load(path)?;
+        let ck_key = keys.ck.clone();
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        // On Windows canonicalize returns a verbatim \\?\ path; give SQLite a plain absolute one.
-        #[cfg(unix)]
-        let full = path.canonicalize()?;
-        #[cfg(windows)]
-        let full = std::path::absolute(path)?;
-        let mut db = Connection::open_with_flags(full, flags)?;
+        let full = plain_absolute(path)?;
+        let mut db = open_keyed(&full, flags, &keys)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF")?;
         let empty = !db.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -394,6 +395,14 @@ impl Store {
         let tx = db.transaction()?;
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(&format!("PRAGMA user_version = {STORE_VERSION}"))?;
+        // Content keys a build before the store key kept in the clear go under it now.
+        let legacy: Vec<(String, String)> = tx.prepare("SELECT env_id, ck FROM messages WHERE ck IS NOT NULL AND ck NOT LIKE 'k2.%'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (env_id, ck) in legacy {
+            let sealed = islandmail_core::b64u_decode(&ck).and_then(|k| <[u8; 32]>::try_from(k).ok())
+                .map(|k| seal_ck(&ck_key, &env_id, &k)).transpose()?;
+            tx.execute("UPDATE messages SET ck = ? WHERE env_id = ?", params![sealed, env_id])?;
+        }
         tx.commit()?;
         use rusqlite::functions::FunctionFlags;
         db.create_scalar_function("room_shaped", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
@@ -420,7 +429,7 @@ impl Store {
             *consent.write().unwrap() = names;
         }
         crate::invite::init(&db)?;
-        Ok(Store { db: Mutex::new(db), consent, _exclusive: exclusive })
+        Ok(Store { db: Mutex::new(db), ck_key, consent, _exclusive: exclusive })
     }
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -541,7 +550,7 @@ impl Store {
                 if replay { None } else { extra.reply_to.as_deref() },
                 if replay { "[]".to_string() } else { serde_json::to_string(&h.audience)? },
                 key.trim_end_matches('='),
-                (!replay).then(|| islandmail_core::b64u(ck)),
+                (!replay).then(|| seal_ck(&self.ck_key, &env.id, ck)).transpose()?,
             ],
         )?;
         if n == 0 || replay {
@@ -553,6 +562,17 @@ impl Store {
     pub fn last_id(&self) -> Result<i64> {
         let db = self.db.lock().unwrap();
         Ok(db.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?)
+    }
+
+    #[cfg(test)]
+    pub fn raw_ck(&self, env_id: &str) -> Result<Option<String>> {
+        Ok(self.db.lock().unwrap().query_row("SELECT ck FROM messages WHERE env_id = ?", [env_id], |r| r.get(0))?)
+    }
+
+    #[cfg(test)]
+    pub fn set_raw_ck(&self, env_id: &str, ck: Option<&str>) -> Result<()> {
+        self.db.lock().unwrap().execute("UPDATE messages SET ck = ? WHERE env_id = ?", params![ck, env_id])?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1160,8 +1180,37 @@ impl Store {
         let mut st = db.prepare(&format!(
             "SELECT env_id, COALESCE(ck, (SELECT ck FROM grants g WHERE g.env_id = messages.env_id LIMIT 1)) AS k \
              FROM messages WHERE thread = ? AND {filter} AND k IS NOT NULL ORDER BY ts, env_id"))?;
-        let rows = st.query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
+        let rows: Vec<(String, String)> = st.query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        // A row's own key is under the store key; a granted one is as the grant carried it.
+        rows.into_iter().map(|(id, k)| {
+            let k = if k.starts_with(CK_PREFIX) { islandmail_core::b64u(&*open_ck(&self.ck_key, &id, &k)?) } else { k };
+            Ok((id, k))
+        }).collect()
+    }
+
+    /// The content key this node opened `env_id` with (under the store key), if it keeps one.
+    pub fn content_key(&self, env_id: &str) -> Result<Option<[u8; 32]>> {
+        let db = self.db.lock().unwrap();
+        let k: Option<String> = db.query_row("SELECT ck FROM messages WHERE env_id = ?", [env_id], |r| r.get(0)).optional()?.flatten();
+        drop(db);
+        k.map(|k| open_ck(&self.ck_key, env_id, &k).map(|k| *k)).transpose()
+    }
+
+    /// Keeps the content key of a stored envelope that has none yet (under the store key).
+    pub fn set_content_key(&self, env_id: &str, ck: &[u8; 32]) -> Result<()> {
+        let sealed = seal_ck(&self.ck_key, env_id, ck)?;
+        self.db.lock().unwrap().execute("UPDATE messages SET ck = ? WHERE env_id = ? AND ck IS NULL", params![sealed, env_id])?;
+        Ok(())
+    }
+
+    /// Stored envelopes dated in [from, to) whose content key this node does not keep: (id, envelope JSON, whether
+    /// its text is here). Before an epoch key is deleted, the node tries it on these (`Node::rekey_before_retire`).
+    pub fn without_content_key(&self, from: &str, to: &str) -> Result<Vec<(String, String, bool)>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT env_id, env, text IS NOT NULL FROM messages
+            WHERE ck IS NULL AND mode != 'dup' AND day != 'local' AND ts >= ? AND ts < ? ORDER BY ts")?;
+        let rows = st.query_map(params![from, to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Record a key grant: `keys` may now read `env_id` with content key `ck`. Ok(true) when new.
@@ -1221,13 +1270,14 @@ impl Store {
     /// signature is already here under another envelope stays sealed (a replay).
     pub fn fill_opened(&self, env_id: &str, read: Read<'_>, readers: Option<&str>, text: &str, files: &str, extra: &Extra) -> Result<()> {
         let db = self.db.lock().unwrap();
-        let Read { header: h, v, .. } = read;
+        let Read { header: h, v, ck } = read;
         db.execute("UPDATE OR IGNORE messages SET sender = ?, sender_sub = ?, recipient = ?, thread = ?, mode = ?, \
                     parents = ?, audience = ?, agent_key = ?, agent_sig = ?, readers = ?, text = ?, files = ?, kind = ?, \
-                    meta = ?, mentions = ?, reply_to = ? WHERE env_id = ? AND mode = 'sealed'",
+                    meta = ?, mentions = ?, reply_to = ?, ck = ? WHERE env_id = ? AND mode = 'sealed'",
                    params![h.from, v.sender_sub, h.to, h.thread, h.mode.as_str(), serde_json::to_string(&h.parents)?,
                            serde_json::to_string(&h.audience)?, h.attest.key.trim_end_matches('='), h.attest.sig, readers,
-                           text, files, extra.kind, extra.meta, extra.mentions, extra.reply_to, env_id])?;
+                           text, files, extra.kind, extra.meta, extra.mentions, extra.reply_to,
+                           seal_ck(&self.ck_key, env_id, ck)?, env_id])?;
         Ok(())
     }
 
@@ -1247,6 +1297,175 @@ impl Store {
         let db = self.db.lock().unwrap();
         Ok(db.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?)
     }
+}
+
+/// Marks a content key kept under the store key (base64url never contains '.').
+const CK_PREFIX: &str = "k2.";
+
+/// The folder beside a store that holds its key: `mail.sqlite` → `mail.nobackup/`. It carries a CACHEDIR.TAG (skipped
+/// by tar --exclude-caches, borg, restic and others) and, on macOS, a Time Machine exclusion, so a backup or copy of the
+/// data folder does not carry the key that opens the store.
+pub fn key_dir(store: &Path) -> std::path::PathBuf {
+    store.with_extension("nobackup")
+}
+
+const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+    # This folder holds the islandmail store key. Backup tools skip it on purpose: a backup of the data folder\n\
+    # without this key cannot be read. Keep a copy of store.key apart from backups if you need to restore them.\n";
+
+/// The store key (a random 32-byte seed in `<store>.nobackup/store.key`) and the two keys taken from it: SQLCipher's
+/// key for the whole database file, and the key over each kept content key.
+struct StoreKeys {
+    db: zeroize::Zeroizing<[u8; 32]>,
+    ck: zeroize::Zeroizing<[u8; 32]>,
+}
+
+impl StoreKeys {
+    fn load(store: &Path) -> Result<StoreKeys> {
+        let dir = key_dir(store);
+        if !dir.exists() {
+            crate::private_fs::create_dir(&dir)?;
+        }
+        crate::private_fs::restrict_dir(&dir)?;
+        let tag = dir.join("CACHEDIR.TAG");
+        if !tag.exists() {
+            std::fs::write(&tag, CACHEDIR_TAG)?;
+            // Time Machine's own exclusion as well. tmutil takes ~10 s, so it runs beside the node, never in its way.
+            #[cfg(all(target_os = "macos", not(test)))]
+            {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = std::process::Command::new("tmutil").arg("addexclusion").arg(&dir)
+                        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
+                        tracing::debug!("tmutil addexclusion {}: {e}", dir.display());
+                    }
+                });
+            }
+        }
+        let file = dir.join("store.key");
+        // A new key only for a new store or one still in the clear: never one that would hide an encrypted store.
+        anyhow::ensure!(file.exists() || !encrypted_file(store), "{}: the mail store is encrypted and its key {} is \
+            missing: restore that file, or move the store aside to start empty", store.display(), file.display());
+        let seed = crate::config::read_or_create_seed(&file)?;
+        Ok(StoreKeys {
+            db: zeroize::Zeroizing::new(blake3::derive_key("islandmail store database key v1", seed.bytes())),
+            ck: zeroize::Zeroizing::new(blake3::derive_key("islandmail store content keys v1", seed.bytes())),
+        })
+    }
+
+    /// SQLCipher's raw-key form (no passphrase stretching): `x'<64 hex>'`.
+    fn raw(&self) -> zeroize::Zeroizing<String> {
+        use std::fmt::Write;
+        let mut s = zeroize::Zeroizing::new(String::from("x'"));
+        for b in self.db.iter() {
+            let _ = write!(s, "{b:02x}");
+        }
+        s.push('\'');
+        s
+    }
+}
+
+/// Whether `path` holds data that is not SQLite in the clear (an encrypted store).
+fn encrypted_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    match std::fs::File::open(path).and_then(|mut f| f.read(&mut head)) {
+        Ok(0) | Err(_) => false,
+        Ok(_) => &head != b"SQLite format 3\0",
+    }
+}
+
+/// An absolute path SQLite takes (on Windows canonicalize gives a verbatim \\?\ path).
+fn plain_absolute(path: &Path) -> Result<std::path::PathBuf> {
+    #[cfg(unix)]
+    let full = path.canonicalize()?;
+    #[cfg(windows)]
+    let full = std::path::absolute(path)?;
+    Ok(full)
+}
+
+fn set_key(db: &Connection, keys: &StoreKeys) -> Result<()> {
+    db.pragma_update(None, "key", &*keys.raw())?;
+    Ok(())
+}
+
+fn readable(db: &Connection) -> bool {
+    db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0)).is_ok()
+}
+
+/// The store opened under its key (SQLCipher: pages, WAL and journal encrypted). A store from a build before this one
+/// is in the clear: it is encrypted into a new file once, which then replaces it.
+fn open_keyed(full: &Path, flags: rusqlite::OpenFlags, keys: &StoreKeys) -> Result<Connection> {
+    let db = Connection::open_with_flags(full, flags)?;
+    set_key(&db, keys)?;
+    if readable(&db) {
+        return Ok(db);
+    }
+    drop(db);
+    let plain = Connection::open_with_flags(full, flags)?;
+    anyhow::ensure!(readable(&plain), "{}: the mail store does not open with its key ({}): restore that store.key, or \
+        move the store aside to start empty", full.display(), key_dir(full).join("store.key").display());
+    let version: i64 = plain.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let empty = !plain.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
+    anyhow::ensure!(empty || version == STORE_VERSION, "{}: unsupported store version {version}", full.display());
+    plain.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE")?;
+    let mut tmp = full.as_os_str().to_owned();
+    tmp.push(".encrypting");
+    let tmp = std::path::PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    drop(crate::private_fs::options().write(true).create_new(true).open(&tmp)?);
+    plain.execute("ATTACH DATABASE ?1 AS encrypted KEY ?2", params![tmp.to_string_lossy().into_owned(), &*keys.raw()])?;
+    plain.query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))?;
+    plain.execute_batch(&format!("PRAGMA encrypted.user_version = {version}; DETACH DATABASE encrypted"))?;
+    drop(plain);
+    std::fs::rename(&tmp, full)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sibling = full.as_os_str().to_owned();
+        sibling.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(sibling));
+    }
+    tracing::info!("{}: encrypted the mail store at rest under its store key", full.display());
+    let db = Connection::open_with_flags(full, flags)?;
+    set_key(&db, keys)?;
+    anyhow::ensure!(readable(&db), "{}: the encrypted store does not open", full.display());
+    Ok(db)
+}
+
+/// Read-only rows of `sql` from the store at `path` under its key, as JSON (`islandmail-node query`: operators and
+/// tests look into a store that is encrypted at rest). Works beside a running node.
+pub fn query(path: &Path, sql: &str) -> Result<Vec<Vec<serde_json::Value>>> {
+    use rusqlite::types::ValueRef;
+    let full = plain_absolute(path)?;
+    let keys = StoreKeys::load(path)?;
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let db = Connection::open_with_flags(full, flags)?;
+    set_key(&db, &keys)?;
+    db.busy_timeout(std::time::Duration::from_secs(10))?;
+    let mut st = db.prepare(sql)?;
+    let n = st.column_count();
+    let rows = st.query_map([], |r| {
+        (0..n).map(|i| Ok(match r.get_ref(i)? {
+            ValueRef::Null => serde_json::Value::Null,
+            ValueRef::Integer(v) => v.into(),
+            ValueRef::Real(v) => v.into(),
+            ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned().into(),
+            ValueRef::Blob(b) => islandmail_core::b64u(b).into(),
+        })).collect::<rusqlite::Result<Vec<_>>>()
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// `k2.` || base64url(nonce || XChaCha20-Poly1305(store key, ck, AD = envelope id)).
+fn seal_ck(key: &[u8; 32], env_id: &str, ck: &[u8; 32]) -> Result<String> {
+    let ct = islandmail_core::crypto::encrypt(key, ck, &[b"islandmail/store-ck/v1\n", env_id.as_bytes()].concat())?;
+    Ok(format!("{CK_PREFIX}{}", islandmail_core::b64u(&ct)))
+}
+
+fn open_ck(key: &[u8; 32], env_id: &str, stored: &str) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+    let ct = stored.strip_prefix(CK_PREFIX).and_then(islandmail_core::b64u_decode).context("stored content key is malformed")?;
+    let plain = zeroize::Zeroizing::new(islandmail_core::crypto::decrypt(&ct, &[b"islandmail/store-ck/v1\n", env_id.as_bytes()].concat(),
+                                                                          key, "stored content key")?);
+    Ok(zeroize::Zeroizing::new(plain.as_slice().try_into().context("stored content key is malformed")?))
 }
 
 /// (agent, writing node, delivered, read) of a message's receipts from one reader's node.
@@ -1420,6 +1639,49 @@ mod tests {
     /// Beta report: a node kept every envelope it could not open (mail for other hosts) for good, so it could count
     /// and time other people's mail indefinitely. Sealed rows past relay_days go, their ids stay: day hashes still
     /// match peers that keep them and sync does not fetch them again; a key grant for one makes sync fetch it again.
+    /// Content keys are kept only under the store key (`<store>.key`), bound to their envelope; keys a build before
+    /// it kept in the clear are moved under it when the store opens.
+    #[test]
+    fn content_keys_are_kept_under_the_store_key() -> Result<()> {
+        use islandmail_core::envelope::Draft;
+        use islandmail_core::keys::{fmt_key, Seed};
+        use islandmail_core::{Attest, Body, Mode};
+        let dir = std::env::temp_dir().join(format!("ck-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("store");
+        let store = Store::open(&path)?;
+        assert!(dir.join("store.nobackup").join("store.key").is_file());
+        assert!(dir.join("store.nobackup").join("CACHEDIR.TAG").is_file());
+        let writer = Seed::generate();
+        let seal = |text: &str| Envelope::seal(Draft { thread: "t", parents: vec![], ts: islandmail_core::now_ts(), from: "a",
+            to: "a", mode: Mode::Private, body: &Body { text: text.into(), ..Default::default() }, blobs: vec![],
+            attest: Attest { key: fmt_key(&writer.public()), digest: String::new(), sig: String::new(), cert: None },
+            recipients: &[writer.public()] }, &writer).unwrap();
+        let (a, b) = (seal("a"), seal("b"));
+        let sealed = Extra { kind: "mail", ..Default::default() };
+        for e in [&a, &b] {
+            store.insert_with(e, None, None, "[]", None, islandmail_core::now_millis(), &sealed)?.unwrap();
+        }
+        let (ka, kb) = (a.content_key([&writer])?.unwrap(), b.content_key([&writer])?.unwrap());
+        store.set_content_key(&a.id, &ka)?;
+        let raw = store.raw_ck(&a.id)?.unwrap();
+        assert!(raw.starts_with(CK_PREFIX) && !raw.contains(&islandmail_core::b64u(&ka)));
+        assert_eq!(store.content_key(&a.id)?, Some(ka));
+        assert_eq!(store.content_key(&b.id)?, None);
+        // Bound to its envelope: moved to another row it does not open.
+        store.set_raw_ck(&b.id, Some(&raw))?;
+        assert!(store.content_key(&b.id).is_err());
+        // A key kept in the clear (an older store) goes under the store key at the next open.
+        store.set_raw_ck(&b.id, Some(&islandmail_core::b64u(&kb)))?;
+        drop(store);
+        let store = Store::open(&path)?;
+        assert!(store.raw_ck(&b.id)?.unwrap().starts_with(CK_PREFIX));
+        assert_eq!((store.content_key(&a.id)?, store.content_key(&b.id)?), (Some(ka), Some(kb)));
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn sealed_mail_for_others_is_dropped_after_relay_days() -> Result<()> {
         use islandmail_core::envelope::Draft;
@@ -1569,6 +1831,49 @@ mod tests {
         assert!(reopened.missing_blobs("d", 1)?.is_empty());
         assert_eq!(reopened.missing_blobs("", 1)?, ["a"]);
         drop(reopened);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_store_is_encrypted_at_rest_and_a_clear_store_is_encrypted_once() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("at-rest-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        // A store from a build before encryption at rest: SQLite in the clear.
+        let path = dir.join("mail.sqlite");
+        {
+            let plain = Connection::open(&path)?;
+            plain.execute_batch(SCHEMA)?;
+            plain.execute_batch(&format!("PRAGMA user_version = {STORE_VERSION}"))?;
+            plain.execute("INSERT INTO settings (k, v) VALUES ('marker', 'the quiet words')", [])?;
+        }
+        let clear = std::fs::read(&path)?;
+        assert!(clear.starts_with(b"SQLite format 3\0"));
+        let store = Store::open(&path)?;
+        drop(store);
+        let bytes = std::fs::read(&path)?;
+        assert!(!bytes.starts_with(b"SQLite format 3"), "no SQLite header in the clear");
+        assert!(!bytes.windows(15).any(|w| w == b"the quiet words"), "no stored text in the clear");
+        assert!(Connection::open(&path)?.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0)).is_err(),
+                "SQLite without the key cannot read it");
+        // Its rows survived, read back under the key (also beside a running node: `query`).
+        let rows = query(&path, "SELECT v FROM settings WHERE k = 'marker'")?;
+        assert_eq!(rows, vec![vec![serde_json::json!("the quiet words")]]);
+        drop(Store::open(&path)?);
+        // Without its key file the store does not open (and is not overwritten).
+        let bytes = std::fs::read(&path)?;
+        std::fs::rename(key_dir(&path).join("store.key"), dir.join("moved.key"))?;
+        let err = Store::open(&path).err().expect("opened without its key");
+        assert!(err.to_string().contains("its key") && err.to_string().contains("is missing"), "{err:#}");
+        assert!(!key_dir(&path).join("store.key").exists(), "no new key made for it");
+        assert_eq!(std::fs::read(&path)?, bytes);
+        // Another key does not open it either.
+        crate::config::write_seed(&key_dir(&path).join("store.key"), &islandmail_core::keys::Seed::generate())?;
+        let err = Store::open(&path).err().expect("opened under another key");
+        assert!(err.to_string().contains("does not open with its key"), "{err:#}");
+        std::fs::remove_file(key_dir(&path).join("store.key"))?;
+        std::fs::rename(dir.join("moved.key"), key_dir(&path).join("store.key"))?;
+        drop(Store::open(&path)?);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

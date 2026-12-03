@@ -13,7 +13,6 @@ import os
 import re
 import shutil
 import socket
-import sqlite3
 import subprocess
 import sys
 
@@ -70,11 +69,11 @@ def main():
         return p.returncode, (p.stdout + p.stderr).strip()
 
     def rows(h, q="SELECT sender, recipient, thread, mode, text, env FROM messages"):
-        db = sqlite3.connect("file:%s?mode=ro" % os.path.join(work, "data-" + h, "mail.sqlite"), uri=True, timeout=10)
-        try:
-            return db.execute(q).fetchall()
-        finally:
-            db.close()
+        # The store is encrypted at rest; the node reads it under its store key.
+        p = subprocess.run([bin_, "query", os.path.join(work, h + ".json"), q], capture_output=True, text=True, timeout=60)
+        if p.returncode != 0:
+            raise RuntimeError("query at %s: %s" % (h, p.stderr.strip()))
+        return [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
 
     def texts(h):
         rc, out = cl(h, "read", "--json", "--latest", "20")
@@ -94,6 +93,8 @@ def main():
         check("bob reads it at b", got)
         got, _ = wait_for(lambda: len(rows("c")) >= 2 or None, timeout=30)
         check("c holds both envelopes", got)
+        with open(os.path.join(work, "data-c", "mail.sqlite"), "rb") as f:
+            check("c's store is encrypted at rest (no SQLite header in the clear)", not f.read(16).startswith(b"SQLite format 3"))
         got, _ = wait_for(lambda: "hello everyone" in texts("c") or None, timeout=30)
         check("carol reads the members mail at c", got)
         check("carol does not see the private mail", "the quiet words" not in texts("c"))

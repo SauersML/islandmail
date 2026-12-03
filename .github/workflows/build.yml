@@ -88,6 +88,11 @@ jobs:
         with:
           key: ${{ matrix.os }}-${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The store's SQLCipher builds OpenSSL from source; its configure script needs a full Perl, which Git's on
+      # Windows is not.
+      - name: Perl for OpenSSL (Windows)
+        if: runner.os == 'Windows'
+        run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --locked --target ${{ matrix.target }}
       # Pull requests exercise the debug node that `cargo test` has just built the dependencies for (seconds), not a
