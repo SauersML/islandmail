@@ -23,6 +23,10 @@ subtle = "2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1"
 
+[features]
+# Deterministic v2 sealing from a fixed seed, for the fuzz crate only (never for real mail).
+seeded = []
+
 [dev-dependencies]
 # Cross-check of ML-KEM-1024 against AWS-LC (already in the node through rustls).
 aws-lc-rs = "1.18"

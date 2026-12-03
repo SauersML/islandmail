@@ -115,13 +115,18 @@ What follows is the intended model. Behaviour that differs from it is a bug.
   recipient slot carries an ML-KEM ciphertext, and a reader trial-decapsulates every slot to find its own, so slots
   stay unlinkable to recipients; padding slots are indistinguishable from real ones. Every node publishes the ML-KEM
   keys v2 needs, each signed by its Ed25519 identity: its six-hour epoch key beside its X25519 one, and the long-lived
-  keys of its own identity and the agents it holds (sync). Signatures (Ed25519, agents and nodes) are not
-  post-quantum yet.
-- **Migration to envelope v2.** This release reads v1 and v2 and publishes ML-KEM keys, but still writes v1 unless its
-  config says `"envelope_v2": true`. Once every node in a network runs it, the next release writes v2 by default. A
-  node writing v2 never adds a classical-only slot: mail to a reader whose ML-KEM key it lacks (a node that has not
-  upgraded or not synced yet) is not sent, with an error that names that reader. v1 envelopes stay readable for good;
-  nodes older than this release cannot read v2.
+  keys of its own identity and the agents it holds (sync); nodes pass on the signed records of other member nodes and
+  of identities they know, so a writer reaches a reader's current epoch key without syncing with it directly. A v2
+  envelope's id hashes its whole signed frame (writing node, ephemeral key, slots, ciphertext), so another node cannot
+  claim an honest envelope's id by sending its ciphertext first. Signatures (Ed25519, agents and nodes) are not
+  post-quantum yet (a later step): a quantum adversary could forge them in future, but not open recorded v2 mail.
+- **Migration to envelope v2.** Nodes write v2 by default. The release before this one read v2 and published
+  ML-KEM keys but wrote v1; upgrade every node in a network to at least that release before this one (nodes older
+  than it cannot read v2), or set `"envelope_v2": false` until they have. A node writing v2 never adds a
+  classical-only slot: mail to a reader whose ML-KEM key it lacks (a node that has not upgraded or not synced yet) is
+  not sent, with an error (503) that names that reader (the API first waits up to 20 s for a sync to bring it). Members mail to the whole network waits up to 15 s for a member's key, then goes to every member whose ML-KEM key the writer has, so one member node that is listed but never came online does not hold up everyone's mail; that node does not get it. A key grant that hands on a v2 envelope's key (a member added
+  to a private room) is always sealed v2, and readers refuse one sealed v1. v1 envelopes stay readable for good, so
+  mail written before the switch still opens; it stays only as strong as X25519 against a recorded copy.
 - **What every trusted node sees.** Nodes replicate every envelope to every node they trust, including mail they
   cannot open, so a peer that missed it (offline, or not reachable from the writer) still gets it from whoever is up.
   Your node therefore holds sealed mail between other agents: it cannot read the sender, recipients, thread or text,

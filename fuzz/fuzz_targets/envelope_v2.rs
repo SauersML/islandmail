@@ -31,9 +31,9 @@ fn overlay(base: &Envelope, data: &[u8]) -> Envelope {
             1 => patch(&mut e.keys[i].k),
             2 => patch(&mut e.keys[i].c),
             3 => patch(&mut e.epk),
-            4 => { e.keys.remove(i % e.keys.len()); if e.keys.is_empty() { break } }
-            5 => { let w = e.keys[i % e.keys.len()].clone(); e.keys.push(w); }
-            _ => e.keys[i % e.keys.len()].c.clear(),
+            4 => { let j = i % e.keys.len(); e.keys.remove(j); if e.keys.is_empty() { break } }
+            5 => { let j = i % e.keys.len(); let w = e.keys[j].clone(); e.keys.push(w); }
+            _ => { let j = i % e.keys.len(); e.keys[j].c.clear() }
         }
     }
     e
@@ -51,6 +51,9 @@ fuzz_target!(|data: &[u8]| {
     // The writing node's signature is the first gate: re-sign as node B so every later check runs too.
     let mut e = env;
     e.node = islandmail_core::keys::fmt_key(&world::node_b().public());
+    if e.v >= 2 {
+        e.id = e.id_v2();
+    }
     e.sig = b64u(&world::node_b().sign(&e.signing_bytes()));
     let checked = e.check(&l, NOW).is_ok();
     let _ = e.wraps();
@@ -62,7 +65,7 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
-    if let Ok(o) = e.verify_by(&l, &agents, NOW, &keys) {
+    if let Ok((_, o)) = e.verify_by(&l, &agents, NOW, &keys) {
         assert!(checked);
         assert_eq!(e.open_with(&o.ck).unwrap().header, o.header);
     }

@@ -15,6 +15,8 @@ pub const VERSION: u32 = crate::versions::ENVELOPE;
 pub const V1: u32 = 1;
 /// Hybrid key wrap (X25519 + ML-KEM-1024).
 pub const V2: u32 = 2;
+/// BLAKE3 derive_key context of v2 envelope ids.
+const ID_V2_CONTEXT: &str = "islandmail v2 envelope id";
 pub const MAX_FIELD: usize = 120;
 pub const MAX_PARENTS: usize = 16;
 /// nonce + tag + the largest padded body (512 KiB).
@@ -149,7 +151,9 @@ pub struct WrappedKey {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Envelope {
     pub v: u32,
-    /// hex BLAKE3 of the decoded ciphertext bytes.
+    /// v1: hex BLAKE3 of the decoded ciphertext bytes. v2: hex BLAKE3 (`ID_V2_CONTEXT`) of the envelope JSON with `id`
+    /// and `sig` empty, so the id covers the writing node, epk and slots too: another node cannot take an honest
+    /// envelope's id by sending its ciphertext first under junk slots.
     pub id: String,
     /// `YYYY-MM-DDTHH:MM:SS.mmmZ`
     pub ts: String,
@@ -262,7 +266,7 @@ impl Envelope {
     }
 
     /// `seal_hybrid` with all sealing randomness drawn from `seed` (`crypto::seal_v2_seeded`): tests and fuzzing only.
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "seeded"))]
     pub fn seal_hybrid_seeded(d: Draft<'_>, node: &Seed, targets: &[Target], seed: &[u8; 32]) -> Result<Envelope> {
         Self::seal_version(d, node, V2, |plain, ad| crypto::seal_v2_seeded(plain, ad, targets, seed))
     }
@@ -293,8 +297,21 @@ impl Envelope {
             node: node_key,
             sig: String::new(),
         };
+        if v >= V2 {
+            env.id = env.id_v2();
+        }
         env.sig = b64u(&node.sign(&env.signing_bytes()));
         Ok(env)
+    }
+
+    /// The v2 id: everything the node signs but the id and the signature.
+    pub fn id_v2(&self) -> String {
+        let mut e = self.clone();
+        e.id.clear();
+        e.sig.clear();
+        let mut h = blake3::Hasher::new_derive_key(ID_V2_CONTEXT);
+        h.update(&serde_json::to_vec(&e).expect("json"));
+        h.finalize().to_hex().to_string()
     }
 
     /// The node signs the JSON of the envelope with `sig` empty. Field order is fixed by the struct and every value is
@@ -350,17 +367,17 @@ impl Envelope {
     pub fn content_key_by(&self, keys: &[OpeningKey]) -> Result<Option<[u8; 32]>> {
         let epk = self.epk_bytes()?;
         let wraps = self.wraps()?;
+        // Every key is tried, also after a hit: the time taken does not tell which local key a slot is for.
+        let mut out = None;
         for key in keys {
             let found = match self.v {
                 V1 => crypto::content_key(&epk, &wraps, &key.seed)?,
                 V2 => crypto::content_key_v2(&epk, &wraps, key)?,
                 v => bail!("unsupported envelope version {v}"),
             };
-            if let Some(ck) = found {
-                return Ok(Some(ck));
-            }
+            out = out.or(found);
         }
-        Ok(None)
+        Ok(out)
     }
 
     /// Header and body under a content key (from a slot or a key grant). Err if the key does not open it.
@@ -424,8 +441,12 @@ impl Envelope {
         if ct.len() < 40 || ct.len() > MAX_CIPHERTEXT || !crypto::is_padded_len(ct.len() - 40, crypto::BODY_CHUNK) {
             bail!("invalid ciphertext length");
         }
-        if blake3::hash(&ct).to_hex().as_str() != self.id {
-            bail!("id is not the hash of the ciphertext");
+        let id_ok = match self.v {
+            V1 => blake3::hash(&ct).to_hex().as_str() == self.id,
+            _ => self.id_v2() == self.id,
+        };
+        if !id_ok {
+            bail!("id is not the hash of the envelope");
         }
         let node = parse_key(&self.node)?;
         let sig = b64u_decode(&self.sig).ok_or_else(|| anyhow!("bad sig"))?;
@@ -826,8 +847,38 @@ mod tests {
     }
 
     fn resigned(w: &World, mut e: Envelope) -> Envelope {
+        if e.v >= V2 {
+            e.id = e.id_v2();
+        }
         e.sig = b64u(&w.node.sign(&e.signing_bytes()));
         e
+    }
+
+    #[test]
+    fn v2_ids_cover_the_frame_so_a_copy_cannot_take_an_honest_id() {
+        let w = world();
+        let now = crate::now_millis();
+        let node2 = Seed::generate();
+        let good = hybrid_env(&w, &[OpeningKey::identity(&w.node).target()]);
+        good.check_frame(now).unwrap();
+        // The honest ciphertext under another node's junk slots, re-signed by it, keeping the honest id.
+        let mut copy = good.clone();
+        copy.node = fmt_key(&node2.public());
+        let junk = hybrid_env(&w, &[OpeningKey::identity(&Seed::generate()).target()]);
+        copy.keys = junk.keys.clone();
+        copy.epk = junk.epk.clone();
+        copy.sig = b64u(&node2.sign(&copy.signing_bytes()));
+        assert!(copy.check_frame(now).unwrap_err().to_string().contains("id is not the hash"));
+        // With the id it must carry, it is another envelope and the honest one keeps its own.
+        copy.id = copy.id_v2();
+        copy.sig = b64u(&node2.sign(&copy.signing_bytes()));
+        copy.check_frame(now).unwrap();
+        assert_ne!(copy.id, good.id);
+        assert!(copy.open_for([&w.node]).unwrap().is_none());
+        // Any change to a signed field changes the id.
+        let mut e = good.clone();
+        e.ts = crate::ts_from_millis(now - 1);
+        assert_ne!(e.id_v2(), good.id);
     }
 
     #[test]

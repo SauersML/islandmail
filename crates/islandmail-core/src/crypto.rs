@@ -61,27 +61,35 @@ pub enum Role {
     Epoch,
 }
 
-/// A key this host opens envelopes with.
-#[derive(Clone, Debug)]
+/// A key this host opens envelopes with. Its ML-KEM key is derived once, on first use, and shared by clones: a host
+/// keeps its opening keys and trial-decapsulates every v2 slot with each of them.
+#[derive(Clone)]
 pub struct OpeningKey {
     pub seed: Seed,
     pub role: Role,
+    kem: std::sync::Arc<std::sync::OnceLock<KemSecret>>,
+}
+
+impl std::fmt::Debug for OpeningKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpeningKey").field("seed", &self.seed).field("role", &self.role).finish_non_exhaustive()
+    }
 }
 
 impl OpeningKey {
     pub fn identity(seed: &Seed) -> Self {
-        OpeningKey { seed: seed.clone(), role: Role::Identity }
+        OpeningKey { seed: seed.clone(), role: Role::Identity, kem: Default::default() }
     }
 
     pub fn epoch(seed: &Seed) -> Self {
-        OpeningKey { seed: seed.clone(), role: Role::Epoch }
+        OpeningKey { seed: seed.clone(), role: Role::Epoch, kem: Default::default() }
     }
 
-    pub fn kem(&self) -> KemSecret {
-        match self.role {
+    pub fn kem(&self) -> &KemSecret {
+        self.kem.get_or_init(|| match self.role {
             Role::Identity => self.seed.kem(),
             Role::Epoch => KemSecret::derive(EPOCH_CONTEXT, self.seed.bytes()),
-        }
+        })
     }
 
     /// What a sender wraps to for this key: its X25519 public key and ML-KEM key.
@@ -199,6 +207,7 @@ fn wrap_ad_v2(rx: &[u8; 32], ek_hash: &[u8; 32]) -> [u8; 64] {
 /// Where sealing takes its randomness: the OS, or (tests and fuzzing only) a BLAKE3 stream from a fixed seed.
 enum Rand {
     Os,
+    #[cfg(any(test, feature = "seeded"))]
     Stream(Box<blake3::OutputReader>),
 }
 
@@ -206,6 +215,7 @@ impl Rand {
     fn bytes<const N: usize>(&mut self) -> [u8; N] {
         match self {
             Rand::Os => crate::random_bytes(),
+            #[cfg(any(test, feature = "seeded"))]
             Rand::Stream(r) => {
                 let mut b = [0u8; N];
                 r.fill(&mut b);
@@ -222,8 +232,9 @@ pub fn seal_v2(plain: &[u8], ad: &[u8], targets: &[Target]) -> Result<Sealed> {
 }
 
 /// `seal_v2` with every random value drawn from `seed`: the same output each time. For tests and fuzzing only (a
-/// fixed seed reuses the content key, nonce, ephemeral key and encapsulation randomness); never for real mail.
-#[doc(hidden)]
+/// fixed seed reuses the content key, nonce, ephemeral key and encapsulation randomness); never for real mail, so
+/// it is built only for tests and with the `seeded` feature (the fuzz crate).
+#[cfg(any(test, feature = "seeded"))]
 pub fn seal_v2_seeded(plain: &[u8], ad: &[u8], targets: &[Target], seed: &[u8; 32]) -> Result<Sealed> {
     let mut h = blake3::Hasher::new_derive_key("islandmail v2 deterministic sealing for tests");
     h.update(seed);
