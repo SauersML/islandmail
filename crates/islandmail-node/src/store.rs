@@ -1035,6 +1035,14 @@ impl Store {
     /* Rooms */
 
     /// Readable membership events of one room (this node's view): (env id, ts, sender, meta JSON).
+    /// Rooms with a membership event that may be a vouch (`Node::room_vouched` reads them properly).
+    pub fn vouch_rooms(&self) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT DISTINCT thread FROM messages WHERE kind = 'event' AND meta LIKE '%vouch%'")?;
+        let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     pub fn room_events(&self, thread: &str) -> Result<Vec<(String, String, String, String)>> {
         let db = self.db.lock().unwrap();
         let mut st = db.prepare("SELECT env_id, ts, sender, meta FROM messages WHERE kind = 'event' AND thread = ? \

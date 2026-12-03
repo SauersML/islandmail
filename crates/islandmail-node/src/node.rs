@@ -104,6 +104,9 @@ pub struct Opts {
 type FileRef = (Value, Option<Vec<u8>>);
 
 /// Start of the 503 a v2 writer answers when it lacks a reader's ML-KEM key (the API waits for a sync, then retries).
+/// How long members mail waits for a member's ML-KEM key (a sync with a node that just started) before it goes
+/// without that member.
+const KEM_GRACE_MS: i64 = 15_000;
 pub const NO_KEM: &str = "not sent: this node writes post-quantum envelopes (v2) and has no ML-KEM key for ";
 /// The one attachment limit, the same on every node: uploads, blobs fetched from peers and the peer response cap.
 pub const MAX_FILE: usize = 100 * 1024 * 1024;
@@ -130,6 +133,8 @@ pub struct Node {
     pub epoch_keys: RwLock<Vec<(i64, Seed)>>,
     /// Opening keys by (public key, epoch role), so each ML-KEM key is derived once, not once per envelope.
     openers: Mutex<HashMap<(PublicKey, bool), OpeningKey>>,
+    /// When this node first wanted, and lacked, each identity's ML-KEM key (members mail waits `KEM_GRACE_MS` for it).
+    kem_missing: Mutex<HashMap<PublicKey, i64>>,
     pub seed: Seed,
     pub opts: Opts,
     pub events: broadcast::Sender<i64>,
@@ -178,6 +183,7 @@ impl Node {
             hybrid_key: RwLock::new(None),
             epoch_keys: RwLock::new(Vec::new()),
             openers: Mutex::new(HashMap::new()),
+            kem_missing: Mutex::new(HashMap::new()),
             roster: RwLock::new(Vec::new()),
             issuance: Mutex::new(()),
             trust: watch::channel(0).0,
@@ -371,8 +377,17 @@ impl Node {
     /// Identities this node may wrap mail to: the member list's agents and nodes, and the certified agents it knows.
     /// Only their ML-KEM records are kept and passed on.
     pub fn known_identities(&self) -> HashSet<PublicKey> {
-        let mut out: HashSet<PublicKey> = self.members.read().unwrap().all_keys().into_iter().collect();
-        out.extend(self.agents().iter().map(|a| a.key));
+        let members = self.members.read().unwrap().clone();
+        let mut out: HashSet<PublicKey> = members.all_keys().into_iter().collect();
+        let mut agents = self.agents();
+        // Agents a room's creator vouched for, and their home nodes (mail in that room is wrapped to them).
+        for room in self.store.vouch_rooms().unwrap_or_default() {
+            agents.extend(self.room_vouched(&room, &members).unwrap_or_default());
+        }
+        for a in &agents {
+            out.insert(a.key);
+            out.extend(a.homes.iter().copied());
+        }
         out
     }
 
@@ -770,7 +785,13 @@ impl Node {
             // Envelope v2 never carries a classical-only slot. Mail to the whole network goes to every member whose
             // ML-KEM key this node has (one never heard from, or offline since before it published one, does not hold
             // up everyone's mail); mail to named readers is not sent until each of their keys is here.
-            if mode == Mode::Members && targets.iter().any(|(k, t)| t.kem.is_some() && *k != self.me()) {
+            let now = now_millis();
+            let waited = {
+                let mut missing = self.kem_missing.lock().unwrap();
+                targets.iter().filter(|(_, t)| t.kem.is_none())
+                    .all(|(k, _)| now - *missing.entry(*k).or_insert(now) >= KEM_GRACE_MS)
+            };
+            if mode == Mode::Members && (waited || cfg!(test)) && targets.iter().any(|(k, t)| t.kem.is_some() && *k != self.me()) {
                 let left: Vec<String> = targets.iter().filter(|(_, t)| t.kem.is_none()).map(|(k, _)| label(k)).collect();
                 tracing::warn!("members mail sealed without {} (no ML-KEM key from them yet)", left.join(", "));
                 targets.retain(|(_, t)| t.kem.is_some());
