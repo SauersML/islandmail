@@ -2730,7 +2730,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_v2_writer_wraps_hybrid_and_holds_mail_it_cannot_seal_post_quantum() {
-        let (mut mac, pod, ops, bob) = sealed_net();
+        let (mut mac, mut pod, ops, bob) = sealed_net();
         mac.opts.envelope_v2 = Some(true);
         let msg = json!({"to": "dana", "mode": "private", "text": "post-quantum"});
         // Nothing from the pod yet: no ML-KEM key for it, so the mail is held, not sealed classically.
@@ -2758,7 +2758,9 @@ pub(crate) mod tests {
         assert_eq!(pod.ingest(env.clone()).unwrap().unwrap().text.as_deref(), Some("to the epoch"));
         pod.epoch_keys.write().unwrap().clear();
         assert!(env.open_by(&pod.opening_keys(env.ts_ms())).unwrap().is_none(), "the epoch seed gone, nothing opens it");
-        // The pod keeps the default (reads v2, writes v1); its answer reaches the v2 writer.
+        // A node with envelope_v2 off (release A behaviour) answers in v1, and the v2 writer reads it.
+        assert!(pod.writes_v2(), "v2 is the default");
+        pod.opts.envelope_v2 = Some(false);
         assert!(!pod.writes_v2());
         let dana = pod.verify(&token(&pod.held()[0].1, "dana", &pod)).unwrap();
         let env = stored(&pod, &pod.post(&dana, &json!({"to": "h.bob", "mode": "private", "text": "classical"})).unwrap());
