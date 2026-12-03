@@ -1,10 +1,20 @@
 //! Body encryption. A fresh 32-byte content key encrypts the padded body (XChaCha20-Poly1305, random 24-byte nonce,
-//! the envelope's public fields as associated data). The content key is wrapped once per recipient X25519 key: one
-//! ephemeral X25519 key per envelope, a per-recipient wrap key = BLAKE3-derive_key("islandmail v1 key wrap",
-//! epk || recipient_x || shared), ChaCha20-Poly1305 with a zero nonce (each wrap key is used once) and the recipient's
-//! X25519 key as AD. Each wrap is labelled only by a tag derived the same way ("islandmail v1 wrap tag"), so the
-//! recipient finds its slot and no one else learns whose it is; the slot count is padded to a power of two with
-//! random slots.
+//! the envelope's public fields as associated data), and is wrapped once per recipient. One ephemeral X25519 key per
+//! envelope either way; each wrap is ChaCha20-Poly1305 with a zero nonce (each wrap key is used once) and is labelled
+//! only by a 16-byte tag derived with its wrap key, so the recipient finds its slot and no one else learns whose it is.
+//! The slot count is padded to a power of two with slots that look like real ones, and slots are ordered by tag.
+//!
+//! - v1 (classical): wrap key = BLAKE3-derive_key("islandmail v1 key wrap", epk || recipient_x || shared), tag the same
+//!   under "islandmail v1 wrap tag"; the recipient's X25519 key is the wrap's AD.
+//! - v2 (hybrid, post-quantum): per recipient also one ML-KEM-1024 encapsulation to its encapsulation key ek, and
+//!   ss = BLAKE3-derive_key("islandmail v2 hybrid wrap", epk || recipient_x || H(ek) || kem_ct || x_shared ||
+//!   kem_shared) (every input fixed length); wrap key = derive_key("islandmail v2 key wrap", ss), tag =
+//!   derive_key("islandmail v2 wrap tag", ss)[..16]; AD = recipient_x || H(ek). The slot carries kem_ct. A recipient
+//!   decapsulates every slot (ML-KEM's implicit rejection turns another key's ciphertext into an unrelated secret, in
+//!   the same time) and keeps the one whose tag matches, so finding one's slot needs no label anyone else can link.
+//!   Padding slots carry an encapsulation to a throwaway key (uniform bytes would not do: real ML-KEM ciphertexts are
+//!   compressed coefficients, measurably non-uniform), a random tag and random wrap bytes. A v2 envelope has v2 slots
+//!   only: it can be opened only by breaking both X25519 and ML-KEM-1024.
 
 use anyhow::{anyhow, bail, Result};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -12,6 +22,7 @@ use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
 use x25519_dalek::{PublicKey as XPublic, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::kem::{KemPublic, KemSecret, CT_LEN, EPOCH_CONTEXT};
 use crate::keys::{x25519_public, PublicKey, Seed};
 
 const WRAP_CONTEXT: &str = "islandmail v1 key wrap";
@@ -19,6 +30,9 @@ const TAG_CONTEXT: &str = "islandmail v1 wrap tag";
 pub const TAG_LEN: usize = 16;
 /// A wrapped content key: 32 bytes + 16-byte tag.
 pub const WRAP_LEN: usize = 48;
+const V2_HYBRID_CONTEXT: &str = "islandmail v2 hybrid wrap";
+const V2_WRAP_CONTEXT: &str = "islandmail v2 key wrap";
+const V2_TAG_CONTEXT: &str = "islandmail v2 wrap tag";
 /// Fewest wrap slots an envelope carries (one recipient looks like two).
 pub const MIN_SLOTS: usize = 2;
 
@@ -28,6 +42,52 @@ pub struct Wrapped {
     pub tag: [u8; TAG_LEN],
     /// The content key under that recipient's wrap key (or random bytes in a padding slot).
     pub k: Vec<u8>,
+    /// v2: the ML-KEM-1024 ciphertext (CT_LEN bytes; to a throwaway key in a padding slot). Empty in v1.
+    pub c: Vec<u8>,
+}
+
+/// A v2 recipient: its X25519 key and its ML-KEM-1024 key. A sender without the ML-KEM key cannot write v2 to it.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub x: [u8; 32],
+    pub kem: Option<KemPublic>,
+}
+
+/// Whose seed a local key is: an identity's (agent or node), or a node's per-epoch encryption seed. Both open v1 the
+/// same way (X25519 from the seed); their ML-KEM keys come from different derivations (`kem`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Identity,
+    Epoch,
+}
+
+/// A key this host opens envelopes with.
+#[derive(Clone, Debug)]
+pub struct OpeningKey {
+    pub seed: Seed,
+    pub role: Role,
+}
+
+impl OpeningKey {
+    pub fn identity(seed: &Seed) -> Self {
+        OpeningKey { seed: seed.clone(), role: Role::Identity }
+    }
+
+    pub fn epoch(seed: &Seed) -> Self {
+        OpeningKey { seed: seed.clone(), role: Role::Epoch }
+    }
+
+    pub fn kem(&self) -> KemSecret {
+        match self.role {
+            Role::Identity => self.seed.kem(),
+            Role::Epoch => KemSecret::derive(EPOCH_CONTEXT, self.seed.bytes()),
+        }
+    }
+
+    /// What a sender wraps to for this key: its X25519 public key and ML-KEM key.
+    pub fn target(&self) -> Target {
+        Target { x: x25519_dalek::PublicKey::from(&self.seed.x25519_secret()).to_bytes(), kem: Some(self.kem().public()) }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -86,11 +146,11 @@ pub fn seal(plain: &[u8], ad: &[u8], targets: &[[u8; 32]]) -> Result<Sealed> {
         let k = ChaCha20Poly1305::new((&*wk).into())
             .encrypt(&[0u8; 12].into(), Payload { msg: ck.as_slice(), aad: rx })
             .map_err(|_| anyhow!("wrap failed"))?;
-        keys.push(Wrapped { tag, k });
+        keys.push(Wrapped { tag, k, c: Vec::new() });
     }
     // Padding slots look like real ones (random tag and bytes); the order is by tag, so it says nothing either.
     while keys.len() < slots_for(seen.len()) {
-        keys.push(Wrapped { tag: crate::random_bytes(), k: crate::random_bytes::<WRAP_LEN>().to_vec() });
+        keys.push(Wrapped { tag: crate::random_bytes(), k: crate::random_bytes::<WRAP_LEN>().to_vec(), c: Vec::new() });
     }
     keys.sort_by_key(|w| w.tag);
     Ok(Sealed { ciphertext, epk, keys })
@@ -114,11 +174,136 @@ pub fn content_key(epk: &[u8; 32], keys: &[Wrapped], me: &Seed) -> Result<Option
     plain.as_slice().try_into().map(Some).map_err(|_| anyhow!("bad content key"))
 }
 
+/// (wrap key, tag) of a v2 slot.
+fn derive_v2(epk: &[u8; 32], rx: &[u8; 32], ek_hash: &[u8; 32], kem_ct: &[u8; CT_LEN], x_shared: &[u8; 32],
+             kem_shared: &[u8; 32]) -> (Zeroizing<[u8; 32]>, [u8; TAG_LEN]) {
+    let mut h = blake3::Hasher::new_derive_key(V2_HYBRID_CONTEXT);
+    for part in [&epk[..], &rx[..], &ek_hash[..], &kem_ct[..], &x_shared[..], &kem_shared[..]] {
+        h.update(part);
+    }
+    let ss = Zeroizing::new(*h.finalize().as_bytes());
+    let wk = Zeroizing::new(blake3::derive_key(V2_WRAP_CONTEXT, &ss[..]));
+    let t = blake3::derive_key(V2_TAG_CONTEXT, &ss[..]);
+    let mut tag = [0u8; TAG_LEN];
+    tag.copy_from_slice(&t[..TAG_LEN]);
+    (wk, tag)
+}
+
+fn wrap_ad_v2(rx: &[u8; 32], ek_hash: &[u8; 32]) -> [u8; 64] {
+    let mut ad = [0u8; 64];
+    ad[..32].copy_from_slice(rx);
+    ad[32..].copy_from_slice(ek_hash);
+    ad
+}
+
+/// Where sealing takes its randomness: the OS, or (tests and fuzzing only) a BLAKE3 stream from a fixed seed.
+enum Rand {
+    Os,
+    Stream(Box<blake3::OutputReader>),
+}
+
+impl Rand {
+    fn bytes<const N: usize>(&mut self) -> [u8; N] {
+        match self {
+            Rand::Os => crate::random_bytes(),
+            Rand::Stream(r) => {
+                let mut b = [0u8; N];
+                r.fill(&mut b);
+                b
+            }
+        }
+    }
+}
+
+/// Envelope v2: encrypts `plain` (already padded) and wraps its key to each target with the hybrid wrap. Every target
+/// must have an ML-KEM key; v2 has no classical-only slot.
+pub fn seal_v2(plain: &[u8], ad: &[u8], targets: &[Target]) -> Result<Sealed> {
+    seal_v2_rand(plain, ad, targets, &mut Rand::Os)
+}
+
+/// `seal_v2` with every random value drawn from `seed`: the same output each time. For tests and fuzzing only (a
+/// fixed seed reuses the content key, nonce, ephemeral key and encapsulation randomness); never for real mail.
+#[doc(hidden)]
+pub fn seal_v2_seeded(plain: &[u8], ad: &[u8], targets: &[Target], seed: &[u8; 32]) -> Result<Sealed> {
+    let mut h = blake3::Hasher::new_derive_key("islandmail v2 deterministic sealing for tests");
+    h.update(seed);
+    seal_v2_rand(plain, ad, targets, &mut Rand::Stream(Box::new(h.finalize_xof())))
+}
+
+fn seal_v2_rand(plain: &[u8], ad: &[u8], targets: &[Target], rng: &mut Rand) -> Result<Sealed> {
+    if targets.is_empty() {
+        bail!("no recipient keys");
+    }
+    let ck = Zeroizing::new(rng.bytes::<32>());
+    let ciphertext = xseal_nonce(&ck, plain, ad, &rng.bytes::<24>())?;
+    let esk = StaticSecret::from(rng.bytes::<32>());
+    let epk = XPublic::from(&esk).to_bytes();
+    let mut keys = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for t in targets {
+        let kem = t.kem.as_ref().ok_or_else(|| anyhow!("a recipient has no ML-KEM key"))?;
+        if !seen.insert((t.x, *kem.hash())) {
+            continue;
+        }
+        let x_shared = esk.diffie_hellman(&XPublic::from(t.x));
+        if !x_shared.was_contributory() {
+            bail!("recipient key is low order");
+        }
+        let (c, kem_shared) = kem.encapsulate_with(&Zeroizing::new(rng.bytes::<32>()));
+        let (wk, tag) = derive_v2(&epk, &t.x, kem.hash(), &c, x_shared.as_bytes(), &kem_shared);
+        let k = ChaCha20Poly1305::new((&*wk).into())
+            .encrypt(&[0u8; 12].into(), Payload { msg: ck.as_slice(), aad: &wrap_ad_v2(&t.x, kem.hash()) })
+            .map_err(|_| anyhow!("wrap failed"))?;
+        keys.push(Wrapped { tag, k, c: c.to_vec() });
+    }
+    // Padding slots are distributed like real ones: an ML-KEM ciphertext to a fresh key, a uniform tag and wrap.
+    while keys.len() < slots_for(seen.len()) {
+        let throwaway = KemSecret::from_dz(&Zeroizing::new(rng.bytes::<64>()));
+        let (c, _) = throwaway.public().encapsulate_with(&Zeroizing::new(rng.bytes::<32>()));
+        keys.push(Wrapped { tag: rng.bytes(), k: rng.bytes::<WRAP_LEN>().to_vec(), c: c.to_vec() });
+    }
+    keys.sort_by_key(|w| w.tag);
+    Ok(Sealed { ciphertext, epk, keys })
+}
+
+/// The content key, if one of the v2 slots is for `me`. Every slot is decapsulated and checked (no early exit), so
+/// the time taken does not depend on which slot, if any, is ours.
+pub fn content_key_v2(epk: &[u8; 32], keys: &[Wrapped], me: &OpeningKey) -> Result<Option<[u8; 32]>> {
+    use subtle::ConstantTimeEq;
+    let sk = me.seed.x25519_secret();
+    let x_shared = sk.diffie_hellman(&XPublic::from(*epk));
+    if !x_shared.was_contributory() {
+        bail!("ephemeral key is low order");
+    }
+    let rx = XPublic::from(&sk).to_bytes();
+    let kem = me.kem();
+    let ek = kem.public();
+    let mut found: Option<(usize, Zeroizing<[u8; 32]>)> = None;
+    for (i, w) in keys.iter().enumerate() {
+        let c: &[u8; CT_LEN] = w.c.as_slice().try_into().map_err(|_| anyhow!("bad slot ciphertext"))?;
+        let kem_shared = kem.decapsulate(c);
+        let (wk, tag) = derive_v2(epk, &rx, ek.hash(), c, x_shared.as_bytes(), &kem_shared);
+        let hit = bool::from(tag[..].ct_eq(&w.tag[..]));
+        if hit && found.is_none() {
+            found = Some((i, wk));
+        }
+    }
+    let Some((i, wk)) = found else { return Ok(None) };
+    let ck = ChaCha20Poly1305::new((&*wk).into())
+        .decrypt(&[0u8; 12].into(), Payload { msg: &keys[i].k, aad: &wrap_ad_v2(&rx, ek.hash()) })
+        .map_err(|_| anyhow!("key unwrap failed"));
+    let plain = Zeroizing::new(ck?);
+    plain.as_slice().try_into().map(Some).map_err(|_| anyhow!("bad content key"))
+}
+
 /// nonce (24, random) || XChaCha20-Poly1305 of `plain`: bodies and attachment blobs.
 fn xseal(key: &[u8; 32], plain: &[u8], ad: &[u8]) -> Result<Vec<u8>> {
-    let nonce = crate::random_bytes::<24>();
+    xseal_nonce(key, plain, ad, &crate::random_bytes::<24>())
+}
+
+fn xseal_nonce(key: &[u8; 32], plain: &[u8], ad: &[u8], nonce: &[u8; 24]) -> Result<Vec<u8>> {
     let ct = XChaCha20Poly1305::new(key.into())
-        .encrypt((&nonce).into(), Payload { msg: plain, aad: ad })
+        .encrypt(nonce.into(), Payload { msg: plain, aad: ad })
         .map_err(|_| anyhow!("encrypt failed"))?;
     Ok([&nonce[..], &ct].concat())
 }

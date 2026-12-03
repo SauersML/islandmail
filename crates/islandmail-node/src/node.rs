@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Result;
 use islandmail_core::addr::{addressed_to, is_broadcast, norm};
+use islandmail_core::crypto::{OpeningKey, Target};
 use islandmail_core::envelope::{Draft, Header, Opened, PostStatement};
 use islandmail_core::keys::{fmt_key, parse_key, PublicKey, Seed};
 use islandmail_core::members::{self, Agent};
@@ -95,6 +96,8 @@ pub struct Opts {
     /// Config "relay_days": envelopes this node cannot open are dropped this many days after they were written (and
     /// received); 0 keeps them.
     pub relay_days: u64,
+    /// Config "envelope_v2": write envelope v2 (hybrid, post-quantum key wrap); None: `versions::WRITE_V2`.
+    pub envelope_v2: Option<bool>,
 }
 
 /// A file reference {id, name, type, size, key} and the plaintext, when the blob is on this node.
@@ -118,6 +121,8 @@ pub struct Node {
     /// Certificates and revocations to gossip (JSON, tagged {"cert": …} or {"revocation": …}).
     pub trust_out: broadcast::Sender<String>,
     pub encryption_key: RwLock<Option<islandmail_core::node_key::NodeEncryptionKey>>,
+    /// The same interval's hybrid (X25519 + ML-KEM-1024) record, for envelope v2.
+    pub hybrid_key: RwLock<Option<islandmail_core::node_key::NodeHybridKey>>,
     /// The rotating encryption seeds this node still holds (epoch, seed), newest first: they open mail wrapped to
     /// this node's published keys until they expire.
     pub epoch_keys: RwLock<Vec<(i64, Seed)>>,
@@ -166,6 +171,7 @@ impl Node {
         let node = Node {
             store,
             encryption_key: RwLock::new(None),
+            hybrid_key: RwLock::new(None),
             epoch_keys: RwLock::new(Vec::new()),
             roster: RwLock::new(Vec::new()),
             issuance: Mutex::new(()),
@@ -238,11 +244,39 @@ impl Node {
         self.encryption_key.read().unwrap().as_ref().filter(|k| k.epoch == epoch).cloned()
     }
 
-    /// The X25519 keys a message for `audience` is wrapped to (forward secrecy where possible): each node in the
-    /// audience, and this writing node, at its current six-hour key, or at its long-lived key while that node's
-    /// current record has not reached this host; an agent only when none of its home nodes is in the audience (a
-    /// pinned agent), at its own key. Home nodes read for their agents.
-    pub fn wrap_targets(&self, members: &MemberList, agents: &[Agent], audience: &[PublicKey]) -> Result<Vec<[u8; 32]>> {
+    pub fn current_hybrid_key(&self) -> Option<islandmail_core::node_key::NodeHybridKey> {
+        let epoch = now_millis().div_euclid(islandmail_core::node_key::ROTATION_MS);
+        self.hybrid_key.read().unwrap().as_ref().filter(|k| k.epoch == epoch).cloned()
+    }
+
+    /// The signed ML-KEM key records this node answers sync `certs` with: its identity's, every agent identity's it
+    /// holds, then the ones it has from peers. Each is signed by its own identity, so passing them on needs no trust,
+    /// and a writer gets the key of a reader whose node it does not sync with (a vouched agent's home) through the
+    /// nodes between them.
+    pub fn kem_records(&self) -> Vec<islandmail_core::kem::IdentityKem> {
+        let mut out = vec![self.seed.kem_record()];
+        out.extend(self.held().iter().map(|(_, s)| s.kem_record()));
+        let mut seen: HashSet<String> = out.iter().map(|r| r.key.clone()).collect();
+        match self.store.identity_kem_records(crate::store::RELAYED_KEMS) {
+            Ok(stored) => out.extend(stored.into_iter().filter(|r| seen.insert(r.key.clone()))),
+            Err(e) => tracing::warn!("reading stored ML-KEM key records: {e:#}"),
+        }
+        out
+    }
+
+    /// Whether this node writes envelope v2 (hybrid key wrap).
+    pub fn writes_v2(&self) -> bool {
+        self.opts.envelope_v2.unwrap_or(islandmail_core::versions::WRITE_V2)
+    }
+
+    /// The keys a message for `audience` is wrapped to (forward secrecy where possible), each with the identity it
+    /// stands for: each node in the audience, and this writing node, at its current six-hour key, or at its
+    /// long-lived key while that node's current record has not reached this host; an agent only when none of its home
+    /// nodes is in the audience (a pinned agent), at its own key. Home nodes read for their agents. With `hybrid`,
+    /// each target also carries its ML-KEM key where this node has one (the hybrid epoch record, or the identity's
+    /// signed record); without, only X25519 keys are filled in.
+    pub fn wrap_targets(&self, members: &MemberList, agents: &[Agent], audience: &[PublicKey], hybrid: bool)
+                        -> Result<Vec<(PublicKey, Target)>> {
         let now = now_millis();
         let node_keys: HashSet<PublicKey> = members.node_keys().into_iter().collect();
         let listed: HashSet<&PublicKey> = audience.iter().collect();
@@ -251,36 +285,68 @@ impl Node {
         nodes.sort();
         nodes.dedup();
         let epoch = now.div_euclid(islandmail_core::node_key::ROTATION_MS);
-        let records = self.store.peer_encryption_keys(&nodes.iter().map(fmt_key).collect::<Vec<_>>(), epoch)?;
+        let names: Vec<String> = nodes.iter().map(fmt_key).collect();
         let mut out = Vec::new();
-        for n in &nodes {
-            let record = if *n == self.me() { self.current_encryption_key() }
-                         else { records.iter().find(|r| r.node == fmt_key(n)).cloned() };
-            match record.and_then(|r| r.verify(n, &members.network, now).ok()) {
-                Some(x) => out.push(x),
-                None => {
-                    tracing::info!("no current encryption key from node {}: wrapping to its long-lived key", &fmt_key(n)[..12]);
-                    out.push(islandmail_core::keys::x25519_public(n)?);
+        if hybrid {
+            let records = self.store.peer_hybrid_keys(&names, epoch)?;
+            for n in &nodes {
+                let record = if *n == self.me() { self.current_hybrid_key() }
+                             else { records.iter().find(|r| r.node == fmt_key(n)).cloned() };
+                match record.and_then(|r| r.verify(n, &members.network, now).ok()) {
+                    Some(t) => out.push((*n, t)),
+                    None => {
+                        tracing::info!("no current hybrid encryption key from node {}: wrapping to its long-lived key", &fmt_key(n)[..12]);
+                        out.push((*n, self.identity_target(n, true)?));
+                    }
+                }
+            }
+        } else {
+            let records = self.store.peer_encryption_keys(&names, epoch)?;
+            for n in &nodes {
+                let record = if *n == self.me() { self.current_encryption_key() }
+                             else { records.iter().find(|r| r.node == fmt_key(n)).cloned() };
+                match record.and_then(|r| r.verify(n, &members.network, now).ok()) {
+                    Some(x) => out.push((*n, Target { x, kem: None })),
+                    None => {
+                        tracing::info!("no current encryption key from node {}: wrapping to its long-lived key", &fmt_key(n)[..12]);
+                        out.push((*n, self.identity_target(n, false)?));
+                    }
                 }
             }
         }
         for k in audience.iter().filter(|k| !node_keys.contains(*k)) {
             let homed = agents.iter().filter(|a| a.key == *k).any(|a| a.homes.iter().any(|h| listed.contains(h)));
             if !homed {
-                out.push(islandmail_core::keys::x25519_public(k)?);
+                out.push((*k, self.identity_target(k, hybrid)?));
             }
         }
         Ok(out)
     }
 
+    /// An identity's long-lived wrap target: X25519 from its Ed25519 key and, with `hybrid`, its ML-KEM key (derived
+    /// here for this node and the identities it holds, else from the identity's signed record, if one has arrived).
+    fn identity_target(&self, key: &PublicKey, hybrid: bool) -> Result<Target> {
+        let x = islandmail_core::keys::x25519_public(key)?;
+        if !hybrid {
+            return Ok(Target { x, kem: None });
+        }
+        let local = if *key == self.me() { Some(self.seed.clone()) }
+                    else { self.held().into_iter().map(|(_, s)| s).find(|s| s.public() == *key) };
+        let kem = match local {
+            Some(seed) => Some(seed.kem().public()),
+            None => self.store.identity_kem(key)?,
+        };
+        Ok(Target { x, kem })
+    }
+
     /// Keys that may open an envelope dated `ts_ms`: the node's identity key, held agent keys, and its rotating keys
     /// for that interval and the ones beside it (clock differences).
-    pub fn opening_keys(&self, ts_ms: i64) -> Vec<Seed> {
+    pub fn opening_keys(&self, ts_ms: i64) -> Vec<OpeningKey> {
         let epoch = ts_ms.div_euclid(islandmail_core::node_key::ROTATION_MS);
-        let mut out: Vec<Seed> = self.epoch_keys.read().unwrap().iter()
-            .filter(|(e, _)| (e - epoch).abs() <= 1).map(|(_, s)| s.clone()).collect();
-        out.push(self.seed.clone());
-        out.extend(self.held().into_iter().map(|(_, s)| s));
+        let mut out: Vec<OpeningKey> = self.epoch_keys.read().unwrap().iter()
+            .filter(|(e, _)| (e - epoch).abs() <= 1).map(|(_, s)| OpeningKey::epoch(s)).collect();
+        out.push(OpeningKey::identity(&self.seed));
+        out.extend(self.held().iter().map(|(_, s)| OpeningKey::identity(s)));
         out
     }
 
@@ -657,9 +723,18 @@ impl Node {
         let attest = Attest { key, digest, sig, cert: self.carried(&me_agent, t) };
         let parents = self.store.heads(&thread)?;
         let b = Body { text: text.clone(), files: files.clone(), salt: islandmail_core::b64u(&salt), meta: meta_raw.clone() };
-        let targets = self.wrap_targets(&members, &agents, &recipients)?;
-        let env = Envelope::seal_to(
-            Draft {
+        let hybrid = self.writes_v2();
+        let targets = self.wrap_targets(&members, &agents, &recipients, hybrid)?;
+        if let Some((key, _)) = targets.iter().find(|(_, t)| hybrid && t.kem.is_none()) {
+            // Envelope v2 never carries a classical-only slot: hold the send rather than weaken it.
+            let who = members.node_by_key(key).map(|n| format!("node {}", n.name))
+                .or_else(|| agents.iter().find(|a| a.key == *key).map(|a| format!("agent {}", a.name)))
+                .unwrap_or_else(|| fmt_key(key));
+            return Err(ApiError::new(503, format!(
+                "not sent: this node writes post-quantum envelopes (v2) and has no ML-KEM key for {who}; that identity's \
+                 node must run an islandmail-node that publishes ML-KEM keys and sync with this one first")));
+        }
+        let draft = Draft {
                 thread: &thread,
                 parents,
                 ts,
@@ -670,13 +745,17 @@ impl Node {
                 blobs: file_ids.clone(),
                 attest,
                 recipients: &recipients,
-            },
-            &self.seed,
-            &targets,
-        )?;
+            };
+        let env = if hybrid {
+            let targets: Vec<Target> = targets.into_iter().map(|(_, t)| t).collect();
+            Envelope::seal_hybrid(draft, &self.seed, &targets)?
+        } else {
+            let targets: Vec<[u8; 32]> = targets.iter().map(|(_, t)| t.x).collect();
+            Envelope::seal_to(draft, &self.seed, &targets)?
+        };
         // Refuse to write what no other node would accept (e.g. this node is not on the member list).
         let (v, o) = env
-            .verify(&members, &agents, now_millis(), self.opening_keys(env.ts_ms()).iter())
+            .verify_by(&members, &agents, now_millis(), &self.opening_keys(env.ts_ms()))
             .map_err(|e| ApiError::new(503, format!("this node cannot write mail: {e}")))?;
         let readers = (mode == Mode::Private).then(|| readers_of(&agents, &o.header));
         let files_json = serde_json::to_string(&files).map_err(anyhow::Error::from)?;
@@ -964,7 +1043,7 @@ impl Node {
         // Open with a slot for one of this node's keys, or a key grant that arrived before the envelope. Mail this node
         // cannot open is kept and forwarded sealed: no sender, thread or text here. Mail that opens but does not
         // verify (yet: its sender's certificate may still be on its way) is refused, so a later sync offers it again.
-        let opened = match env.open_for(self.opening_keys(env.ts_ms()).iter()) {
+        let opened = match env.open_by(&self.opening_keys(env.ts_ms())) {
             Ok(Some(o)) => Some(o),
             Ok(None) => self.checked_grants(env)?.into_iter().next(),
             Err(e) => {
@@ -987,7 +1066,7 @@ impl Node {
     /// changes. A vouch never comes from such a node, and a vouched node gains nothing outside R.
     fn open_vouched(&self, env: &Envelope, members: &MemberList) -> Result<(Opened, islandmail_core::Verified)> {
         let not_member = || anyhow::anyhow!("written by a node that is not a member");
-        let o = match env.open_for(self.opening_keys(env.ts_ms()).iter()).ok().flatten() {
+        let o = match env.open_by(&self.opening_keys(env.ts_ms())).ok().flatten() {
             Some(o) => o,
             None => self.checked_grants(env)?.into_iter().next().ok_or_else(not_member)?,
         };
@@ -2598,11 +2677,53 @@ pub(crate) mod tests {
         assert_eq!(pod.ingest(env.clone()).unwrap().unwrap().text.as_deref(), Some("for now"));
         // Once the pod's rotating seed is gone (expired and deleted), its own copy of the ciphertext stays shut.
         pod.epoch_keys.write().unwrap().clear();
-        assert!(env.open_for(pod.opening_keys(env.ts_ms()).iter()).unwrap().is_none());
+        assert!(env.open_by(&pod.opening_keys(env.ts_ms())).unwrap().is_none());
         // And rooms and grants keep working there: the row keeps the content key it was opened with.
         let at_pod = pod.store.query(&Default::default(), &Caller { name: "dana".into(), sub: "agent:dana".into(),
             key: fmt_key(&pod.held()[0].1.public()), exp_ms: i64::MAX }, MAX_TEXT).unwrap().0;
         assert_eq!(at_pod.len(), 1);
+    }
+
+    fn stored(n: &Node, p: &Posted) -> Envelope {
+        serde_json::from_str(&n.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap()[0]).unwrap()
+    }
+
+    #[test]
+    fn a_v2_writer_wraps_hybrid_and_holds_mail_it_cannot_seal_post_quantum() {
+        let (mut mac, pod, ops, bob) = sealed_net();
+        mac.opts.envelope_v2 = Some(true);
+        let msg = json!({"to": "dana", "mode": "private", "text": "post-quantum"});
+        // Nothing from the pod yet: no ML-KEM key for it, so the mail is held, not sealed classically.
+        let e = match mac.post(&bob, &msg) { Err(e) => e, Ok(_) => panic!("sealed without the pod's ML-KEM key") };
+        assert_eq!(e.status, 503);
+        assert!(e.message.contains("no ML-KEM key for node pod"), "{}", e.message);
+        // The pod's identity record (sync `certs`) is enough to bootstrap: a hybrid wrap to its long-lived identity.
+        for r in pod.kem_records() {
+            r.verify().unwrap();
+            mac.store.put_identity_kem(&r).unwrap();
+        }
+        let env = stored(&mac, &mac.post(&bob, &msg).unwrap());
+        assert_eq!(env.v, islandmail_core::envelope::V2);
+        assert!(env.open_for([&pod.seed]).unwrap().is_some(), "hybrid wrap to the pod's identity");
+        assert_eq!(pod.ingest(env.clone()).unwrap().unwrap().text.as_deref(), Some("post-quantum"));
+        assert!(ops.ingest(env).unwrap().unwrap().text.is_none(), "a node outside the audience keeps it sealed");
+        // With the pod's current hybrid record, mail goes to that epoch's keys; the identity seed has no slot.
+        let network = pod.members.read().unwrap().network.clone();
+        let epoch = now_millis().div_euclid(islandmail_core::node_key::ROTATION_MS);
+        let secret = Seed::generate();
+        mac.store.remember_hybrid_key(&islandmail_core::node_key::NodeHybridKey::issue(&pod.seed, &network, epoch, &secret)).unwrap();
+        *pod.epoch_keys.write().unwrap() = vec![(epoch, secret)];
+        let env = stored(&mac, &mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "to the epoch"})).unwrap());
+        assert!(env.open_for([&pod.seed]).unwrap().is_none());
+        assert_eq!(pod.ingest(env.clone()).unwrap().unwrap().text.as_deref(), Some("to the epoch"));
+        pod.epoch_keys.write().unwrap().clear();
+        assert!(env.open_by(&pod.opening_keys(env.ts_ms())).unwrap().is_none(), "the epoch seed gone, nothing opens it");
+        // The pod keeps the default (reads v2, writes v1); its answer reaches the v2 writer.
+        assert!(!pod.writes_v2());
+        let dana = pod.verify(&token(&pod.held()[0].1, "dana", &pod)).unwrap();
+        let env = stored(&pod, &pod.post(&dana, &json!({"to": "h.bob", "mode": "private", "text": "classical"})).unwrap());
+        assert_eq!(env.v, islandmail_core::envelope::V1);
+        assert_eq!(mac.ingest(env).unwrap().unwrap().text.as_deref(), Some("classical"));
     }
 
     #[test]

@@ -3,13 +3,18 @@
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{self, Wrapped};
+use crate::crypto::{self, OpeningKey, Target, Wrapped};
 use crate::keys::{self, fmt_key, parse_key, PublicKey, Seed};
 use crate::cert::Cert;
 use crate::members::{self, Agent, MemberList};
 use crate::{b64u, b64u_decode, parse_ts};
 
+/// The version this build writes unless told to write v2 (`Envelope::seal_hybrid`).
 pub const VERSION: u32 = crate::versions::ENVELOPE;
+/// Classical key wrap (X25519 only).
+pub const V1: u32 = 1;
+/// Hybrid key wrap (X25519 + ML-KEM-1024).
+pub const V2: u32 = 2;
 pub const MAX_FIELD: usize = 120;
 pub const MAX_PARENTS: usize = 16;
 /// nonce + tag + the largest padded body (512 KiB).
@@ -134,6 +139,9 @@ pub struct WrappedKey {
     /// Opaque slot label (16 bytes, b64url): only the recipient can recompute it (`crypto`).
     pub t: String,
     pub k: String,
+    /// v2 only: the slot's ML-KEM-1024 ciphertext (b64url). Absent in v1, so v1 envelopes keep their exact bytes.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub c: String,
 }
 
 /// What every node sees: who wrote it (the node), when, how big, how many wrap slots and attachment ids. Sender,
@@ -242,8 +250,25 @@ impl Envelope {
         Self::seal_to(d, node, &targets)
     }
 
-    /// Seal with the content key wrapped to exactly `targets` (X25519 keys: a node's rotating key, or an identity's).
+    /// Seal (v1) with the content key wrapped to exactly `targets` (X25519 keys: a node's rotating key, or an identity's).
     pub fn seal_to(d: Draft<'_>, node: &Seed, targets: &[[u8; 32]]) -> Result<Envelope> {
+        Self::seal_version(d, node, V1, |plain, ad| crypto::seal(plain, ad, targets))
+    }
+
+    /// Seal as v2: the content key wrapped to each target with the hybrid X25519 + ML-KEM-1024 wrap. Every target
+    /// needs an ML-KEM key.
+    pub fn seal_hybrid(d: Draft<'_>, node: &Seed, targets: &[Target]) -> Result<Envelope> {
+        Self::seal_version(d, node, V2, |plain, ad| crypto::seal_v2(plain, ad, targets))
+    }
+
+    /// `seal_hybrid` with all sealing randomness drawn from `seed` (`crypto::seal_v2_seeded`): tests and fuzzing only.
+    #[doc(hidden)]
+    pub fn seal_hybrid_seeded(d: Draft<'_>, node: &Seed, targets: &[Target], seed: &[u8; 32]) -> Result<Envelope> {
+        Self::seal_version(d, node, V2, |plain, ad| crypto::seal_v2_seeded(plain, ad, targets, seed))
+    }
+
+    fn seal_version(d: Draft<'_>, node: &Seed, v: u32, seal: impl FnOnce(&[u8], &[u8]) -> Result<crypto::Sealed>)
+                    -> Result<Envelope> {
         let mut audience: Vec<String> = d.recipients.iter().map(fmt_key).collect();
         audience.sort();
         audience.dedup();
@@ -256,14 +281,14 @@ impl Envelope {
             bail!("message too large for an envelope");
         }
         let node_key = fmt_key(&node.public());
-        let sealed = crypto::seal(&plain, &outer_ad(VERSION, &d.ts, &node_key, &d.blobs), targets)?;
+        let sealed = seal(&plain, &outer_ad(v, &d.ts, &node_key, &d.blobs))?;
         let mut env = Envelope {
-            v: VERSION,
+            v,
             id: blake3::hash(&sealed.ciphertext).to_hex().to_string(),
             ts: d.ts,
             ciphertext: b64u(&sealed.ciphertext),
             epk: b64u(&sealed.epk),
-            keys: sealed.keys.iter().map(|w| WrappedKey { t: b64u(&w.tag), k: b64u(&w.k) }).collect(),
+            keys: sealed.keys.iter().map(|w| WrappedKey { t: b64u(&w.tag), k: b64u(&w.k), c: b64u(&w.c) }).collect(),
             blobs: d.blobs,
             node: node_key,
             sig: String::new(),
@@ -296,25 +321,42 @@ impl Envelope {
             .iter()
             .map(|w| {
                 let tag = b64u_decode(&w.t).and_then(|t| t.try_into().ok()).ok_or_else(|| anyhow!("bad wrap tag"))?;
-                Ok(Wrapped { tag, k: b64u_decode(&w.k).ok_or_else(|| anyhow!("bad wrapped key"))? })
+                let c = b64u_decode(&w.c).ok_or_else(|| anyhow!("bad slot ciphertext"))?;
+                Ok(Wrapped { tag, k: b64u_decode(&w.k).ok_or_else(|| anyhow!("bad wrapped key"))?, c })
             })
             .collect()
     }
 
-    /// Opened with whichever of `local_keys` one of the slots is for. A matching key must authenticate the body.
+    /// Opened with whichever of `local_keys` (identity seeds) one of the slots is for. A matching key must
+    /// authenticate the body.
     pub fn open_for<'a>(&self, local_keys: impl IntoIterator<Item = &'a Seed>) -> Result<Option<Opened>> {
-        match self.content_key(local_keys)? {
+        self.open_by(&local_keys.into_iter().map(OpeningKey::identity).collect::<Vec<_>>())
+    }
+
+    /// Opened with whichever of `keys` (identity or epoch keys) one of the slots is for.
+    pub fn open_by(&self, keys: &[OpeningKey]) -> Result<Option<Opened>> {
+        match self.content_key_by(keys)? {
             Some(ck) => self.open_with(&ck).map(Some),
             None => Ok(None),
         }
     }
 
-    /// The content key, if one of `local_keys` has a slot (for re-wrapping it in a key grant).
+    /// The content key, if one of `local_keys` (identity seeds) has a slot (for re-wrapping it in a key grant).
     pub fn content_key<'a>(&self, local_keys: impl IntoIterator<Item = &'a Seed>) -> Result<Option<[u8; 32]>> {
+        self.content_key_by(&local_keys.into_iter().map(OpeningKey::identity).collect::<Vec<_>>())
+    }
+
+    /// The content key, if one of `keys` has a slot: v1 by X25519 alone, v2 by the hybrid wrap.
+    pub fn content_key_by(&self, keys: &[OpeningKey]) -> Result<Option<[u8; 32]>> {
         let epk = self.epk_bytes()?;
         let wraps = self.wraps()?;
-        for key in local_keys {
-            if let Some(ck) = crypto::content_key(&epk, &wraps, key)? {
+        for key in keys {
+            let found = match self.v {
+                V1 => crypto::content_key(&epk, &wraps, &key.seed)?,
+                V2 => crypto::content_key_v2(&epk, &wraps, key)?,
+                v => bail!("unsupported envelope version {v}"),
+            };
+            if let Some(ck) = found {
                 return Ok(Some(ck));
             }
         }
@@ -345,9 +387,12 @@ impl Envelope {
 
     /// `check` without the membership of the writing node: framing, sizes, time and the node's signature.
     pub fn check_frame(&self, now_ms: i64) -> Result<()> {
-        if self.v != VERSION {
-            bail!("unsupported envelope version {}", self.v);
-        }
+        // v1 stays readable for good; v2 is read by every build that writes either.
+        let kem_ct = match self.v {
+            V1 => 0,
+            V2 => crate::kem::CT_LEN,
+            v => bail!("unsupported envelope version {v}"),
+        };
         let n = self.keys.len();
         if n < crypto::MIN_SLOTS || n > MAX_KEYS.next_power_of_two() || !n.is_power_of_two() {
             bail!("bad key list");
@@ -355,6 +400,10 @@ impl Envelope {
         let wraps = self.wraps()?;
         if !wraps.iter().all(|w| w.k.len() == crypto::WRAP_LEN) {
             bail!("bad wrapped key");
+        }
+        // Every slot of an envelope is of its version: a v2 envelope has no classical-only slot.
+        if !wraps.iter().all(|w| w.c.len() == kem_ct) || !self.keys.iter().all(|w| w.c.is_empty() == (kem_ct == 0)) {
+            bail!("bad slot ciphertext");
         }
         if b64u_decode(&self.epk).is_none_or(|b| b.len() != 32) {
             bail!("bad epk");
@@ -437,11 +486,17 @@ impl Envelope {
         Ok(Verified { sender_sub: m.sub.clone() })
     }
 
-    /// `check`, open with one of `local_keys` (an error if none can) and `verify_opened`.
+    /// `check`, open with one of `local_keys` (identity seeds; an error if none can) and `verify_opened`.
     pub fn verify<'a>(&self, members: &MemberList, agents: &[Agent], now_ms: i64,
                       local_keys: impl IntoIterator<Item = &'a Seed>) -> Result<(Verified, Opened)> {
+        self.verify_by(members, agents, now_ms, &local_keys.into_iter().map(OpeningKey::identity).collect::<Vec<_>>())
+    }
+
+    /// `verify` with identity and epoch keys.
+    pub fn verify_by(&self, members: &MemberList, agents: &[Agent], now_ms: i64, keys: &[OpeningKey])
+                     -> Result<(Verified, Opened)> {
         self.check(members, now_ms)?;
-        let o = self.open_for(local_keys)?.ok_or_else(|| anyhow!("none of these keys opens the envelope"))?;
+        let o = self.open_by(keys)?.ok_or_else(|| anyhow!("none of these keys opens the envelope"))?;
         Ok((self.verify_opened(&o, members, agents)?, o))
     }
 
@@ -470,6 +525,7 @@ pub fn is_id(s: &str) -> bool {
 mod tests {
     use super::*;
     use crate::members::tests::list;
+    use x25519_dalek::PublicKey as XPublicKey;
 
     fn pinned(l: &MemberList) -> Vec<Agent> {
         l.agents(&[], &|_| None, 0)
@@ -749,6 +805,149 @@ mod tests {
         let mut e = base.clone();
         e.epk = b64u(&[0u8; 7]);
         assert!(resign(e).check(&w.members, now).unwrap_err().to_string().contains("epk"));
+    }
+
+    /// alice's members-mode mail sealed as v2 to `targets`.
+    fn hybrid_env(w: &World, targets: &[Target]) -> Envelope {
+        let ts = crate::now_ts();
+        let salt = crate::random_bytes::<16>();
+        let text = "a hybrid secret";
+        let digest = post_digest_meta(&salt, text, &[], "").unwrap();
+        let recipients = w.members.all_keys();
+        let st = PostStatement {
+            from: "a.alice", sub: "agent:a.alice@test", to: "all", thread: "t", mode: Mode::Members,
+            ts: &ts, digest: &digest, blobs: &[], recipients: &recipients,
+        }.signing_bytes(&w.members);
+        let attest = Attest { key: fmt_key(&w.alice.public()), digest, sig: b64u(&w.alice.sign(&st)), cert: None };
+        let body = Body { text: text.into(), files: vec![], salt: b64u(&salt), meta: String::new() };
+        Envelope::seal_hybrid(Draft { thread: "t", parents: vec![], ts, from: "a.alice", to: "all", mode: Mode::Members,
+                                      body: &body, blobs: vec![], attest, recipients: &recipients }, &w.node, targets)
+            .unwrap()
+    }
+
+    fn resigned(w: &World, mut e: Envelope) -> Envelope {
+        e.sig = b64u(&w.node.sign(&e.signing_bytes()));
+        e
+    }
+
+    #[test]
+    fn v2_roundtrip_wrong_recipient_and_slot_padding() {
+        let w = world();
+        let now = crate::now_millis();
+        let id = |s: &Seed| OpeningKey::identity(s);
+        let e = hybrid_env(&w, &[id(&w.node).target(), id(&w.bob).target()]);
+        assert_eq!(e.v, V2);
+        e.check(&w.members, now).unwrap();
+        let (v, o) = e.verify(&w.members, &pinned(&w.members), now, [&w.node]).unwrap();
+        assert_eq!((v.sender_sub.as_str(), o.body.text.as_str()), ("agent:a.alice@test", "a hybrid secret"));
+        assert_eq!(e.open_for([&w.bob]).unwrap().unwrap().body.text, "a hybrid secret");
+        for other in [&w.alice, &w.carol] {
+            assert!(e.open_for([other]).unwrap().is_none(), "not wrapped to it");
+        }
+        // The same JSON on every node, slot ciphertexts included.
+        let back: Envelope = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+        assert_eq!(back.signing_bytes(), e.signing_bytes());
+        // Slots: a power of two, each with a ciphertext of the same length; one recipient looks like two.
+        for (n, slots) in [(1, 2), (2, 2), (3, 4), (5, 8)] {
+            let targets: Vec<Target> = (0..n).map(|_| id(&Seed::generate()).target()).collect();
+            let e = hybrid_env(&w, &targets);
+            assert_eq!(e.keys.len(), slots);
+            let wraps = e.wraps().unwrap();
+            assert!(wraps.iter().all(|s| s.c.len() == crate::kem::CT_LEN && s.k.len() == crypto::WRAP_LEN));
+            assert!(wraps.windows(2).all(|p| p[0].tag < p[1].tag && p[0].c != p[1].c), "ordered by tag, all distinct");
+        }
+        // No ML-KEM key, no v2.
+        let mut classical = id(&w.bob).target();
+        classical.kem = None;
+        assert!(Envelope::seal_hybrid(Draft { thread: "t", parents: vec![], ts: crate::now_ts(), from: "a.alice", to: "all",
+            mode: Mode::Members, body: &Body::default(), blobs: vec![], attest: Attest { key: String::new(), digest: String::new(),
+            sig: String::new(), cert: None }, recipients: &[] }, &w.node, &[classical]).is_err());
+    }
+
+    #[test]
+    fn v2_epoch_keys_are_not_the_identity_keys() {
+        let w = world();
+        let epoch = Seed::generate();
+        let e = hybrid_env(&w, &[OpeningKey::epoch(&epoch).target()]);
+        assert!(e.open_by(&[OpeningKey::epoch(&epoch)]).unwrap().is_some());
+        // The same seed in the identity role has the same X25519 key but another ML-KEM key: no slot.
+        assert!(e.open_by(&[OpeningKey::identity(&epoch)]).unwrap().is_none());
+        assert!(e.open_for([&w.node]).unwrap().is_none());
+    }
+
+    #[test]
+    fn v2_tampering_with_any_field_fails() {
+        let w = world();
+        let now = crate::now_millis();
+        let target = OpeningKey::identity(&w.node).target();
+        let good = hybrid_env(&w, &[target]);
+        assert!(good.open_for([&w.node]).unwrap().is_some());
+        let opens = |e: &Envelope| matches!(e.open_for([&w.node]), Ok(Some(_)));
+        let flip = |s: &str, at: usize| { let mut b = b64u_decode(s).unwrap(); b[at] ^= 1; b64u(&b) };
+        // Each slot field, in every slot (one of them is the node's).
+        for field in ["t", "k", "c"] {
+            let mut e = good.clone();
+            for slot in &mut e.keys {
+                let f = match field { "t" => &mut slot.t, "k" => &mut slot.k, _ => &mut slot.c };
+                *f = flip(f, 5);
+            }
+            assert!(!opens(&e), "slot field {field} changed");
+            resigned(&w, e).check(&w.members, now).unwrap();
+        }
+        // The ephemeral key, the body and every public field bound as associated data.
+        let mut e = good.clone();
+        e.epk = b64u(XPublicKey::from(&Seed::generate().x25519_secret()).as_bytes());
+        assert!(!opens(&e), "epk");
+        let mut e = good.clone();
+        e.ciphertext = flip(&e.ciphertext, 30);
+        assert!(!opens(&e), "ciphertext");
+        let mut e = good.clone();
+        e.ts = crate::ts_from_millis(now - 5);
+        assert!(!opens(&e), "ts (AD)");
+        let mut e = good.clone();
+        e.node = fmt_key(&w.carol.public());
+        assert!(!opens(&e), "node (AD)");
+        let mut e = good.clone();
+        e.blobs = vec!["ab".repeat(32)];
+        assert!(!opens(&e), "blobs (AD)");
+        // A writer cannot pass a v2 envelope off as v1 (or mix the two): every slot must be of the envelope's version.
+        let mut e = good.clone();
+        e.v = V1;
+        assert!(!opens(&e));
+        assert!(resigned(&w, e.clone()).check(&w.members, now).unwrap_err().to_string().contains("slot ciphertext"));
+        for slot in &mut e.keys { slot.c.clear(); }
+        assert!(!opens(&e), "v1 tags are derived differently");
+        let mut e = good.clone();
+        e.keys[0].c.clear();
+        assert!(resigned(&w, e).check(&w.members, now).unwrap_err().to_string().contains("slot ciphertext"));
+        let mut e = good.clone();
+        e.keys[1].c = b64u(&[0u8; 100]);
+        assert!(resigned(&w, e).check(&w.members, now).unwrap_err().to_string().contains("slot ciphertext"));
+        let mut e = env(&w, "a.alice", "all", Mode::Members);
+        e.keys[0].c = good.keys[0].c.clone();
+        assert!(resigned(&w, e).check(&w.members, now).unwrap_err().to_string().contains("slot ciphertext"), "v1 with a v2 slot");
+        let mut e = good.clone();
+        e.v = 3;
+        assert!(resigned(&w, e).check(&w.members, now).unwrap_err().to_string().contains("unsupported envelope version"));
+    }
+
+    #[test]
+    fn v1_envelopes_still_open_beside_v2() {
+        let w = world();
+        let now = crate::now_millis();
+        let v1 = env(&w, "a.alice", "all", Mode::Members);
+        assert_eq!(v1.v, V1);
+        assert!(v1.keys.iter().all(|k| k.c.is_empty()));
+        assert!(!serde_json::to_string(&v1).unwrap().contains("\"c\""), "v1 wire form unchanged");
+        v1.verify(&w.members, &pinned(&w.members), now, [&w.node]).unwrap();
+        // Opened with the node's key list as a node builds it (epoch keys beside the identity).
+        let keys = [OpeningKey::epoch(&Seed::generate()), OpeningKey::identity(&w.node)];
+        assert!(v1.open_by(&keys).unwrap().is_some());
+        let epoch = Seed::generate();
+        let to_epoch = Envelope::seal_to(Draft { thread: "t", parents: vec![], ts: crate::now_ts(), from: "a.alice", to: "all",
+            mode: Mode::Members, body: &Body::default(), blobs: vec![], attest: Attest { key: String::new(), digest: String::new(),
+            sig: String::new(), cert: None }, recipients: &[] }, &w.node, &[OpeningKey::epoch(&epoch).target().x]).unwrap();
+        assert!(to_epoch.open_by(&[OpeningKey::epoch(&epoch)]).unwrap().is_some(), "a v1 wrap to an epoch's X25519 key");
     }
 
     #[test]

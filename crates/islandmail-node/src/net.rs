@@ -37,6 +37,8 @@ const MAX_REQ: usize = 1 << 20;
 /// Large enough for a `blob` answer: an encrypted attachment (MAX_FILE + 40 bytes) in base64 inside JSON.
 const MAX_RESP: usize = 4 * islandmail_core::crypto::blob_len(crate::node::MAX_FILE).div_ceil(3) + (1 << 20);
 const IDS_PER_GET: usize = 200;
+/// Most identity ML-KEM key records taken from one sync answer.
+const MAX_KEMS: usize = 4096;
 /// A `get` answer stops adding envelopes past this many bytes (it always carries at least one), so it stays under
 /// 64 MiB even when every envelope is near the size limit (200 of those are ~110 MiB); the asker requests the rest.
 const GET_BUDGET: usize = 32 << 20;
@@ -58,6 +60,13 @@ struct Resp {
     days: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     encryption_key: Option<islandmail_core::node_key::NodeEncryptionKey>,
+    /// For `certs`: this node's current hybrid (X25519 + ML-KEM-1024) encryption key, for envelope v2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hybrid_key: Option<islandmail_core::node_key::NodeHybridKey>,
+    /// For `certs`: the ML-KEM keys of this node's identity and the agent identities it holds, each signed by that
+    /// identity (envelope v2 wraps to them where v1 wraps to the identity's X25519 key).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kems: Vec<islandmail_core::kem::IdentityKem>,
     #[serde(default)]
     ids: Vec<String>,
     #[serde(default)]
@@ -320,6 +329,8 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         Req::Certs => {
             r.receipts = !node.opts.no_receipts; // a node with receipts off counts as one that sends none
             r.encryption_key = node.current_encryption_key();
+            r.hybrid_key = node.current_hybrid_key();
+            r.kems = node.kem_records();
             (r.certs, r.revocations, r.more_trust) = node.store.sync_trust(None, crate::store::MAX_SYNC_CERTS)?;
         }
         Req::CertsFor { issuer } => {
@@ -492,6 +503,17 @@ impl Ctx {
                 tracing::warn!("refused encryption key from {}: {e:#}", peer.fmt_short());
             }
         }
+        if let Some(record) = &trust.hybrid_key {
+            if let Err(e) = record.verify(peer.as_bytes(), &network, islandmail_core::now_millis())
+                .and_then(|_| node.store.remember_hybrid_key(record)) {
+                tracing::warn!("refused hybrid encryption key from {}: {e:#}", peer.fmt_short());
+            }
+        }
+        for record in trust.kems.iter().take(MAX_KEMS) {
+            if let Err(e) = record.verify().and_then(|_| node.store.put_identity_kem(record)) {
+                tracing::debug!("refused an ML-KEM key record from {}: {e:#}", peer.fmt_short());
+            }
+        }
         if trust.more_trust {
             // Only a peer advertising a truncated list receives this request.
             let issuers = node.members.read().unwrap().node_keys();
@@ -654,7 +676,9 @@ pub async fn start(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envel
 async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Node>, mut outbound: mpsc::Receiver<Envelope>) -> Result<Net> {
     let keys = crate::encryption_keys::EncryptionKeys::new(&cfg.data_dir)?;
     let network = node.members.read().unwrap().network.clone();
-    *node.encryption_key.write().unwrap() = Some(keys.rotate(&node.seed, &network, islandmail_core::now_millis())?);
+    let (classical, hybrid) = keys.rotate(&node.seed, &network, islandmail_core::now_millis())?;
+    *node.encryption_key.write().unwrap() = Some(classical);
+    *node.hybrid_key.write().unwrap() = Some(hybrid);
     *node.epoch_keys.write().unwrap() = keys.retained()?;
     let gate = MemberGate { node: node.clone(), open: Default::default(), refused: Default::default() };
     let lookup = MemoryLookup::new();
@@ -792,8 +816,9 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
             let epoch = now.div_euclid(islandmail_core::node_key::ROTATION_MS);
             if rotating.encryption_key.read().unwrap().as_ref().is_some_and(|k| k.epoch == epoch) { continue; }
             match keys.rotate(&rotating.seed, &network, now).and_then(|r| Ok((r, keys.retained()?))) {
-                Ok((record, retained)) => {
+                Ok(((record, hybrid), retained)) => {
                     *rotating.encryption_key.write().unwrap() = Some(record);
+                    *rotating.hybrid_key.write().unwrap() = Some(hybrid);
                     *rotating.epoch_keys.write().unwrap() = retained;
                 }
                 Err(e) => tracing::error!("rotating node encryption key: {e:#}"),
@@ -1016,7 +1041,9 @@ mod tests {
         for (i, key) in keys.into_iter().enumerate() {
             cfg.data_dir = dir.join(format!("node-{i}"));
             let (tx, rx) = mpsc::channel(4);
-            let opts = Opts { identities: std::sync::RwLock::new(vec![(format!("a{i}"), agents[i].clone())]), ..Opts::default() };
+            // Node 0 writes envelope v2 (the post-quantum release); node 1 keeps the default, so it reads v2 and writes v1.
+            let opts = Opts { identities: std::sync::RwLock::new(vec![(format!("a{i}"), agents[i].clone())]),
+                              envelope_v2: Some(i == 0), ..Opts::default() };
             let start = if i == 0 { with_relay.clone() } else { list.clone() };
             let node = Arc::new(Node::new(Store::open(&dir.join(format!("{i}.sqlite")))?, start, key, opts, tx));
             node.certify_identities();
@@ -1027,8 +1054,19 @@ mod tests {
         let (sender, _) = &hosts[0];
         let tok = islandmail_core::agent_token::mint(&agents[0], "a0", "agent:a0", &sender.seed.public(), islandmail_core::now_millis(), 60);
         let who = sender.verify(&tok).map_err(|e| anyhow::anyhow!(e.message))?;
-        let mail = sender.post(&who, &serde_json::json!({"to": "all", "mode": "members", "text": "relay delivery"}))
-            .map_err(|e| anyhow::anyhow!(e.message))?;
+        // A v2 writer holds mail until it has every reader's ML-KEM key (node 1's, from a sync).
+        let mail = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match sender.post(&who, &serde_json::json!({"to": "all", "mode": "members", "text": "relay delivery"})) {
+                    Ok(p) => break anyhow::Ok(p),
+                    Err(e) if e.status == 503 && e.message.contains("ML-KEM") => tokio::time::sleep(Duration::from_millis(100)).await,
+                    Err(e) => anyhow::bail!(e.message),
+                }
+            }
+        }).await.context("node 1's ML-KEM keys never reached node 0")??;
+        let sent: Envelope = serde_json::from_str(&sender.store.envelopes(std::slice::from_ref(&mail.row.env_id))?[0])?;
+        assert_eq!(sent.v, islandmail_core::envelope::V2);
+        assert!(sent.open_for([&hosts[1].0.seed])?.is_none(), "wrapped to node 1's hybrid epoch key, not its identity");
         tokio::time::timeout(Duration::from_secs(30), async {
             while !hosts[1].0.store.has(&mail.row.env_id)? {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1039,6 +1077,22 @@ mod tests {
         let tok = islandmail_core::agent_token::mint(&agents[1], "a1", "agent:a1", &reader.seed.public(), islandmail_core::now_millis(), 60);
         let who = reader.verify(&tok).map_err(|e| anyhow::anyhow!(e.message))?;
         assert_eq!(reader.store.get(1, &who)?.unwrap().text.as_deref(), Some("relay delivery"));
+        // The default node answers with v1, which the v2 writer reads.
+        assert!(!reader.writes_v2());
+        let answer = reader.post(&who, &serde_json::json!({"to": "all", "mode": "members", "text": "classical answer"}))
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let back: Envelope = serde_json::from_str(&reader.store.envelopes(std::slice::from_ref(&answer.row.env_id))?[0])?;
+        assert_eq!(back.v, islandmail_core::envelope::V1);
+        let a0 = sender.verify(&islandmail_core::agent_token::mint(&agents[0], "a0", "agent:a0", &sender.seed.public(),
+                                                                    islandmail_core::now_millis(), 60))
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let got = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(row) = sender.store.by_env(&answer.row.env_id, &a0)? { break anyhow::Ok(row) }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.context("the v1 answer did not reach the v2 writer")??;
+        assert_eq!(got.text.as_deref(), Some("classical answer"));
         // Peers reach each other at the trust file's relay URL, so nothing here waits for iroh to pick a home relay:
         // that needs a net report whose one HTTP latency probe (3 s budget) answered, and a miss is retried only 20-26 s later.
         let remote = &net.endpoint;
@@ -1048,6 +1102,11 @@ mod tests {
         let reply = call(&peer, &network, &Req::Certs).await?;
         let record = reply.encryption_key.context("peer did not publish an encryption key")?;
         record.verify(remote.id().as_bytes(), &network, islandmail_core::now_millis())?;
+        let hybrid = reply.hybrid_key.context("peer did not publish a hybrid encryption key")?;
+        let target = hybrid.verify(remote.id().as_bytes(), &network, islandmail_core::now_millis())?;
+        assert_eq!(islandmail_core::b64u(&target.x), record.x25519, "the same epoch X25519 key in both records");
+        let published: Vec<_> = reply.kems.iter().map(|r| r.verify().map(|(k, _)| k)).collect::<Result<_>>()?;
+        assert!(published.contains(&reader.seed.public()) && published.contains(&agents[1].public()));
         let certs = reply.certs;
         assert!(certs.iter().any(|c| c.name == "a1"));
         let issuer = fmt_key(&reader.seed.public());

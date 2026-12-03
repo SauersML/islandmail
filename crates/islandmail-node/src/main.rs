@@ -138,6 +138,7 @@ async fn run(path: &Path) -> Result<()> {
         undelivered_minutes: cfg.undelivered_minutes.max(1),
         no_receipts: !cfg.receipts,
         relay_days: cfg.relay_days,
+        envelope_v2: cfg.envelope_v2,
     };
     store.bind_roster(&seed.public(), &members)?;
     let node = Arc::new(node::Node::new(store, members, seed, opts, out_tx));

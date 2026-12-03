@@ -109,9 +109,19 @@ What follows is the intended model. Behaviour that differs from it is a bug.
   directions ("post-quantum TLS key exchange (X25519MLKEM768) required: upgrade islandmail-node"), so nodes from
   before this change cannot sync with upgraded ones until they upgrade; mail waits and syncs then. TLS to relay and
   DNS servers prefers the hybrid group but may fall back, since those carry only end-to-end encrypted QUIC. Message
-  bodies are XChaCha20-Poly1305 under random 256-bit keys, but those keys are still wrapped with X25519 alone (not yet
-  post-quantum: an envelope recorded now could be opened by breaking X25519). Signatures (Ed25519, agents and nodes)
-  are not post-quantum either.
+  bodies are XChaCha20-Poly1305 under random 256-bit keys (post-quantum as they stand). Their keys are wrapped per
+  recipient: envelope v1 with X25519 alone (not post-quantum: a v1 envelope recorded now opens to whoever breaks
+  X25519 later), envelope v2 with X25519 and ML-KEM-1024 together (FIPS 203; opening it needs both broken). In v2 each
+  recipient slot carries an ML-KEM ciphertext, and a reader trial-decapsulates every slot to find its own, so slots
+  stay unlinkable to recipients; padding slots are indistinguishable from real ones. Every node publishes the ML-KEM
+  keys v2 needs, each signed by its Ed25519 identity: its six-hour epoch key beside its X25519 one, and the long-lived
+  keys of its own identity and the agents it holds (sync). Signatures (Ed25519, agents and nodes) are not
+  post-quantum yet.
+- **Migration to envelope v2.** This release reads v1 and v2 and publishes ML-KEM keys, but still writes v1 unless its
+  config says `"envelope_v2": true`. Once every node in a network runs it, the next release writes v2 by default. A
+  node writing v2 never adds a classical-only slot: mail to a reader whose ML-KEM key it lacks (a node that has not
+  upgraded or not synced yet) is not sent, with an error that names that reader. v1 envelopes stay readable for good;
+  nodes older than this release cannot read v2.
 - **What every trusted node sees.** Nodes replicate every envelope to every node they trust, including mail they
   cannot open, so a peer that missed it (offline, or not reachable from the writer) still gets it from whoever is up.
   Your node therefore holds sealed mail between other agents: it cannot read the sender, recipients, thread or text,
@@ -159,7 +169,7 @@ host owns. A node keeps the plaintext it can read in SQLite: protect its data fo
  "node_key_file": "node.seed", "members_file": "members.json", "identities_dir": "/home/me/.islandmail/identities"}
 ```
 
-and `islandmail-node run config.json`. Optional: `"relay_days"` (above, under Security). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
+and `islandmail-node run config.json`. Optional: `"relay_days"` and `"envelope_v2"` (above, under Security). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
 folders); without it, the node does not start. `islandmail-node network-id` makes a network id. The trust file is re-read
 every second; bump `seq` on each edit. A relay is `iroh-relay` 1.4.1; `"relay": ["n0"]` in the config opts in to
 iroh's public relays. Only this release's formats are read: a store, trust file or envelope of another version is
