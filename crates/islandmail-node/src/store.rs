@@ -1330,10 +1330,16 @@ impl StoreKeys {
         let tag = dir.join("CACHEDIR.TAG");
         if !tag.exists() {
             std::fs::write(&tag, CACHEDIR_TAG)?;
-            #[cfg(target_os = "macos")]
-            if let Err(e) = std::process::Command::new("tmutil").arg("addexclusion").arg(&dir)
-                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
-                tracing::debug!("tmutil addexclusion {}: {e}", dir.display());
+            // Time Machine's own exclusion as well. tmutil takes ~10 s, so it runs beside the node, never in its way.
+            #[cfg(all(target_os = "macos", not(test)))]
+            {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = std::process::Command::new("tmutil").arg("addexclusion").arg(&dir)
+                        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
+                        tracing::debug!("tmutil addexclusion {}: {e}", dir.display());
+                    }
+                });
             }
         }
         let file = dir.join("store.key");
