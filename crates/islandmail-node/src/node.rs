@@ -1078,6 +1078,37 @@ impl Node {
         self.store_opened(&env, o, v)
     }
 
+    /// Before the epoch seeds `retiring` are deleted: every stored envelope dated where they open (their interval and
+    /// the ones beside it) whose content key this node does not keep yet is tried with them. One that opens keeps its
+    /// content key under the store key, and, if it was kept sealed and verifies, its header and text as well. After
+    /// this the seeds can go: nothing stored needs them. Returns how many envelopes were re-keyed.
+    pub fn rekey_before_retire(&self, retiring: &[(i64, Seed)]) -> Result<usize> {
+        let rot = islandmail_core::node_key::ROTATION_MS;
+        let (Some(lo), Some(hi)) = (retiring.iter().map(|(e, _)| *e).min(), retiring.iter().map(|(e, _)| *e).max())
+            else { return Ok(0) };
+        let keys: Vec<OpeningKey> = retiring.iter().map(|(_, s)| OpeningKey::epoch(s)).collect();
+        let (from, to) = (ts_from_millis((lo - 1).max(0) * rot), ts_from_millis((hi + 2) * rot));
+        let members = self.members.read().unwrap().clone();
+        let agents = self.agents();
+        let mut n = 0;
+        for (id, raw, has_text) in self.store.without_content_key(&from, &to)? {
+            let Ok(env) = serde_json::from_str::<Envelope>(&raw) else { continue };
+            let Ok(Some(ck)) = env.content_key_by(&keys) else { continue };
+            let opened = (!has_text).then(|| env.open_with(&ck).ok()).flatten()
+                .and_then(|o| self.verify_read(&env, &o, &members).ok().map(|v| (o, v)));
+            match opened {
+                Some((o, v)) => {
+                    let (files, _, extra, readers) = opened_fields(&id, &o, &agents)?;
+                    self.store.fill_opened(&id, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(),
+                                           &o.body.text, &files, &extra)?;
+                }
+                None => self.store.set_content_key(&id, &ck)?,
+            }
+            n += 1;
+        }
+        Ok(n)
+    }
+
     /// Drops envelopes this node cannot open once they are `relay_days` old (written and received that long ago),
     /// keeping their ids so no peer sends them again. Until then they wait here for a host that missed them.
     pub fn prune_relayed(&self) -> Result<usize> {
@@ -2816,6 +2847,69 @@ pub(crate) mod tests {
         let env = stored(&pod, &pod.post(&dana, &json!({"to": "h.bob", "mode": "private", "text": "classical"})).unwrap());
         assert_eq!(env.v, islandmail_core::envelope::V1);
         assert_eq!(mac.ingest(env).unwrap().unwrap().text.as_deref(), Some("classical"));
+    }
+
+    /// Forward secrecy: mail sealed to a node's epoch keys still reads there after the epoch seed is deleted (its
+    /// content keys were kept under the store key first, including mail kept sealed until then), and the node's
+    /// identity seed with every file left opens none of it.
+    #[test]
+    fn old_mail_reads_after_retirement_and_a_stolen_identity_seed_opens_nothing() {
+        let (mut mac, pod, _ops, bob) = sealed_net();
+        mac.opts.envelope_v2 = Some(true);
+        let dir = std::env::temp_dir().join(format!("islandmail-retire-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
+        let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+        let network = pod.members.read().unwrap().network.clone();
+        let now = now_millis();
+        let (_, hybrid) = keys.rotate(&pod.seed, &network, now).unwrap();
+        mac.store.remember_hybrid_key(&hybrid).unwrap();
+        *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
+        let first = stored(&mac, &mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "opened at once"})).unwrap());
+        let second = stored(&mac, &mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "sealed a while"})).unwrap());
+        assert!(pod.ingest(first.clone()).unwrap().unwrap().text.is_some());
+        // The second arrives while the pod lacks its epoch key (as after restoring a backup): kept sealed.
+        let held = std::mem::take(&mut *pod.epoch_keys.write().unwrap());
+        assert!(pod.ingest(second.clone()).unwrap().unwrap().text.is_none());
+        *pod.epoch_keys.write().unwrap() = held;
+        // Fifteen days on, the epoch seed is past retention: re-key, then delete.
+        let later = now + 15 * 86_400_000;
+        let retiring = keys.retiring(later).unwrap();
+        assert_eq!(retiring.len(), 1);
+        assert_eq!(pod.rekey_before_retire(&retiring).unwrap(), 1, "only the sealed one lacked a kept key");
+        keys.rotate(&pod.seed, &network, later).unwrap();
+        *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
+        assert!(keys.retained().unwrap().iter().all(|(e, _)| *e != retiring[0].0), "the seed is gone");
+        let dana = pod.verify(&token(&pod.held()[0].1, "dana", &pod)).unwrap();
+        let mut thief = vec![OpeningKey::identity(&pod.seed)];
+        thief.extend(keys.retained().unwrap().iter().map(|(_, s)| OpeningKey::epoch(s)));
+        thief.extend(pod.held().iter().map(|(_, s)| OpeningKey::identity(s)));
+        for (env, text) in [(&first, "opened at once"), (&second, "sealed a while")] {
+            assert_eq!(pod.store.by_env(&env.id, &dana).unwrap().unwrap().text.as_deref(), Some(text));
+            let ck = pod.store.content_key(&env.id).unwrap().expect("content key kept");
+            assert!(pod.store.raw_ck(&env.id).unwrap().unwrap().starts_with("k2."), "under the store key only");
+            assert_eq!(env.open_with(&ck).unwrap().body.text, text);
+            assert!(env.open_by(&thief).unwrap().is_none(), "identity seed and remaining files open nothing");
+            assert!(env.open_by(&pod.opening_keys(env.ts_ms())).unwrap().is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An epoch key opens mail dated in its own interval or the one either side (clock differences), and no other.
+    #[test]
+    fn epoch_keys_open_mail_dated_in_their_interval_and_the_ones_beside_it() {
+        let (pod, _, _, _) = homes();
+        let rot = islandmail_core::node_key::ROTATION_MS;
+        let e = now_millis().div_euclid(rot) - 4;
+        let seed = Seed::generate();
+        *pod.epoch_keys.write().unwrap() = vec![(e, seed.clone())];
+        let target = OpeningKey::epoch(&seed).target();
+        let attest = Attest { key: String::new(), digest: String::new(), sig: String::new(), cert: None };
+        for (ms, opens) in [((e - 1) * rot - 1, false), ((e - 1) * rot, true), (e * rot, true), ((e + 2) * rot - 1, true),
+                            ((e + 2) * rot, false)] {
+            let env = Envelope::seal_hybrid(Draft { thread: "t", parents: vec![], ts: ts_from_millis(ms), from: "a", to: "a",
+                mode: Mode::Private, body: &Body::default(), blobs: vec![], attest: attest.clone(), recipients: &[] },
+                &pod.seed, std::slice::from_ref(&target)).unwrap();
+            assert_eq!(env.open_by(&pod.opening_keys(env.ts_ms())).unwrap().is_some(), opens, "dated {ms} ms, epoch {e}");
+        }
     }
 
     #[test]

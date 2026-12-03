@@ -319,6 +319,12 @@ fn xseal_nonce(key: &[u8; 32], plain: &[u8], ad: &[u8], nonce: &[u8; 24]) -> Res
     Ok([&nonce[..], &ct].concat())
 }
 
+/// nonce (24, random) || XChaCha20-Poly1305 of `plain` under `key` with `ad`: what `decrypt` opens (a node's local
+/// store key over the content keys it keeps).
+pub fn encrypt(key: &[u8; 32], plain: &[u8], ad: &[u8]) -> Result<Vec<u8>> {
+    xseal(key, plain, ad)
+}
+
 /// Opens `xseal` output; `what` names it in errors. Bodies also open this way with a key from a key grant.
 pub fn decrypt(ciphertext: &[u8], ad: &[u8], key: &[u8; 32], what: &str) -> Result<Vec<u8>> {
     if ciphertext.len() < 24 + 16 {

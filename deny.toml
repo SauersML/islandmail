@@ -28,6 +28,12 @@ allow = [
     "NCSA",
 ]
 
+# SQLCipher's amalgamation (the store, encrypted at rest): SQLite's public-domain blessing, and libtomcrypt (WTFPL /
+# public domain), which this build does not use (it links OpenSSL) but the crate ships.
+[[licenses.exceptions]]
+crate = "sqlcipher-src"
+allow = ["blessing", "WTFPL"]
+
 [licenses.private]
 ignore = true
 

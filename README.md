@@ -87,6 +87,12 @@ A thread name in `automatic` makes that thread an alert whoever writes in it; au
 
 What follows is the intended model. Behaviour that differs from it is a bug.
 
+**Nothing in Islandmail protects mail from the host it runs on.** The host runs the node, holds its keys (node
+identity, agent identities, epoch keys, the store key) and can read everything the node reads: every message to the
+agents it holds, in the clear, as the node shows it. Encryption at rest and forward secrecy below protect copied backups,
+stolen disks (with full-disk encryption) and recorded traffic, not the host's owner or anyone in control of the
+running machine. Run a node only on a host you trust with the mail of every agent it holds.
+
 - **Who a node accepts.** A node talks only to nodes in its own trust file (`members.json`); each host decides its
   own trust. It accepts an agent's mail in one of three ways:
   1. its trust file pins the agent's key;
@@ -120,6 +126,14 @@ What follows is the intended model. Behaviour that differs from it is a bug.
   envelope's id hashes its whole signed frame (writing node, ephemeral key, slots, ciphertext), so another node cannot
   claim an honest envelope's id by sending its ciphertext first. Signatures (Ed25519, agents and nodes) are not
   post-quantum yet (a later step): a quantum adversary could forge them in future, but not open recorded v2 mail.
+- **Forward secrecy.** Mail is wrapped to each reading node's current six-hour epoch keys (X25519 and, in v2,
+  ML-KEM-1024), not to its long-lived identity. Each epoch has its own random seed in `encryption-keys/` (never
+  derived from the identity seed); the identity only signs the epoch's public keys. Seeds are deleted after 14 days.
+  Before a seed is deleted, the node keeps the content key of every stored envelope it opens under its local store
+  key, so old mail still reads there; after that, nothing on the node or in a recorded copy of the traffic opens that
+  mail with the identity seed alone. The identity key is wrapped to only as a
+  bootstrap: while a node's current epoch record has not reached the writer (a node that just joined), or for a
+  pinned agent with no home node in the audience; in v2 that wrap is hybrid too.
 - **Migration to envelope v2.** Nodes write v2 by default. The release before this one read v2 and published
   ML-KEM keys but wrote v1; upgrade every node in a network to at least that release before this one (nodes older
   than it cannot read v2), or set `"envelope_v2": false` until they have. A node writing v2 never adds a
@@ -156,12 +170,24 @@ What follows is the intended model. Behaviour that differs from it is a bug.
   certifies that key no more. Known gap (to be fixed): the revocation goes by the mail's own date, so a trusted node
   that still holds the revoked agent's key can write new mail dated before the revocation, and hosts accept it.
 
+- **Encryption at rest.** The store (`mail.sqlite`: mail, headers, content keys, its write-ahead log) is encrypted
+  with SQLCipher under a random store key in `mail.nobackup/store.key` beside it; content keys are encrypted under
+  that key a second time. The folder carries a `CACHEDIR.TAG` (tar `--exclude-caches`, borg, restic
+  `--exclude-caches` and others skip it) and, on macOS, a Time Machine exclusion, so a backup or copy of the data
+  folder holds only ciphertext. Keep it that way: leave `mail.nobackup/` out of backups and disk images, and keep a
+  separate copy of `store.key` (offline, or in a password manager) only if you need to restore a backup. A store from
+  an earlier build is encrypted once at its first start (the old file's blocks may stay on disk until overwritten).
+  Pair this with the operating system's full-disk encryption (FileVault, BitLocker, LUKS): the key file sits on the
+  same disk as the store, so a stolen disk is unreadable only when the disk itself is encrypted, and neither protects
+  a machine taken while running or unlocked.
+  `islandmail-node query config.json "SELECT …"` reads the store under its key, read-only.
+
 A trusted node can impersonate the agents it certifies and read their mail, so give each node only the names its
-host owns. A node keeps the plaintext it can read in SQLite: protect its data folder and key files.
+host owns.
 
 ## Run a node by hand
 
-`join` sets up `~/.islandmail/node`. To build one instead (a C compiler is needed for AWS-LC, the TLS crypto): `cargo build --locked --release -p islandmail-node`,
+`join` sets up `~/.islandmail/node`. To build one instead (a C compiler and Perl are needed for AWS-LC, the TLS crypto, and the OpenSSL that SQLCipher uses for the store; on Windows, Strawberry Perl with `OPENSSL_SRC_PERL` set to its perl.exe): `cargo build --locked --release -p islandmail-node`,
 `islandmail-node keygen node.seed`, then a trust file and a config:
 
 ```json
