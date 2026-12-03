@@ -78,6 +78,56 @@ struct Resp {
     receipts: bool,
 }
 
+/// The one TLS key exchange a peer connection may use: hybrid X25519 + ML-KEM-768 (post-quantum), so recorded peer
+/// traffic stays sealed against a future quantum computer or a break of X25519 alone.
+pub const PEER_KEY_EXCHANGE: rustls::NamedGroup = rustls::NamedGroup::X25519MLKEM768;
+
+/// TLS for iroh: aws-lc-rs, hybrid group first. The classical groups after it are offered only so TLS to relay and
+/// DNS-over-HTTPS servers (which iroh runs with this same provider) works with servers that lack ML-KEM; those carry
+/// no peer plaintext (peer QUIC through a relay is end-to-end encrypted). `RequirePostQuantum` holds every peer
+/// connection to PEER_KEY_EXCHANGE.
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx_group::X25519MLKEM768, kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ..default_provider()
+    })
+}
+
+/// Every endpoint this node binds: the provider above and the post-quantum gate.
+pub fn endpoint_builder() -> iroh::endpoint::Builder {
+    Endpoint::builder(presets::Minimal).crypto_provider(crypto_provider()).hooks(RequirePostQuantum)
+}
+
+/// The key exchange group a connection's TLS handshake negotiated.
+pub fn key_exchange(conn: &Connection) -> Option<rustls::NamedGroup> {
+    conn.handshake_data()?.downcast::<noq_proto::crypto::rustls::HandshakeData>().ok()?.negotiated_key_exchange_group
+}
+
+/// Closes every peer connection, both directions and every protocol (join too), whose handshake did not use
+/// PEER_KEY_EXCHANGE: a node built before it (ring, classical only) is refused with a reason that says to upgrade.
+#[derive(Debug, Clone, Copy)]
+struct RequirePostQuantum;
+
+/// Close code for a peer whose TLS key exchange was not post-quantum (HTTP's "426 Upgrade Required").
+const NOT_POST_QUANTUM: u32 = 426;
+
+impl EndpointHooks for RequirePostQuantum {
+    async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
+        match key_exchange(conn) {
+            Some(PEER_KEY_EXCHANGE) => AfterHandshakeOutcome::accept(),
+            group => {
+                tracing::info!("refused connection with {} over {group:?}: not post-quantum (an older islandmail-node?)",
+                               conn.remote_id().fmt_short());
+                AfterHandshakeOutcome::Reject {
+                    error_code: NOT_POST_QUANTUM.into(),
+                    reason: b"post-quantum TLS key exchange (X25519MLKEM768) required: upgrade islandmail-node".to_vec(),
+                }
+            }
+        }
+    }
+}
+
 /// Rejects every connection (both directions) from or to a key that is not a node on the current member list, and
 /// keeps weak handles of the ones it accepts so a node removed from the list later loses them too (the check alone
 /// runs only at the handshake: a removed node's open gossip connection would keep receiving every envelope).
@@ -596,7 +646,7 @@ fn relay_mode(entries: &[String]) -> Result<RelayMode> {
 }
 
 pub async fn start(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envelope>) -> Result<Net> {
-    let builder = Endpoint::builder(presets::Minimal)
+    let builder = endpoint_builder()
         .bind_addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, cfg.iroh_port))?;
     start_with(builder, cfg, node, outbound).await
 }
@@ -816,11 +866,11 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         let node = Arc::new(Node::new(Store::open(&dir.join("n.sqlite"))?, list, key.clone(), Opts::default(), tx));
         let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
-        let ep = Endpoint::builder(presets::Minimal).bind_addr(local)?.relay_mode(RelayMode::Disabled)
+        let ep = endpoint_builder().bind_addr(local)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(key.bytes())).bind().await?;
         let router = Router::builder(ep.clone()).accept(JOIN_ALPN, JoinProto::new(node.clone())).spawn();
         let addr = EndpointAddr::new(ep.id()).with_ip_addr(ep.bound_sockets()[0]);
-        let outsider = Endpoint::builder(presets::Minimal).bind_addr(local)?.relay_mode(RelayMode::Disabled).bind().await?;
+        let outsider = endpoint_builder().bind_addr(local)?.relay_mode(RelayMode::Disabled).bind().await?;
         // Any key may open join connections (keys are free); each sends one byte of a request and then nothing.
         let extra = 8;
         let mut held = Vec::new();
@@ -847,6 +897,66 @@ mod tests {
         router.shutdown().await?;
         drop(node);
         std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// Two nodes' endpoints negotiate X25519MLKEM768, seen from both ends. A classical-only peer (an older node: ring,
+    /// no ML-KEM) is refused whichever side dials, with a reason that says to upgrade.
+    #[tokio::test]
+    async fn peers_use_post_quantum_tls_and_refuse_classical_peers() -> Result<()> {
+        use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+        const ALPN: &[u8] = b"islandmail/test-pq";
+        #[derive(Debug, Clone)]
+        struct Seen(mpsc::Sender<Option<rustls::NamedGroup>>);
+        impl ProtocolHandler for Seen {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                let _ = self.0.send(key_exchange(&conn)).await;
+                conn.closed().await;
+                Ok(())
+            }
+        }
+        let provider = crypto_provider();
+        assert_eq!(provider.kx_groups[0].name(), PEER_KEY_EXCHANGE, "the hybrid group is offered first");
+        assert!(provider.kx_groups.iter().all(|g| g.name() != rustls::NamedGroup::MLKEM768), "never ML-KEM alone");
+
+        let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        let bind = |b: iroh::endpoint::Builder| async move {
+            b.bind_addr(local)?.relay_mode(RelayMode::Disabled).bind().await.map_err(anyhow::Error::from)
+        };
+        let (tx, mut rx) = mpsc::channel(4);
+        let server = bind(endpoint_builder()).await?;
+        let router = Router::builder(server.clone()).accept(ALPN, Seen(tx)).spawn();
+        let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
+
+        let client = bind(endpoint_builder()).await?;
+        let conn = client.connect(addr.clone(), ALPN).await?;
+        assert_eq!(key_exchange(&conn), Some(rustls::NamedGroup::X25519MLKEM768), "dialer side");
+        let at_server = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?.context("server saw no connection")?;
+        assert_eq!(at_server, Some(rustls::NamedGroup::X25519MLKEM768), "accepting side");
+        conn.close(0u32.into(), b"done");
+
+        // An older node: the same TLS stack but classical key exchange only.
+        let classical = Arc::new(rustls::crypto::CryptoProvider { kx_groups: vec![kx_group::X25519], ..default_provider() });
+        let old = bind(Endpoint::builder(presets::Minimal).crypto_provider(classical)).await?;
+        let refused = tokio::time::timeout(Duration::from_secs(10), async {
+            match old.connect(addr.clone(), ALPN).await {
+                Ok(c) => c.closed().await.to_string(),
+                Err(e) => format!("{e:#}"),
+            }
+        }).await?;
+        assert!(refused.contains("post-quantum TLS key exchange (X25519MLKEM768) required"), "{refused}");
+        assert!(rx.try_recv().is_err(), "the classical connection never reached a protocol handler");
+
+        // A new node dialing an old one refuses the classical session too.
+        let (old_tx, _old_rx) = mpsc::channel(4);
+        let old_router = Router::builder(old.clone()).accept(ALPN, Seen(old_tx)).spawn();
+        let old_addr = EndpointAddr::new(old.id()).with_ip_addr(old.bound_sockets()[0]);
+        let dial = tokio::time::timeout(Duration::from_secs(10), client.connect(old_addr, ALPN)).await?;
+        assert!(dial.is_err(), "a classical session was accepted by the new node");
+
+        client.close().await;
+        old_router.shutdown().await?;
+        router.shutdown().await?;
         Ok(())
     }
 
@@ -910,7 +1020,7 @@ mod tests {
             let start = if i == 0 { with_relay.clone() } else { list.clone() };
             let node = Arc::new(Node::new(Store::open(&dir.join(format!("{i}.sqlite")))?, start, key, opts, tx));
             node.certify_identities();
-            let net = start_with(Endpoint::builder(presets::Minimal).clear_ip_transports(), &cfg, node.clone(), rx).await?;
+            let net = start_with(endpoint_builder().clear_ip_transports(), &cfg, node.clone(), rx).await?;
             hosts.push((node, net));
         }
         std::fs::write(&file, serde_json::to_vec(&with_relay)?)?;
@@ -944,7 +1054,7 @@ mod tests {
         let page = call(&peer, &network, &Req::CertsFor { issuer: issuer.clone() }).await?;
         assert!(!page.more_trust && page.certs.len() == 1 && page.certs[0].node == issuer);
 
-        let outsider = Endpoint::builder(presets::Minimal).clear_ip_transports()
+        let outsider = endpoint_builder().clear_ip_transports()
             .relay_mode(relay_mode(std::slice::from_ref(&url))?).bind().await?;
         let attempt = tokio::time::timeout(Duration::from_secs(10), async {
             let conn = outsider.connect(at_relay, SYNC_ALPN).await?;

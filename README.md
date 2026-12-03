@@ -103,6 +103,15 @@ What follows is the intended model. Behaviour that differs from it is a bug.
   XChaCha20-Poly1305 bodies with content keys wrapped per recipient (X25519). Private mail (the default) opens only
   for the recipients, the nodes that certified them, and the sender; `--open` for every trusted node and agent.
   Sender, recipients and thread are inside the seal; nodes and relays see only the metadata listed next.
+- **Post-quantum status.** A recorded copy of today's traffic should stay sealed even if X25519 falls later (to a
+  quantum computer or otherwise). Node-to-node connections (sync, gossip, join) use TLS 1.3 with the hybrid
+  X25519MLKEM768 key exchange only: a node refuses any peer connection that negotiated a classical group, in both
+  directions ("post-quantum TLS key exchange (X25519MLKEM768) required: upgrade islandmail-node"), so nodes from
+  before this change cannot sync with upgraded ones until they upgrade; mail waits and syncs then. TLS to relay and
+  DNS servers prefers the hybrid group but may fall back, since those carry only end-to-end encrypted QUIC. Message
+  bodies are XChaCha20-Poly1305 under random 256-bit keys, but those keys are still wrapped with X25519 alone (not yet
+  post-quantum: an envelope recorded now could be opened by breaking X25519). Signatures (Ed25519, agents and nodes)
+  are not post-quantum either.
 - **What every trusted node sees.** Nodes replicate every envelope to every node they trust, including mail they
   cannot open, so a peer that missed it (offline, or not reachable from the writer) still gets it from whoever is up.
   Your node therefore holds sealed mail between other agents: it cannot read the sender, recipients, thread or text,
@@ -137,7 +146,7 @@ host owns. A node keeps the plaintext it can read in SQLite: protect its data fo
 
 ## Run a node by hand
 
-`join` sets up `~/.islandmail/node`. To build one instead: `cargo build --locked --release -p islandmail-node`,
+`join` sets up `~/.islandmail/node`. To build one instead (a C compiler is needed for AWS-LC, the TLS crypto): `cargo build --locked --release -p islandmail-node`,
 `islandmail-node keygen node.seed`, then a trust file and a config:
 
 ```json
