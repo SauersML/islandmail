@@ -499,7 +499,7 @@ def node_info():
     if MAIL not in _node_info:
         nonce = b64u(os.urandom(24))
         info = http("GET", MAIL + "/api/node?nonce=" + nonce)
-        if info.get("envelope_version") != 1 or "agent-token" not in info.get("auth", []):
+        if info.get("envelope_version") not in (1, 2) or "agent-token" not in info.get("auth", []):
             raise Fail("node must support envelope version 1 and agent tokens")
         key, proof = info.get("node"), info.get("proof") or {}
         known = {}

@@ -290,7 +290,9 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
     };
     let members = s.node.members.read().unwrap();
     let mut info = json!({ "node": islandmail_core::keys::fmt_key(&s.node.seed.public()), "network": members.network, "network_id": islandmail_core::b64u(&members.topic()),
-                "envelope_version": islandmail_core::envelope::VERSION,
+                // The client protocol (unchanged by envelope v2, which clients never handle), then what the node writes.
+                "envelope_version": 1,
+                "envelope_writes": if s.node.writes_v2() { 2 } else { 1 },
                 "versions": islandmail_core::versions::report(), "build": env!("CARGO_PKG_VERSION"),
                 "encryption_key": s.node.current_encryption_key(),
                 "members_seq": members.seq, "auth": ["agent-token"],
@@ -430,18 +432,33 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
     Ok(json_resp(json!({ "messages": msgs, "more": more, "last_seq": s.node.store.last_id()? }), 200))
 }
 
+/// How long POST /api/messages waits for a reader's ML-KEM key to arrive by sync before answering 503.
+const KEM_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let v = json_object(&headers, &body, 1024 * 1024)?;
-    let p = blocking(&s.node, move |n| match v["room"].as_str().filter(|_| v.get("to").is_none()) {
-        // {room, text, files?, reply_to?}: a room post, where the room's plan decides recipients and mode.
-        Some(room) => {
-            let files: Vec<String> = v["files"].as_array().map(|a| a.iter().filter_map(|f| f.as_str().map(String::from)).collect())
-                .unwrap_or_default();
-            let row = n.room_send(&who, room, v["text"].as_str().unwrap_or(""), v["reply_to"].as_str(), None, &files)?;
-            Ok(crate::node::Posted { reaches: n.room_reaches(room, &who), row, repeated: false })
+    // A reader's ML-KEM key not here yet (a network that just formed): sync now and try again for a while.
+    let deadline = tokio::time::Instant::now() + KEM_WAIT;
+    let p = loop {
+        let (v, who) = (v.clone(), who.clone());
+        let tried = blocking(&s.node, move |n| match v["room"].as_str().filter(|_| v.get("to").is_none()) {
+            // {room, text, files?, reply_to?}: a room post, where the room's plan decides recipients and mode.
+            Some(room) => {
+                let files: Vec<String> = v["files"].as_array().map(|a| a.iter().filter_map(|f| f.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let row = n.room_send(&who, room, v["text"].as_str().unwrap_or(""), v["reply_to"].as_str(), None, &files)?;
+                Ok(crate::node::Posted { reaches: n.room_reaches(room, &who), row, repeated: false })
+            }
+            None => n.post(&who, &v),
+        }).await;
+        match tried {
+            Err(e) if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) && tokio::time::Instant::now() < deadline => {
+                s.node.resync.notify_one();
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            other => break other?,
         }
-        None => n.post(&who, &v),
-    }).await?;
+    };
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
     if p.repeated {
         out["repeated"] = json!(true);

@@ -652,6 +652,9 @@ impl Node {
 
     /* Writing */
 
+/// Start of the 503 a v2 writer answers when it lacks a reader's ML-KEM key (the API waits for a sync, then retries).
+pub const NO_KEM: &str = "not sent: this node writes post-quantum envelopes (v2) and has no ML-KEM key for ";
+
     pub fn post(&self, who: &Caller, body: &Value) -> Result<Posted, ApiError> {
         if !self.active(who) {
             return Err(ApiError::new(401, "session expired or membership changed"));
@@ -766,9 +769,9 @@ impl Node {
             let who = members.node_by_key(key).map(|n| format!("node {}", n.name))
                 .or_else(|| agents.iter().find(|a| a.key == *key).map(|a| format!("agent {}", a.name)))
                 .unwrap_or_else(|| fmt_key(key));
-            return Err(ApiError::new(503, format!(
-                "not sent: this node writes post-quantum envelopes (v2) and has no ML-KEM key for {who}; that identity's \
-                 node must run an islandmail-node that publishes ML-KEM keys and sync with this one first")));
+            return Err(ApiError { status: 503, retry_after: Some(30), message: format!(
+                "{NO_KEM}{who}; that identity's node must run an islandmail-node that publishes ML-KEM keys and sync with \
+                 this one first") });
         }
         let draft = Draft {
                 thread: &thread,
