@@ -707,6 +707,11 @@ pub fn complete_held(node: &Node) {
                 let _ = joined_seen(node, &from, &nonce);
                 tracing::info!("added {} to {room} for {from}, who invited them{note}", names.join(", "));
             }
+            // A joined agent's ML-KEM key arrives with a later sync than its certificate: try again on the next pass
+            // (the add event is the first post and is refused whole, so nothing is posted twice).
+            Err(e) if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) => {
+                tracing::debug!("adding {} to {room} for {from}: waiting for an ML-KEM key ({})", names.join(", "), e.message);
+            }
             // Once per join: the agent's own client adds them on its next run instead.
             Err(e) => if FAILED.lock().unwrap().get_or_insert_default().insert(nonce) {
                 tracing::warn!("adding {} to {room} for {from}: {}", names.join(", "), e.message);
