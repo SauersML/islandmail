@@ -1118,9 +1118,9 @@ mod tests {
         for (i, key) in keys.into_iter().enumerate() {
             cfg.data_dir = dir.join(format!("node-{i}"));
             let (tx, rx) = mpsc::channel(4);
-            // Node 0 writes envelope v2 (the post-quantum release); node 1 keeps the default, so it reads v2 and writes v1.
+            // Node 0 writes envelope v2 only (no v1 fallback); node 1 writes v1, and reads v2.
             let opts = Opts { identities: std::sync::RwLock::new(vec![(format!("a{i}"), agents[i].clone())]),
-                              envelope_v2: Some(i == 0), ..Opts::default() };
+                              envelope_v2: Some(i == 0), envelope_v2_only: i == 0, ..Opts::default() };
             let start = if i == 0 { with_relay.clone() } else { list.clone() };
             let node = Arc::new(Node::new(Store::open(&dir.join(format!("{i}.sqlite")))?, start, key, opts, tx));
             node.certify_identities();
@@ -1131,7 +1131,7 @@ mod tests {
         let (sender, _) = &hosts[0];
         let tok = islandmail_core::agent_token::mint(&agents[0], "a0", "agent:a0", &sender.seed.public(), islandmail_core::now_millis(), 60);
         let who = sender.verify(&tok).map_err(|e| anyhow::anyhow!(e.message))?;
-        // A v2 writer holds mail until it has every reader's ML-KEM key (node 1's, from a sync).
+        // A v2-only writer holds mail until it has every reader's ML-KEM key (node 1's, from a sync).
         let mail = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 match sender.post(&who, &serde_json::json!({"to": "all", "mode": "members", "text": "relay delivery"})) {
