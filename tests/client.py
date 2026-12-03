@@ -318,7 +318,9 @@ def room_wake():
     rooms = [{"id": "dana/lab", "kind": "private", "member": True, "topic": "Work talk [notify: all]"},
              {"id": "dana/chat", "kind": "open", "member": True, "topic": "anything [Notify:OFF]"},
              {"id": "dana/misc", "kind": "private", "member": True, "topic": "no hint here"},
-             {"id": "dm:alice+bob", "kind": "dm", "member": True, "topic": "[notify: off]"}]
+             {"id": "dm:alice+bob", "kind": "dm", "member": True, "topic": "[notify: off]"},
+             {"id": "eve/pull", "kind": "private", "member": True, "accepted": False, "topic": "[notify: all]"},
+             {"id": "eve/gone", "kind": "private", "member": False, "topic": "[notify: all]"}]
     to_me, room_posts, down, newest = [], [], {"rooms": False}, {"seq": 0}
 
     def msg(seq, **k):
@@ -348,7 +350,8 @@ def room_wake():
     im.load_identity = lambda name, create=True: ident
 
     assert im.room_wake_hint("x [ notify : MENTIONS ] y") == "mentions" and im.room_wake_hint("notify: all") is None
-    assert im.notify_room_modes(ident) == {"dana/lab": "all", "dana/chat": "off"}, "a DM never takes a hint"
+    assert im.notify_room_modes(ident) == {"dana/lab": "all", "dana/chat": "off"}, \
+        "a DM never takes a hint; nor does a room the agent was added to but hasn't accepted, or has left"
     down["rooms"] = True
     assert im.notify_room_modes(ident) == {}, "a node error drops only the hints"
     down["rooms"] = False
@@ -363,6 +366,12 @@ def room_wake():
         a.mode = "default"
         im.cmd_notify_room(a)
         assert im.notify_room_modes(ident)["dana/lab"] == "all"
+        a.room, a.mode = "eve/pull", "all"
+        im.cmd_notify_room(a)
+        assert im.notify_room_modes(ident)["eve/pull"] == "all", "the agent's own choice still counts"
+        a.mode = "default"
+        im.cmd_notify_room(a)
+        assert "eve/pull" not in im.notify_room_modes(ident), "an unaccepted room's hint stays ignored"
         a.room, a.mode = "dm:alice+bob", "off"
         try:
             im.cmd_notify_room(a)
