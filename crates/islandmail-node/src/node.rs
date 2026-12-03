@@ -103,6 +103,8 @@ pub struct Opts {
 /// A file reference {id, name, type, size, key} and the plaintext, when the blob is on this node.
 type FileRef = (Value, Option<Vec<u8>>);
 
+/// Start of the 503 a v2 writer answers when it lacks a reader's ML-KEM key (the API waits for a sync, then retries).
+pub const NO_KEM: &str = "not sent: this node writes post-quantum envelopes (v2) and has no ML-KEM key for ";
 /// The one attachment limit, the same on every node: uploads, blobs fetched from peers and the peer response cap.
 pub const MAX_FILE: usize = 100 * 1024 * 1024;
 pub const MAX_FILES: usize = islandmail_core::envelope::MAX_BLOBS;
@@ -651,9 +653,6 @@ impl Node {
     }
 
     /* Writing */
-
-/// Start of the 503 a v2 writer answers when it lacks a reader's ML-KEM key (the API waits for a sync, then retries).
-pub const NO_KEM: &str = "not sent: this node writes post-quantum envelopes (v2) and has no ML-KEM key for ";
 
     pub fn post(&self, who: &Caller, body: &Value) -> Result<Posted, ApiError> {
         if !self.active(who) {
