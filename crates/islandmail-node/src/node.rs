@@ -249,10 +249,18 @@ impl Node {
         self.hybrid_key.read().unwrap().as_ref().filter(|k| k.epoch == epoch).cloned()
     }
 
-    /// The signed ML-KEM key records of this node's identity and of every agent identity it holds (sync `certs`).
+    /// The signed ML-KEM key records this node answers sync `certs` with: its identity's, every agent identity's it
+    /// holds, then the ones it has from peers. Each is signed by its own identity, so passing them on needs no trust,
+    /// and a writer gets the key of a reader whose node it does not sync with (a vouched agent's home) through the
+    /// nodes between them.
     pub fn kem_records(&self) -> Vec<islandmail_core::kem::IdentityKem> {
         let mut out = vec![self.seed.kem_record()];
         out.extend(self.held().iter().map(|(_, s)| s.kem_record()));
+        let mut seen: HashSet<String> = out.iter().map(|r| r.key.clone()).collect();
+        match self.store.identity_kem_records(crate::store::RELAYED_KEMS) {
+            Ok(stored) => out.extend(stored.into_iter().filter(|r| seen.insert(r.key.clone()))),
+            Err(e) => tracing::warn!("reading stored ML-KEM key records: {e:#}"),
+        }
         out
     }
 

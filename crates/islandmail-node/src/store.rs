@@ -21,6 +21,8 @@ pub const MAX_TEXT: i64 = 100_000;
 pub const MAX_CERTS_PER_NODE: i64 = 1000;
 /// Identity ML-KEM key records kept (agents and nodes this node may wrap to).
 pub const MAX_IDENTITY_KEMS: i64 = 100_000;
+/// Stored identity ML-KEM records a node passes on in one sync answer.
+pub const RELAYED_KEMS: usize = 2000;
 /// Most certificates (and revocations) one sync answer carries.
 pub const MAX_SYNC_CERTS: usize = 10_000;
 /// Default days to keep envelopes this node cannot open (config "relay_days"): as long as nodes keep the rotating
@@ -813,6 +815,14 @@ impl Store {
                               params![r.key, serde_json::to_string(r)?])? > 0)
             }
         }
+    }
+
+    /// Stored identity ML-KEM records, at most `limit` (to pass on in sync).
+    pub fn identity_kem_records(&self, limit: usize) -> Result<Vec<islandmail_core::kem::IdentityKem>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT record FROM identity_kems ORDER BY key LIMIT ?")?;
+        let rows = st.query_map([limit as i64], |r| r.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
     /// The ML-KEM key an identity published, if this node has its record.
