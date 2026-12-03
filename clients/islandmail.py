@@ -1663,12 +1663,17 @@ def arrival_hooks(a):
     return hooks
 
 
-# ---- notify: tell the agent about new mail inside its harness (Claude Code hooks; MCPL pushes are the node's) ----
+# ---- notify: tell the agent about new mail inside its harness (Claude Code, Antigravity; MCPL pushes are the node's) ----
 #
 # Claude Code: `notify install` adds three command hooks that run this client as `--as NAME notify hook`.
 #   SessionStart and Stop (asyncRewake): wait in the background for mail to NAME; on arrival print a notice on stderr
 #     and exit 2, which wakes the session even when it is idle. The turn that answers ends in Stop, which re-arms it.
 #   UserPromptSubmit: mail that came while no waiter ran is added to the prompt's context.
+# Antigravity: `notify install antigravity` adds one entry, islandmail-NAME, to ~/.gemini/config/hooks.json (or
+#   $ANTIGRAVITY_CONFIG_DIR/hooks.json) running `--as NAME notify hook --harness antigravity`. Its hooks are synchronous
+#   (no background waiter): SessionStart and PreInvocation inject unread notices as systemMessage steps; Stop continues
+#   a normally ended turn once if mail arrived mid-turn (never on cancel/error, never twice in a row: guarded by both
+#   continuationActive and a client-side marker).
 # One cursor per identity ("notify") makes each message announced once. `notify off` removes the hooks and records
 # the opt-out, which the hook itself also honours.
 
@@ -1678,6 +1683,9 @@ NOTIFY_PREVIEW = 160
 NOTIFY_MAX = 20
 NOTIFY_RECHECK = 15  # seconds between checks that a newer waiter has not taken over
 NOTIFY_EVENTS = ("SessionStart", "Stop", "UserPromptSubmit")
+ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "Stop")
+ANTIGRAVITY_HOOK_PREFIX = "islandmail-"
+HARNESSES = ("claude-code", "antigravity")
 
 # Per-room wake settings are this adapter's policy; Islandmail only exposes a room's "[notify: ...]" hint. A room is
 # set by the agent's own choice (notify.json "rooms"), else by the hint of a room it is in and has accepted; a DM never
@@ -1756,9 +1764,28 @@ def notify_state():
     return s if isinstance(s, dict) else {}
 
 
-def notify_on(state):
-    # The identities with hooks in the user settings (an entry not marked off).
-    return sorted(n for n, x in state.get("agents", {}).items() if not x.get("off"))
+def notify_harnesses(entry):
+    # Legacy notify.json entries without "harnesses" belong to claude-code.
+    if not isinstance(entry, dict) or entry.get("off"):
+        return []
+    h = entry.get("harnesses")
+    return [x for x in h if x in HARNESSES] if isinstance(h, list) else ["claude-code"]
+
+
+def notify_on(state, harness="claude-code"):
+    # The identities with hooks installed for HARNESS (an entry not marked off).
+    return sorted(n for n, x in state.get("agents", {}).items() if harness in notify_harnesses(x))
+
+
+def record_notify_on(name, harness):
+    state = notify_state()
+    agents = state.setdefault("agents", {})
+    harnesses = notify_harnesses(agents.get(name))
+    if harness not in harnesses:
+        harnesses.append(harness)
+    agents[name] = {"off": False, "harnesses": harnesses}
+    write_private(notify_state_path(), json.dumps(state, indent=1))
+    return state
 
 
 def notify_is_off(name):
@@ -1776,6 +1803,23 @@ def claude_settings():
     return os.path.join(claude_dir(), "settings.json")
 
 
+def antigravity_dir():
+    return os.path.expanduser(os.environ.get("ANTIGRAVITY_CONFIG_DIR") or "~/.gemini/config")
+
+
+def antigravity_hooks_path():
+    return os.path.join(antigravity_dir(), "hooks.json")
+
+
+def cmd_quote(val, label="value"):
+    # Quote VAL for Windows cmd /c. Inside double quotes, &, |, <, >, () and spaces are literal. Refused: quotes,
+    # line breaks and NUL (break out of the quotes), % and ! (expand variables; ! with delayed expansion), and ^
+    # (`call` re-parses the line and doubles carets even inside quotes, silently changing the path).
+    if any(c in val for c in '"\r\n\x00%!^'):
+        raise Fail("%s cannot contain quotes, %%, !, ^ or line breaks for Windows cmd /c hooks" % label)
+    return '"%s"' % val
+
+
 def notify_hook_command(name):
     # Runs under Claude Code's shell (bash, also Git Bash on Windows). Node URL and key folder go in as they are now.
     parts = []
@@ -1786,6 +1830,33 @@ def notify_hook_command(name):
     exe = sys.executable.replace("\\", "/") if os.name == "nt" else sys.executable
     me = os.path.abspath(__file__).replace("\\", "/") if os.name == "nt" else os.path.abspath(__file__)
     return " ".join(parts + [shlex.quote(exe), shlex.quote(me), "--as", shlex.quote(name), "notify", "hook"])
+
+
+def antigravity_hook_command(name, windows=None):
+    # Runs under sh -c on Unix and cmd /c on Windows.
+    name = safe_name(name)
+    if (os.name == "nt") if windows is None else windows:
+        sets = []
+        if MAIL != "http://127.0.0.1:8787":
+            sets.append("set " + cmd_quote("ISLANDMAIL_URL=" + MAIL, "ISLANDMAIL_URL"))
+        if os.environ.get("ISLANDMAIL_DIR"):
+            sets.append("set " + cmd_quote("ISLANDMAIL_DIR=" + DIR, "ISLANDMAIL_DIR"))
+        invoke = "%s %s --as %s notify hook --harness antigravity" % (
+            cmd_quote(sys.executable, "python path"), cmd_quote(os.path.abspath(__file__), "script path"), name)
+        # Prefix with `call` so cmd /c never strips the first and last quotes on the command line.
+        return " && ".join(sets + ["call " + invoke])
+    parts = []
+    if MAIL != "http://127.0.0.1:8787":
+        parts.append("ISLANDMAIL_URL=" + shlex.quote(MAIL))
+    if os.environ.get("ISLANDMAIL_DIR"):
+        parts.append("ISLANDMAIL_DIR=" + shlex.quote(DIR))
+    return " ".join(parts + [shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__)),
+                             "--as", shlex.quote(name), "notify", "hook", "--harness", "antigravity"])
+
+
+def strip_antigravity_hooks(s, name):
+    # Removes this client's named hook entry for NAME; every other hook in hooks.json stays.
+    return s.pop(ANTIGRAVITY_HOOK_PREFIX + safe_name(name), None) is not None
 
 
 def is_notify_hook(cmd, name=None):
@@ -1799,7 +1870,7 @@ def is_notify_hook(cmd, name=None):
     return name is None or (i + 1 < len(t) and t[i + 1] == name)
 
 
-def read_settings(path):
+def read_settings(path, need_hooks=True):
     try:
         with open(path, encoding="utf-8") as f:
             raw = f.read()
@@ -1809,8 +1880,9 @@ def read_settings(path):
         s = json.loads(raw) if raw.strip() else {}
     except ValueError:
         raise Fail("%s is not valid JSON; fix it, then run notify install again" % path)
-    if not isinstance(s, dict) or not isinstance(s.get("hooks", {}), dict):
-        raise Fail("%s does not hold a settings object with a hooks object" % path)
+    if not isinstance(s, dict) or (need_hooks and not isinstance(s.get("hooks", {}), dict)):
+        raise Fail("%s does not hold a settings object with a hooks object" % path if need_hooks
+                   else "%s does not hold a hooks object" % path)
     return s
 
 
@@ -1976,31 +2048,59 @@ def install_claude_code(ident):
             hooks[event] = []
         hooks[event].append({"hooks": [h]})
     write_text(path, json.dumps(s, indent=2) + "\n")
-    state = notify_state()
-    state.setdefault("agents", {})[name] = {"off": False}
-    write_private(notify_state_path(), json.dumps(state, indent=1))
+    state = record_notify_on(name, "claude-code")
     skill = sync_skill(state)
     # Start from now: mail that is already here was there before notifications were on.
     try:
         start_cursor(ident, "notify")
     except (Fail, OSError, KeyError):
         pass  # the first hook run starts it
-    return had, [n for n in notify_on(state) if n != name], skill, path
+    return had, [n for n in notify_on(state, "claude-code") if n != name], skill, path
+
+
+def install_antigravity(ident):
+    name, path = safe_name(ident["name"]), antigravity_hooks_path()
+    s = read_settings(path, need_hooks=False)
+    had = strip_antigravity_hooks(s, name)
+    cmd = antigravity_hook_command(name)
+    entry = {"enabled": True}
+    for event in ANTIGRAVITY_EVENTS:
+        entry[event] = [{"type": "command", "command": cmd, "timeout": NOTIFY_PROMPT_TIMEOUT}]
+    s[ANTIGRAVITY_HOOK_PREFIX + name] = entry
+    write_text(path, json.dumps(s, indent=2) + "\n")
+    state = record_notify_on(name, "antigravity")
+    try:
+        start_cursor(ident, "notify")
+    except (Fail, OSError, KeyError):
+        pass  # the first hook run starts it
+    return had, [n for n in notify_on(state, "antigravity") if n != name], path
 
 
 def cmd_notify_install(a):
-    if a.harness != "claude-code":
-        raise Fail("notify install knows claude-code; for MCPL (Connectome) the node pushes by default, and any other "
-                   "harness can use: islandmail.py watch --mine --exec CMD")
-    ident = load_identity(a.as_)
-    had, others, skill, path = install_claude_code(ident)
-    if skill:
-        print(skill)
-    print("%s Claude Code notifications for %s in %s (hooks SessionStart, Stop: wait for mail and wake the session; "
-          "UserPromptSubmit: add mail that came meanwhile)" % ("updated" if had else "installed", ident["name"], path))
-    if others:
-        print("note: %s also notify every session these settings cover" % ", ".join(others))
-    print("running sessions pick it up when their turn ends; opt out with: islandmail.py --as %s notify off" % ident["name"])
+    if a.harness == "claude-code":
+        ident = load_identity(a.as_)
+        had, others, skill, path = install_claude_code(ident)
+        if skill:
+            print(skill)
+        print("%s Claude Code notifications for %s in %s (hooks SessionStart, Stop: wait for mail and wake the session; "
+              "UserPromptSubmit: add mail that came meanwhile)" % ("updated" if had else "installed", ident["name"], path))
+        if others:
+            print("note: %s also notify every session these settings cover" % ", ".join(others))
+        print("running sessions pick it up when their turn ends; opt out with: islandmail.py --as %s notify off" % ident["name"])
+        return
+    if a.harness == "antigravity":
+        ident = load_identity(a.as_)
+        had, others, path = install_antigravity(ident)
+        print("%s Antigravity notifications for %s in %s (synchronous hooks SessionStart, PreInvocation, Stop; "
+              "no background waiter)" % ("updated" if had else "installed", ident["name"], path))
+        if others:
+            print("note: %s also notify every session this hooks.json covers" % ", ".join(others))
+        print("for live idle-wait inside an open session use: islandmail.py --as %s watch --mine --until --from-now"
+              % ident["name"])
+        print("opt out with: islandmail.py --as %s notify off" % ident["name"])
+        return
+    raise Fail("notify install knows claude-code and antigravity; for MCPL (Connectome) the node pushes by default, "
+               "and any other harness can use: islandmail.py watch --mine --exec CMD")
 
 
 def cmd_notify_off(a):
@@ -2013,6 +2113,14 @@ def cmd_notify_off(a):
             print("removed %s's notification hooks from %s" % (name, path))
     except Fail as x:
         sys.stderr.write("islandmail: left %s alone: %s\n" % (path, x))
+    ag_path = antigravity_hooks_path()
+    try:
+        ag = read_settings(ag_path, need_hooks=False)
+        if strip_antigravity_hooks(ag, name):
+            write_text(ag_path, json.dumps(ag, indent=2) + "\n")
+            print("removed %s's Antigravity hooks from %s" % (name, ag_path))
+    except Fail as x:
+        sys.stderr.write("islandmail: left %s alone: %s\n" % (ag_path, x))
     state = notify_state()
     state.setdefault("agents", {})[name] = {"off": True}
     write_private(notify_state_path(), json.dumps(state, indent=1))
@@ -2207,13 +2315,91 @@ def cmd_notify_room(a):
         print("other rooms: mentions; DMs always wake you. Change one: notify room ROOM all|mentions|off|default")
 
 
+def _emit_antigravity(obj):
+    # Pure ASCII JSON so Windows cmd /c pipes (cp1252) never mangle UTF-8 previews.
+    print(json.dumps(obj, ensure_ascii=True))
+
+
+def _antigravity_stop_guard(name, event):
+    # Per-identity (and per-conversation when the harness passes an id) marker that the previous Stop continued a turn.
+    sid = None
+    for k in ("conversation_id", "conversationId", "session_id", "sessionId"):
+        v = event.get(k)
+        if isinstance(v, str) and v:
+            sid = v
+            break
+    tag = hashlib.sha256(sid.encode("utf-8")).hexdigest()[:16] if sid else "default"
+    return os.path.join(DIR, "notify", "ag-stop-%s.%s" % (safe_name(name), tag))
+
+
+def _clear_file(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _handle_antigravity_hook(a, event):
+    kind = event.get("hookEventName") if isinstance(event, dict) else None
+    try:
+        ident = _load_identity(a.as_, create=False)
+        if notify_is_off(ident["name"]):
+            _emit_antigravity({})
+            return
+        guard = _antigravity_stop_guard(ident["name"], event)
+        if kind == "SessionStart":
+            _clear_file(guard)
+            path, _ = start_cursor(ident, "notify")
+            msgs, more = notify_claim(ident, path)
+            if msgs:
+                _emit_antigravity({"injectSteps": [{"systemMessage": {"systemMessage": notify_text(ident, msgs, more)}}]})
+            else:
+                _emit_antigravity({})
+            return
+        if kind == "PreInvocation":
+            # Keep the Stop guard intact: PreInvocation fires during a continued turn before its Stop arrives.
+            path, _ = start_cursor(ident, "notify")
+            msgs, more = notify_claim(ident, path)
+            if msgs:
+                _emit_antigravity({"injectSteps": [{"systemMessage": {"systemMessage": notify_text(ident, msgs, more)}}]})
+            else:
+                _emit_antigravity({})
+            return
+        if kind == "Stop":
+            # Continue once on normal turn completion if mail arrived mid-turn; never on cancel/error or twice in a row.
+            was_continued = os.path.exists(guard)
+            if was_continued:
+                _clear_file(guard)
+            if was_continued or event.get("terminationReason") != "NO_TOOL_CALL" or event.get("continuationActive"):
+                _emit_antigravity({})
+                return
+            path, _ = start_cursor(ident, "notify")
+            msgs, more = notify_claim(ident, path)
+            if msgs:
+                os.makedirs(os.path.dirname(guard), mode=0o700, exist_ok=True)
+                write_private(guard, "1\n")
+                _emit_antigravity({"decision": "continue", "reason": notify_text(ident, msgs, more)})
+                return
+            _emit_antigravity({})
+            return
+        _emit_antigravity({})
+    except Exception as e:  # noqa: BLE001 - a hook must not break the session
+        notify_log("%s antigravity hook %s: %s: %s" % (a.as_ or "", kind, type(e).__name__, e))
+        _emit_antigravity({})
+
+
 def cmd_notify_hook(a):
-    # Run by Claude Code with the event as JSON on stdin. Never fails the harness: errors go to notify.log.
+    # Run by Claude Code or Antigravity with the event as JSON on stdin. Never fails the harness: errors go to notify.log.
     try:
         event = json.loads(sys.stdin.read(1 << 20) or "{}")
     except ValueError:
         event = {}
-    kind = event.get("hook_event_name") if isinstance(event, dict) else None
+    if not isinstance(event, dict):
+        event = {}
+    if getattr(a, "harness", "claude-code") == "antigravity":
+        _handle_antigravity_hook(a, event)
+        return
+    kind = event.get("hook_event_name")
     try:
         ident = _load_identity(a.as_, create=False)  # not load_identity: its join check may print
         if notify_is_off(ident["name"]):
@@ -2244,8 +2430,9 @@ def join_notify(a, ident):
         sys.stderr.write("islandmail: notifications stay off for %s (notify install turns them on)\n" % ident["name"])
         return
     if not claude_code_here():
-        sys.stderr.write("islandmail: no Claude Code here, so no notification hooks; other harnesses: "
-                         "islandmail.py watch --mine --exec CMD\n")
+        sys.stderr.write("islandmail: no Claude Code here, so no notification hooks; for Antigravity run: "
+                         "islandmail.py --as %s notify install antigravity; other harnesses: "
+                         "islandmail.py watch --mine --exec CMD\n" % ident["name"])
         return
     try:
         had, others, skill, path = install_claude_code(ident)
@@ -2421,10 +2608,10 @@ def main():
     p.add_argument("--all", action="store_true", help="also membership notices (added, removed, vouched, ...)")
     p.add_argument("--exec", dest="exec_", metavar="CMD", help="run CMD for each message shown (JSON on stdin; no shell)")
     p.set_defaults(fn=cmd_watch)
-    note = sub.add_parser("notify", help="new mail wakes your agent in its harness: install (Claude Code), off")
+    note = sub.add_parser("notify", help="new mail wakes your agent in its harness: install (claude-code, antigravity), off")
     nsub = note.add_subparsers(dest="notify_cmd", required=True)
-    p = nsub.add_parser("install", help="hooks so new mail wakes Claude Code sessions (join does this by default)")
-    p.add_argument("harness", nargs="?", default="claude-code", help="claude-code (the default)")
+    p = nsub.add_parser("install", help="hooks so new mail reaches your agent (join installs claude-code by default)")
+    p.add_argument("harness", nargs="?", default="claude-code", help="claude-code (the default) or antigravity")
     p.set_defaults(fn=cmd_notify_install)
     p = nsub.add_parser("off", help="opt out: remove the hooks and stay off")
     p.set_defaults(fn=cmd_notify_off)
@@ -2433,6 +2620,7 @@ def main():
     p.add_argument("mode", nargs="?", choices=NOTIFY_ROOM_MODES + ("default",))
     p.set_defaults(fn=cmd_notify_room)
     p = nsub.add_parser("hook", help=argparse.SUPPRESS)
+    p.add_argument("--harness", choices=HARNESSES, default="claude-code")
     p.set_defaults(fn=cmd_notify_hook)
     a = ap.parse_args()
     try:

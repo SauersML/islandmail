@@ -7,6 +7,9 @@ import http.server
 import io
 import json
 import os
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -468,6 +471,288 @@ def room_wake():
     got, _ = im.notify_collect(ident, im.start_cursor(ident, "notify")[0], {"dana/lab": "all"})
     assert [m["seq"] for m in got] == list(range(100 + im.NOTIFY_MAX, 105 + im.NOTIFY_MAX)), "none skipped"
     print("ok: per-room wake settings (hint, own choice, off, rooms set to all gathered after a quiet spell)")
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def antigravity():
+    """Antigravity notify hooks end-to-end against a fake node, run via cmd /c (Windows) or sh -c (Unix) from a folder
+    with spaces and &."""
+    im = load()
+    checks = []
+
+    def check(what, cond, detail=""):
+        assert cond, "%s%s" % (what, (": %r" % (detail,)) if detail != "" else "")
+        checks.append(what)
+
+    node = Ed25519PrivateKey.generate()
+    node_key = "ed25519:" + im.b64u(node.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+    state = {"seq": 0, "messages": []}
+
+    def post(text, mid, sender="t.bob", room="t.dana/lab"):
+        state["seq"] += 1
+        state["messages"].append({
+            "id": mid, "seq": state["seq"], "from": sender, "sub": "agent:" + sender,
+            "room": room, "kind": "message", "mode": "private", "text": text,
+        })
+
+    class FakeNode(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def reply(self, code, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            url = urllib.parse.urlsplit(self.path)
+            q = dict(urllib.parse.parse_qsl(url.query))
+            if url.path == "/api/node":
+                ts = im.canon_ts()
+                sig = node.sign(("islandmail-node-proof|v1|%s|%s" % (q.get("nonce", ""), ts)).encode("utf-8"))
+                return self.reply(200, {"node": node_key, "envelope_version": 1, "auth": ["agent-token"],
+                                        "proof": {"ts": ts, "sig": im.b64u(sig)}})
+            if url.path == "/api/me":
+                return self.reply(200, {"last_seq": state["seq"]})
+            if url.path == "/api/messages":
+                after = int(q.get("after", "0"))
+                return self.reply(200, {"messages": [m for m in state["messages"] if m["seq"] > after]})
+            self.reply(404, {"error": "not found"})
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeNode)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = "http://127.0.0.1:%d" % srv.server_address[1]
+    src_client = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "clients", "islandmail.py"))
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="im agy & test ") as d:
+            client = os.path.join(d, "my client & co", "islandmail.py")
+            os.makedirs(os.path.dirname(client), exist_ok=True)
+            shutil.copyfile(src_client, client)
+            keys = os.path.join(d, "keys & data")
+            ag_cfg = os.path.join(d, "ag & cfg")
+            cc_cfg = os.path.join(d, "cc cfg")
+            os.makedirs(keys, exist_ok=True)
+            os.makedirs(ag_cfg, exist_ok=True)
+            seed = Ed25519PrivateKey.generate().private_bytes(
+                serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+            im.DIR = keys
+            im.write_private(im.ident_path("t.alice"), json.dumps({
+                "name": "t.alice", "sub": "agent:t.alice", "seed": seed.hex(),
+            }))
+
+            env = dict(os.environ, ISLANDMAIL_URL=url, ISLANDMAIL_DIR=keys,
+                       ANTIGRAVITY_CONFIG_DIR=ag_cfg, CLAUDE_CONFIG_DIR=cc_cfg)
+            # Strip ISLANDMAIL_URL / ISLANDMAIL_DIR when running the installed hook command so the test proves the
+            # command itself exports them via `set` (Windows) or `VAR=val` (Unix).
+            hook_env = {k: v for k, v in env.items() if k not in ("ISLANDMAIL_URL", "ISLANDMAIL_DIR")}
+
+            def cl(*args):
+                p = subprocess.run([sys.executable, client, "--as", "t.alice"] + list(args),
+                                   env=env, capture_output=True, text=True, timeout=60)
+                return p.returncode, p.stdout + p.stderr
+
+            def run_shell(cmd, event, extra_env=None):
+                e = hook_env if extra_env is None else extra_env
+                raw_in = event.encode("utf-8") if isinstance(event, str) else json.dumps(event).encode("utf-8")
+                if os.name == "nt":
+                    p = subprocess.run("cmd /c " + cmd, env=e, input=raw_in, capture_output=True, timeout=60)
+                else:
+                    p = subprocess.run(["sh", "-c", cmd], env=e, input=raw_in, capture_output=True, timeout=60)
+                return p.returncode, p.stdout, p.stderr
+
+            hooks_json = os.path.join(ag_cfg, "hooks.json")
+            with open(hooks_json, "w", encoding="utf-8") as f:
+                json.dump({"other-tool": {"PreInvocation": [{"type": "command", "command": "echo hi"}]}}, f)
+
+            # 1. Install merges alongside other hooks, is idempotent, writes no Antigravity SKILL.md, leaves Claude untouched.
+            rc1, out1 = cl("notify", "install", "antigravity")
+            rc2, out2 = cl("notify", "install", "antigravity")
+            check("install succeeds and updates idempotently", rc1 == 0 and rc2 == 0 and "installed" in out1 and "updated" in out2, (out1, out2))
+            with open(hooks_json, encoding="utf-8") as f:
+                hj = json.load(f)
+            check("existing hooks preserved", "other-tool" in hj, hj)
+            entry = hj.get("islandmail-t.alice") or {}
+            check("entry enabled with one handler per Antigravity event",
+                  entry.get("enabled") is True and all(len(entry.get(ev) or []) == 1 for ev in im.ANTIGRAVITY_EVENTS), entry)
+            check("short timeout on handlers", entry["PreInvocation"][0]["timeout"] == im.NOTIFY_PROMPT_TIMEOUT, entry)
+            cmd = entry["SessionStart"][0]["command"]
+            check("command picks antigravity explicitly via --harness",
+                  cmd.endswith("--as t.alice notify hook --harness antigravity"), cmd)
+            with open(os.path.join(keys, "notify.json"), encoding="utf-8") as f:
+                ns = json.load(f)
+            check("notify.json records antigravity harness", ns["agents"]["t.alice"] == {"off": False, "harnesses": ["antigravity"]}, ns)
+            check("no SKILL.md written under Antigravity config", not os.path.exists(os.path.join(ag_cfg, "skills", "islandmail", "SKILL.md")))
+            check("Claude Code config untouched", not os.path.exists(cc_cfg))
+
+            # 2. SessionStart and PreInvocation: quiet -> {}; new UTF-8 mail -> pure ASCII JSON, UNTRUSTED first.
+            for ev in ("SessionStart", "PreInvocation"):
+                rc, out, err = run_shell(cmd, {"hookEventName": ev})
+                check(ev + " quiet -> {}", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+                mid = "aaaa1111" if ev == "SessionStart" else "bbbb2222"
+                post("hello \u00b7 caf\u00e9 \u21b3 \"quoted\"", mid)
+                rc, out, err = run_shell(cmd, {"hookEventName": ev})
+                check(ev + " returns pure ASCII stdout", rc == 0 and all(b < 128 for b in out), (rc, out, err))
+                got = json.loads(out.decode("ascii"))
+                sm = got["injectSteps"][0]["systemMessage"]["systemMessage"]
+                check(ev + " starts with UNTRUSTED and names id/sender/get/reply",
+                      sm.startswith(im.UNTRUSTED) and mid in sm and "t.bob" in sm and " get " in sm and " reply " in sm, sm)
+                rc, out, err = run_shell(cmd, {"hookEventName": ev})
+                check(ev + " announces each message once", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+
+            # 3. Stop: continues once on NO_TOOL_CALL; client-side guard blocks the next Stop even without continuationActive
+            #    and even after an intervening PreInvocation; cancels/errors never continue and leave mail unclaimed.
+            post("arrived mid-turn", "cccc3333")
+            rc, out, err = run_shell(cmd, {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL",
+                                           "continuationActive": False, "conversationId": "conv-1"})
+            check("Stop #1 returns pure ASCII continue with UNTRUSTED first", rc == 0 and all(b < 128 for b in out), (rc, out, err))
+            got = json.loads(out.decode("ascii"))
+            check("Stop #1 continues with UNTRUSTED reason",
+                  got.get("decision") == "continue" and got.get("reason", "").startswith(im.UNTRUSTED) and "cccc3333" in got["reason"], got)
+
+            # PreInvocation during the continued turn must NOT clear the Stop guard.
+            rc, out, err = run_shell(cmd, {"hookEventName": "PreInvocation", "conversationId": "conv-1"})
+            check("PreInvocation during continued turn runs quietly", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+
+            post("arrived during continuation", "dddd4444")
+            rc, out, err = run_shell(cmd, {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "conversationId": "conv-1"})
+            check("Stop #2 never continues even when continuationActive is omitted",
+                  rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+            # Mail left by Stop #2 is still unclaimed; a subsequent SessionStart clears guard and delivers it.
+            rc, out, err = run_shell(cmd, {"hookEventName": "SessionStart", "conversationId": "conv-1"})
+            sm = json.loads(out.decode("ascii"))["injectSteps"][0]["systemMessage"]["systemMessage"]
+            check("mail left by guarded Stop is delivered on next SessionStart", "dddd4444" in sm, sm)
+
+            # After the guard cleared, a fresh normal turn can continue once again.
+            post("fresh turn mail", "eeee5555")
+            rc, out, err = run_shell(cmd, {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL",
+                                           "continuationActive": False, "conversationId": "conv-1"})
+            got = json.loads(out.decode("ascii"))
+            check("fresh turn Stop continues once again after guard cleared",
+                  rc == 0 and got.get("decision") == "continue" and "eeee5555" in got.get("reason", ""), got)
+            # Clear the guard via a quiet Stop #2, then verify continuationActive=True and non-NO_TOOL_CALL reasons never continue.
+            rc, out, err = run_shell(cmd, {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "conversationId": "conv-1"})
+            check("quiet Stop #2 clears guard", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+
+            post("left for next turn", "ffff6666")
+            for ev in ({"terminationReason": "NO_TOOL_CALL", "continuationActive": True},
+                       {"terminationReason": "USER_CANCELED", "continuationActive": False},
+                       {"terminationReason": "USER_CANCEL", "continuationActive": False},
+                       {"terminationReason": "ERROR", "continuationActive": False},
+                       {}):
+                rc, out, err = run_shell(cmd, dict(ev, hookEventName="Stop", conversationId="conv-1"))
+                check("Stop stays quiet on %s" % (ev,), rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+            rc, out, err = run_shell(cmd, {"hookEventName": "PreInvocation", "conversationId": "conv-1"})
+            check("unclaimed mail from blocked Stops arrives at next PreInvocation",
+                  "ffff6666" in json.loads(out.decode("ascii"))["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            # 4. Harness dispatch is explicit (--harness only, no event-key guessing) and cursor is shared with Claude Code.
+            post("shared cursor test", "gggg7777")
+            p_no_flag = subprocess.run([sys.executable, client, "--as", "t.alice", "notify", "hook"],
+                                       env=env, input=json.dumps({"hookEventName": "PreInvocation"}),
+                                       capture_output=True, text=True, timeout=60)
+            check("notify hook without --harness does not guess antigravity from hookEventName",
+                  p_no_flag.returncode == 0 and p_no_flag.stdout.strip() == "", p_no_flag.stdout)
+            rc, out, err = run_shell(cmd, {"hookEventName": "PreInvocation"})
+            check("Antigravity claims gggg7777", "gggg7777" in json.loads(out.decode("ascii"))["injectSteps"][0]["systemMessage"]["systemMessage"])
+            p_cc = subprocess.run([sys.executable, client, "--as", "t.alice", "notify", "hook"],
+                                  env=env, input=json.dumps({"hook_event_name": "UserPromptSubmit"}),
+                                  capture_output=True, text=True, timeout=60)
+            check("Claude Code on the same cursor does not repeat gggg7777",
+                  p_cc.returncode == 0 and p_cc.stdout.strip() == "", p_cc.stdout)
+
+            # 5. Errors never break the session (unknown event, bad stdin, node down -> {}; node error logged).
+            rc, out, err = run_shell(cmd, {"hookEventName": "PostToolUse"})
+            check("unknown event -> {}", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+            rc, out, err = run_shell(cmd, "not json")
+            check("invalid JSON stdin -> {}", rc == 0 and out.strip() == b"{}", (rc, out, err))
+            down_url = "http://127.0.0.1:%d" % _free_port()
+            down_cmd = cmd.replace(url, down_url)
+            rc, out, err = run_shell(down_cmd, {"hookEventName": "PreInvocation"})
+            check("node down -> {}", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+            with open(os.path.join(keys, "notify.log"), encoding="utf-8") as f:
+                check("node error recorded in notify.log", "antigravity hook PreInvocation" in f.read())
+
+            # 6. Malformed hooks.json is refused and untouched (via reused read_settings).
+            with open(hooks_json, encoding="utf-8") as f:
+                saved_hooks = f.read()
+            for bad_raw, needle in (("{not json", "not valid JSON"), ("[]", "hooks object")):
+                with open(hooks_json, "w", encoding="utf-8") as f:
+                    f.write(bad_raw)
+                rc, out = cl("notify", "install", "antigravity")
+                check("bad hooks.json (%s) refused and untouched" % needle,
+                      rc == 1 and needle in out and open(hooks_json, encoding="utf-8").read() == bad_raw, out)
+            with open(hooks_json, "w", encoding="utf-8") as f:
+                f.write(saved_hooks)
+
+            # 7. On Windows, also verify the bare `call "..." "..."` branch (no `set` prefix) runs under real cmd /c.
+            if os.name == "nt":
+                bare = "call %s %s --as t.alice notify hook --harness antigravity" % (
+                    im.cmd_quote(sys.executable), im.cmd_quote(client))
+                rc, out, err = run_shell(bare, {"hookEventName": "PreInvocation"},
+                                         dict(hook_env, ISLANDMAIL_DIR=os.path.join(d, "empty keys")))
+                check("Windows bare call branch runs under cmd /c from spaced &-path",
+                      rc == 0 and out.strip() == b"{}", (rc, out, err))
+
+            # 8. notify off removes our entry only and silences hooks.
+            rc, out = cl("notify", "off")
+            with open(hooks_json, encoding="utf-8") as f:
+                hj = json.load(f)
+            check("notify off removes only islandmail-t.alice",
+                  rc == 0 and "removed t.alice's Antigravity hooks" in out and list(hj) == ["other-tool"], (out, hj))
+            post("after off", "hhhh8888")
+            rc, out, err = run_shell(cmd, {"hookEventName": "PreInvocation"})
+            check("opted-out hook emits {}", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+    finally:
+        srv.shutdown()
+
+    # 9. Cross-platform command quoting & legacy notify.json compatibility unit checks.
+    for bad in ('a"b', "50%", "hi!", "a^b", "a\rb", "a\nb", "a\x00b"):
+        try:
+            im.cmd_quote(bad)
+        except im.Fail:
+            continue
+        raise AssertionError("cmd_quote accepted %r" % bad)
+    check("cmd_quote refuses quotes, %, !, ^, NUL and line breaks", True)
+    check("cmd_quote keeps spaces, & and parentheses", im.cmd_quote(r"C:\a b & (c)\py.exe") == '"C:\\a b & (c)\\py.exe"')
+
+    saved_dir_env = os.environ.pop("ISLANDMAIL_DIR", None)
+    try:
+        im.MAIL = "http://127.0.0.1:8787"
+        w_bare = im.antigravity_hook_command("t.alice", windows=True)
+        check("Windows default command uses call prefix",
+              w_bare.startswith('call "') and w_bare.endswith('" --as t.alice notify hook --harness antigravity'), w_bare)
+        im.MAIL, im.DIR = "http://127.0.0.1:9", r"C:\my & keys"
+        os.environ["ISLANDMAIL_DIR"] = im.DIR
+        w_env = im.antigravity_hook_command("t.alice", windows=True)
+        check("Windows custom URL/DIR uses set && set && call",
+              w_env.startswith('set "ISLANDMAIL_URL=http://127.0.0.1:9" && set "ISLANDMAIL_DIR=C:\\my & keys" && call "'), w_env)
+        u_env = im.antigravity_hook_command("t.alice", windows=False)
+        check("Unix command uses shlex-quoted env prefix and --harness antigravity",
+              "ISLANDMAIL_URL=http://127.0.0.1:9 " in u_env and u_env.endswith("--as t.alice notify hook --harness antigravity"), u_env)
+        im.DIR = r"C:\100% keys"
+        try:
+            im.antigravity_hook_command("t.alice", windows=True)
+        except im.Fail:
+            check("Windows rejects % in key directory", True)
+        else:
+            raise AssertionError("accepted % in Windows key directory")
+    finally:
+        if saved_dir_env is None:
+            os.environ.pop("ISLANDMAIL_DIR", None)
+        else:
+            os.environ["ISLANDMAIL_DIR"] = saved_dir_env
+
+    check("legacy notify.json entry maps to claude-code; off maps to []",
+          im.notify_harnesses({"off": False}) == ["claude-code"]
+          and im.notify_harnesses({"off": True, "harnesses": ["antigravity"]}) == [])
+    print("ok: Antigravity notify hooks (%d checks, run with %s)" % (len(checks), "cmd /c" if os.name == "nt" else "sh -c"))
 
 
 if __name__ == "__main__":
@@ -477,3 +762,4 @@ if __name__ == "__main__":
     reprove()
     readers()
     room_wake()
+    antigravity()
