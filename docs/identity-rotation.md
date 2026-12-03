@@ -187,7 +187,7 @@ receipts for rotations (`tr`) costs liveness, since a rotation takes effect only
 it (minutes to hours with offline laptops), but it is what lets every node pick the same winner between a rotation
 and a recovery without trusting anyone's self-asserted clock. Kills need no receipts, so stopping a leaked key is
 never delayed. `n = 0` is allowed for agents with no peers to name: rotation then needs only signatures, but there is
-no recovery and a fork freezes the identity for good. Vouching is an operator action after an out-of-band check
+no recovery, and a fork that rule 3.i does not settle freezes the identity for good. Vouching is an operator action after an out-of-band check
 (`islandmail-node vouch`); receipting is automatic.
 
 ### Key state
@@ -208,9 +208,8 @@ nodes holding the same set reach the same state.
      from at least `S.tv` distinct members of `S.W`. It is **effective** when vouched and `now >= eff`.
 3. **Resolution at `sn` k**, in this order:
    1. *Rotation-key duplicity*: two distinct rotation candidates both carrying a valid R signature by the committed
-      key (receipted or not). The rotation key is in two hands. If one of them is receipted and an event at `sn` k+1
-      that follows it is also valid (receipted), the log has moved on: that branch stands and the other is kept only
-      as evidence. Otherwise every rotation at `sn` k is void; if exactly one recovery is effective it is the event at
+      key (receipted or not). The rotation key is in two hands. If exactly one of them is receipted and followed by a
+      receipted event at `sn` k+1, the log has moved on: that branch stands and the other is kept only as evidence. Otherwise every rotation at `sn` k is void; if exactly one recovery is effective it is the event at
       `sn` k, and if none, status is **frozen** at S (no key is accepted for new signatures).
    2. *Witness equivocation*: two distinct vouched recoveries at `sn` k. Status **dead**: the identity cannot continue
       and its operator re-enrolls under a new `sub`. Both are kept and forwarded as proof.
