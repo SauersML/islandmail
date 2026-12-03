@@ -2725,9 +2725,10 @@ pub(crate) mod tests {
         let network = pod.members.read().unwrap().network.clone();
         let epoch = now_millis().div_euclid(islandmail_core::node_key::ROTATION_MS);
         let secret = Seed::generate();
-        let record = islandmail_core::node_key::NodeEncryptionKey::issue(&pod.seed, &network, epoch, &secret);
+        // The pod's current records (v2 writers use the hybrid one; v1 writers the X25519 one).
+        mac.store.remember_encryption_key(&islandmail_core::node_key::NodeEncryptionKey::issue(&pod.seed, &network, epoch, &secret)).unwrap();
+        mac.store.remember_hybrid_key(&islandmail_core::node_key::NodeHybridKey::issue(&pod.seed, &network, epoch, &secret)).unwrap();
         *pod.epoch_keys.write().unwrap() = vec![(epoch, secret)];
-        mac.store.remember_encryption_key(&record).unwrap();
         let p = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "for now"})).unwrap();
         let env: Envelope = serde_json::from_str(&mac.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap()[0]).unwrap();
         assert!(env.open_for([&pod.seed]).unwrap().is_none(), "the pod's long-lived key has no slot");
