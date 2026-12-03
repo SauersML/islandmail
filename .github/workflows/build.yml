@@ -10,34 +10,65 @@ on:
 permissions:
   contents: read
 
-# A newer push to main supersedes the run before it; tag (release) and pull request runs are never cancelled.
+# A newer push to a pull request or branch cancels that ref's older runs. main, tags, schedules and manual runs each
+# get a group of their own (the run id), so they are never cancelled or replaced while pending.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main')) && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
+  # What this run needs to build. A pull request that only touches docs skips the build (the job reports "skipped",
+  # which satisfies a required check). Pull requests build macOS on Apple silicon only: Intel macOS adds no coverage
+  # that the x86_64 Linux and Windows builds and the arm64 macOS build don't already give, on the scarcest runner.
+  # main and tags build every target.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.f.outputs.code }}
+      matrix: ${{ steps.f.outputs.matrix }}
+    steps:
+      - id: f
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          code=true
+          all='[
+            {"os": "macos-15", "target": "aarch64-apple-darwin", "asset": "aarch64-macos"},
+            {"os": "macos-15-intel", "target": "x86_64-apple-darwin", "asset": "x86_64-macos"},
+            {"os": "ubuntu-22.04", "target": "x86_64-unknown-linux-gnu", "asset": "x86_64-linux"},
+            {"os": "ubuntu-22.04-arm", "target": "aarch64-unknown-linux-gnu", "asset": "aarch64-linux"},
+            {"os": "windows-latest", "target": "x86_64-pc-windows-msvc", "exe": ".exe", "asset": "x86_64-windows.exe"}
+          ]'
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            all=$(jq -c 'map(select(.os != "macos-15-intel"))' <<< "$all")
+            # Any failure to list the files leaves code=true: the build runs.
+            if files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename'); then
+              code=false
+              while IFS= read -r f; do
+                case "$f" in
+                  *.md | docs/* | LICENSE* | .github/release-notes/*) ;;
+                  *) code=true ;;
+                esac
+              done <<< "$files"
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(jq -c . <<< "$all")" >> "$GITHUB_OUTPUT"
+          echo "code=$code"; jq -r '.[].os' <<< "$all"
+
   build:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-            asset: aarch64-macos
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            asset: x86_64-macos
-          # Linux binaries link the runner's glibc: build on 22.04 so they run on 22.04 and newer.
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            asset: x86_64-linux
-          - os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            asset: aarch64-linux
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            exe: .exe
-            asset: x86_64-windows.exe
+        # Linux binaries link the runner's glibc: they build on 22.04 so they run on 22.04 and newer.
+        include: ${{ fromJSON(needs.changes.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -51,24 +82,37 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup default stable && rustup target add ${{ matrix.target }}
+      # Only main saves the cache; pull requests and branches restore main's. Many pull requests saving their own
+      # copies evict each other (and main's) from the 10 GB cache, and the save itself costs 1-2 minutes on macOS.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.os }}-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test
         run: cargo test --locked --target ${{ matrix.target }}
+      # Pull requests exercise the debug node that `cargo test` has just built the dependencies for (seconds), not a
+      # second, release build of everything; main and tags build the release binary that is packaged and published.
       - name: Build
-        run: cargo build --locked --release -p islandmail-node --target ${{ matrix.target }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            cargo build --locked -p islandmail-node --target ${{ matrix.target }}
+            echo "NODE_DIR=target/${{ matrix.target }}/debug" >> "$GITHUB_ENV"
+          else
+            cargo build --locked --release -p islandmail-node --target ${{ matrix.target }}
+            echo "NODE_DIR=target/${{ matrix.target }}/release" >> "$GITHUB_ENV"
+          fi
       - name: Exercise direct-peer mail and agent clients
         run: |
           host_python=$(command -v python3 || command -v python)
           "$host_python" -m venv "$RUNNER_TEMP/mail-test"
           if [ -d "$RUNNER_TEMP/mail-test/Scripts" ]; then py="$RUNNER_TEMP/mail-test/Scripts/python"; else py="$RUNNER_TEMP/mail-test/bin/python"; fi
           "$py" -m pip install -r clients/requirements.txt 'websockets>=12,<17'
-          "$py" tests/run.py --bin "target/${{ matrix.target }}/release/islandmail-node$EXE"
+          "$py" tests/run.py --jobs 4 --bin "$NODE_DIR/islandmail-node$EXE"
       - name: Package
+        if: github.event_name != 'pull_request'
         run: |
           mkdir -p out
-          cp "target/${{ matrix.target }}/release/islandmail-node$EXE" out/
+          cp "$NODE_DIR/islandmail-node$EXE" out/
           cd out
           host_python=$(command -v python3 || command -v python)
           "$host_python" -c 'import hashlib, sys; n = sys.argv[1]; print(hashlib.sha256(open(n, "rb").read()).hexdigest() + "  " + n)' "islandmail-node$EXE" > "islandmail-node$EXE.sha256"
@@ -77,7 +121,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           mkdir dist
-          cp "target/${{ matrix.target }}/release/islandmail-node" "dist/islandmail-node-${{ matrix.asset }}"
+          cp "$NODE_DIR/islandmail-node" "dist/islandmail-node-${{ matrix.asset }}"
           cp clients/islandmail.py clients/requirements.txt dist/
           (cd dist && shasum -a 256 -- * > SHA256SUMS)
           bash install.sh --from dist
@@ -89,7 +133,7 @@ jobs:
         shell: powershell
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\islandmail-node.exe" "dist\islandmail-node-${{ matrix.asset }}"
+          Copy-Item "$env:NODE_DIR\islandmail-node.exe" "dist\islandmail-node-${{ matrix.asset }}"
           Copy-Item clients\islandmail.py, clients\requirements.txt dist\
           $sums = foreach ($f in Get-ChildItem dist -File) { (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower() + "  " + $f.Name }
           Set-Content -Path dist\SHA256SUMS -Value $sums
@@ -99,7 +143,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & "$HOME\.local\bin\islandmail.cmd" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit 1 }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: islandmail-node-${{ matrix.target }}
           path: out/
