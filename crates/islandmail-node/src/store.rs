@@ -817,11 +817,11 @@ impl Store {
         }
     }
 
-    /// Stored identity ML-KEM records, at most `limit` (to pass on in sync).
-    pub fn identity_kem_records(&self, limit: usize) -> Result<Vec<islandmail_core::kem::IdentityKem>> {
+    /// The stored identity ML-KEM records of `keys` (to pass on in sync).
+    pub fn identity_kem_records(&self, keys: &[String]) -> Result<Vec<islandmail_core::kem::IdentityKem>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT record FROM identity_kems ORDER BY key LIMIT ?")?;
-        let rows = st.query_map([limit as i64], |r| r.get::<_, String>(0))?;
+        let mut st = db.prepare("SELECT record FROM identity_kems WHERE key IN (SELECT value FROM json_each(?)) ORDER BY key")?;
+        let rows = st.query_map([serde_json::to_string(keys)?], |r| r.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
@@ -1177,6 +1177,22 @@ impl Store {
             Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?.split(',').map(String::from).collect()))
         })?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// The grant envelopes that carried content key `ck` for `env_id`.
+    pub fn grant_sources(&self, env_id: &str, ck: &str) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT DISTINCT grant_env FROM grants WHERE env_id = ? AND ck = ?")?;
+        let rows = st.query_map(params![env_id, ck], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Every node's hybrid encryption record for `epoch` (passed on in sync: each is signed by its node).
+    pub fn hybrid_keys_at(&self, epoch: i64, limit: usize) -> Result<Vec<islandmail_core::node_key::NodeHybridKey>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT record FROM node_hybrid_keys WHERE epoch = ? ORDER BY node LIMIT ?")?;
+        let rows = st.query_map(params![epoch, limit as i64], |r| r.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
     /// Forget a grant whose key does not open its envelope (or names another room).

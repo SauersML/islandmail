@@ -39,6 +39,8 @@ const MAX_RESP: usize = 4 * islandmail_core::crypto::blob_len(crate::node::MAX_F
 const IDS_PER_GET: usize = 200;
 /// Most identity ML-KEM key records taken from one sync answer.
 const MAX_KEMS: usize = 4096;
+/// Most relayed node hybrid records one sync answer carries (one per member node).
+const MAX_HYBRID_KEYS: usize = 1000;
 /// A `get` answer stops adding envelopes past this many bytes (it always carries at least one), so it stays under
 /// 64 MiB even when every envelope is near the size limit (200 of those are ~110 MiB); the asker requests the rest.
 const GET_BUDGET: usize = 32 << 20;
@@ -67,6 +69,10 @@ struct Resp {
     /// identity (envelope v2 wraps to them where v1 wraps to the identity's X25519 key).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     kems: Vec<islandmail_core::kem::IdentityKem>,
+    /// For `certs`: other nodes' current hybrid records this node holds, each signed by its node, so a writer wraps to
+    /// a reader node's epoch key (forward secrecy) even when the two do not sync directly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hybrid_keys: Vec<islandmail_core::node_key::NodeHybridKey>,
     #[serde(default)]
     ids: Vec<String>,
     #[serde(default)]
@@ -331,6 +337,8 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             r.encryption_key = node.current_encryption_key();
             r.hybrid_key = node.current_hybrid_key();
             r.kems = node.kem_records();
+            let epoch = islandmail_core::now_millis().div_euclid(islandmail_core::node_key::ROTATION_MS);
+            r.hybrid_keys = node.store.hybrid_keys_at(epoch, MAX_HYBRID_KEYS)?;
             (r.certs, r.revocations, r.more_trust) = node.store.sync_trust(None, crate::store::MAX_SYNC_CERTS)?;
         }
         Req::CertsFor { issuer } => {
@@ -509,9 +517,26 @@ impl Ctx {
                 tracing::warn!("refused hybrid encryption key from {}: {e:#}", peer.fmt_short());
             }
         }
+        // Only records of identities this node may wrap to: a member node minting identities cannot fill the table.
+        let known = node.known_identities();
         for record in trust.kems.iter().take(MAX_KEMS) {
-            if let Err(e) = record.verify().and_then(|_| node.store.put_identity_kem(record)) {
+            let checked = record.verify().and_then(|(key, _)| {
+                anyhow::ensure!(known.contains(&key), "not an identity this node knows");
+                node.store.put_identity_kem(record)
+            });
+            if let Err(e) = checked {
                 tracing::debug!("refused an ML-KEM key record from {}: {e:#}", peer.fmt_short());
+            }
+        }
+        let member_nodes: std::collections::HashSet<_> = node.members.read().unwrap().node_keys().into_iter().collect();
+        for record in trust.hybrid_keys.iter().take(MAX_HYBRID_KEYS) {
+            let checked = islandmail_core::keys::parse_key(&record.node).and_then(|n| {
+                anyhow::ensure!(member_nodes.contains(&n) && n != node.me(), "not another member node");
+                record.verify(&n, &network, islandmail_core::now_millis())?;
+                node.store.remember_hybrid_key(record)
+            });
+            if let Err(e) = checked {
+                tracing::debug!("refused a relayed hybrid key record from {}: {e:#}", peer.fmt_short());
             }
         }
         if trust.more_trust {

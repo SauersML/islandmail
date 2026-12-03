@@ -126,6 +126,8 @@ pub struct Node {
     /// The rotating encryption seeds this node still holds (epoch, seed), newest first: they open mail wrapped to
     /// this node's published keys until they expire.
     pub epoch_keys: RwLock<Vec<(i64, Seed)>>,
+    /// Opening keys by (public key, epoch role), so each ML-KEM key is derived once, not once per envelope.
+    openers: Mutex<HashMap<(PublicKey, bool), OpeningKey>>,
     pub seed: Seed,
     pub opts: Opts,
     pub events: broadcast::Sender<i64>,
@@ -173,6 +175,7 @@ impl Node {
             encryption_key: RwLock::new(None),
             hybrid_key: RwLock::new(None),
             epoch_keys: RwLock::new(Vec::new()),
+            openers: Mutex::new(HashMap::new()),
             roster: RwLock::new(Vec::new()),
             issuance: Mutex::new(()),
             trust: watch::channel(0).0,
@@ -257,7 +260,10 @@ impl Node {
         let mut out = vec![self.seed.kem_record()];
         out.extend(self.held().iter().map(|(_, s)| s.kem_record()));
         let mut seen: HashSet<String> = out.iter().map(|r| r.key.clone()).collect();
-        match self.store.identity_kem_records(crate::store::RELAYED_KEMS) {
+        let mut known: Vec<String> = self.known_identities().iter().map(fmt_key).filter(|k| !seen.contains(k)).collect();
+        known.sort();
+        known.truncate(crate::store::RELAYED_KEMS);
+        match self.store.identity_kem_records(&known) {
             Ok(stored) => out.extend(stored.into_iter().filter(|r| seen.insert(r.key.clone()))),
             Err(e) => tracing::warn!("reading stored ML-KEM key records: {e:#}"),
         }
@@ -343,11 +349,40 @@ impl Node {
     /// for that interval and the ones beside it (clock differences).
     pub fn opening_keys(&self, ts_ms: i64) -> Vec<OpeningKey> {
         let epoch = ts_ms.div_euclid(islandmail_core::node_key::ROTATION_MS);
-        let mut out: Vec<OpeningKey> = self.epoch_keys.read().unwrap().iter()
-            .filter(|(e, _)| (e - epoch).abs() <= 1).map(|(_, s)| OpeningKey::epoch(s)).collect();
-        out.push(OpeningKey::identity(&self.seed));
-        out.extend(self.held().iter().map(|(_, s)| OpeningKey::identity(s)));
+        let mut seeds: Vec<(Seed, bool)> = self.epoch_keys.read().unwrap().iter()
+            .filter(|(e, _)| (e - epoch).abs() <= 1).map(|(_, s)| (s.clone(), true)).collect();
+        seeds.push((self.seed.clone(), false));
+        seeds.extend(self.held().into_iter().map(|(_, s)| (s, false)));
+        let mut cache = self.openers.lock().unwrap();
+        let out: Vec<OpeningKey> = seeds.iter().map(|(s, epoch_role)| {
+            cache.entry((s.public(), *epoch_role))
+                .or_insert_with(|| if *epoch_role { OpeningKey::epoch(s) } else { OpeningKey::identity(s) }).clone()
+        }).collect();
+        // Retired epoch keys and dropped agents leave the cache once it grows past what is in use.
+        if cache.len() > 2 * out.len() + 16 {
+            let live: HashSet<(PublicKey, bool)> = seeds.iter().map(|(s, e)| (s.public(), *e)).collect();
+            cache.retain(|k, _| live.contains(k));
+        }
         out
+    }
+
+    /// Identities this node may wrap mail to: the member list's agents and nodes, and the certified agents it knows.
+    /// Only their ML-KEM records are kept and passed on.
+    pub fn known_identities(&self) -> HashSet<PublicKey> {
+        let mut out: HashSet<PublicKey> = self.members.read().unwrap().all_keys().into_iter().collect();
+        out.extend(self.agents().iter().map(|a| a.key));
+        out
+    }
+
+    /// Whether any envelope `meta` grants is v2 (a grant must not carry its key under a weaker wrap than its own).
+    fn grants_v2(&self, meta: &islandmail_core::room::Meta) -> bool {
+        meta.grant.iter().any(|g| self.stored_version(&g.env) >= islandmail_core::envelope::V2)
+    }
+
+    /// The version of a stored envelope (0 when it is not here).
+    fn stored_version(&self, env_id: &str) -> u32 {
+        self.store.env_state(env_id).ok().flatten()
+            .and_then(|(raw, _, _)| serde_json::from_str::<Envelope>(&raw).ok()).map_or(0, |e| e.v)
     }
 
     /// The sealed header and body of `env` verified against who this host accepted as the sender at the envelope's
@@ -379,7 +414,7 @@ impl Node {
         self.roster.read().unwrap().clone()
     }
 
-    fn me(&self) -> PublicKey {
+    pub(crate) fn me(&self) -> PublicKey {
         self.seed.public()
     }
 
@@ -723,7 +758,8 @@ impl Node {
         let attest = Attest { key, digest, sig, cert: self.carried(&me_agent, t) };
         let parents = self.store.heads(&thread)?;
         let b = Body { text: text.clone(), files: files.clone(), salt: islandmail_core::b64u(&salt), meta: meta_raw.clone() };
-        let hybrid = self.writes_v2();
+        // Content keys of v2 envelopes travel only in v2 grants, whatever this node writes otherwise.
+        let hybrid = self.writes_v2() || self.grants_v2(&meta);
         let targets = self.wrap_targets(&members, &agents, &recipients, hybrid)?;
         if let Some((key, _)) = targets.iter().find(|(_, t)| hybrid && t.kem.is_none()) {
             // Envelope v2 never carries a classical-only slot: hold the send rather than weaken it.
@@ -1748,7 +1784,9 @@ impl Node {
         let mut out = Vec::new();
         for (ck, thread, _) in self.store.grants_for(&env.id)? {
             let key: Option<[u8; 32]> = islandmail_core::b64u_decode(&ck).and_then(|k| k.try_into().ok());
-            match key.map(|k| env.open_with(&k)) {
+            // A v2 envelope opens only through a grant that came in a v2 envelope itself.
+            let weaker = env.v >= islandmail_core::envelope::V2 && env.v > self.store.grant_sources(&env.id, &ck)?.iter().map(|g| self.stored_version(g)).max().unwrap_or(0);
+            match key.filter(|_| !weaker).map(|k| env.open_with(&k)) {
                 Some(Ok(o)) if grantable(&o, &thread).is_some() && env.check_body(&o.header, &o.body).is_ok() => out.push(o),
                 _ => self.store.drop_grant(&env.id, &ck)?,
             }
@@ -1774,6 +1812,8 @@ impl Node {
             };
             let env: Envelope = serde_json::from_str(&raw)?;
             let Some(ck) = islandmail_core::b64u_decode(&item.ck).and_then(|k| <[u8; 32]>::try_from(k).ok()) else { continue };
+            // A v2 envelope's key from a v1 grant would undo its post-quantum wrap.
+            if env.v > grant.v { continue }
             let Ok(o) = env.open_with(&ck) else { continue };
             let Some(private) = grantable(&o, &gh.thread) else { continue };
             if (private && gh.mode != Mode::Private) || env.check_body(&o.header, &o.body).is_err() {
@@ -2724,6 +2764,25 @@ pub(crate) mod tests {
         let env = stored(&pod, &pod.post(&dana, &json!({"to": "h.bob", "mode": "private", "text": "classical"})).unwrap());
         assert_eq!(env.v, islandmail_core::envelope::V1);
         assert_eq!(mac.ingest(env).unwrap().unwrap().text.as_deref(), Some("classical"));
+    }
+
+    #[test]
+    fn a_v2_envelopes_key_travels_only_in_a_v2_grant() {
+        let (mut mac, pod, _, bob) = sealed_net();
+        for r in pod.kem_records() {
+            mac.store.put_identity_kem(&r).unwrap();
+        }
+        mac.opts.envelope_v2 = Some(true);
+        let m = stored(&mac, &mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "pq"})).unwrap());
+        assert_eq!(m.v, islandmail_core::envelope::V2);
+        let ck = m.content_key_by(&mac.opening_keys(m.ts_ms())).unwrap().unwrap();
+        // A node writing v1 still seals a grant that names a v2 envelope as v2; its other mail stays v1.
+        mac.opts.envelope_v2 = Some(false);
+        let meta = json!({"grant": [{"env": m.id, "ck": islandmail_core::b64u(&ck)}]}).to_string();
+        let g = stored(&mac, &mac.post(&bob, &json!({"to": "dana", "mode": "private", "meta": meta, "text": "key grant"})).unwrap());
+        assert_eq!(g.v, islandmail_core::envelope::V2);
+        let plain = stored(&mac, &mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "classical"})).unwrap());
+        assert_eq!(plain.v, islandmail_core::envelope::V1);
     }
 
     #[test]

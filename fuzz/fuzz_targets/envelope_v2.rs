@@ -51,6 +51,9 @@ fuzz_target!(|data: &[u8]| {
     // The writing node's signature is the first gate: re-sign as node B so every later check runs too.
     let mut e = env;
     e.node = islandmail_core::keys::fmt_key(&world::node_b().public());
+    if e.v >= 2 {
+        e.id = e.id_v2();
+    }
     e.sig = b64u(&world::node_b().sign(&e.signing_bytes()));
     let checked = e.check(&l, NOW).is_ok();
     let _ = e.wraps();
