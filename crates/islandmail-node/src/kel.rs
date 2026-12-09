@@ -231,16 +231,16 @@ impl Node {
     }
 
     /// The agents to check a message dated `ts_ms` against, arriving now: a log's current key from its time on, and an
-    /// earlier key for messages dated before it was replaced or killed, only after a co-signed rotation and within
-    /// relay_days of it. (After a rotation without the old key's co-signature, or a recovery, the old key is presumed
-    /// stolen: what it wrote before is what this node already holds.)
+    /// earlier key for messages dated before a co-signed rotation replaced it, within relay_days of it. A key that was
+    /// killed, or replaced without its co-signature or by a recovery, is presumed stolen: whatever date its mail
+    /// carries, only what this node already holds counts.
     pub(crate) fn kel_agents_at(&self, list: &MemberList, agents: Vec<Agent>, certs: &[Cert], ts_ms: i64) -> Vec<Agent> {
         let view = self.kel.read().unwrap().clone();
         let now = islandmail_core::now_millis().max(0) as u64;
         let relay = self.relay_ms();
         let at = ts_ms.max(0) as u64;
         apply(&view, list, agents, certs, ts_ms, &|s| {
-            s.eras.iter().filter(|e| !e.key.is_hybrid()).filter(|e| match s.key_use(&e.key.id(), at) {
+            s.eras.iter().filter(|e| !e.key.is_hybrid() && e.killed.is_none()).filter(|e| match s.key_use(&e.key.id(), at) {
                 KeyUse::Current => true,
                 KeyUse::Earlier(Ended::CosignedRotation) => e.until.is_some_and(|(t, _)| now < t.saturating_add(relay)),
                 _ => false,
@@ -724,6 +724,9 @@ mod tests {
         assert!(node.verify(&agent_token(&alice, &me)).is_err(), "a killed key signs nothing");
         let late = envelope_at(&node.seed, &list, &alice, "after the cutoff", islandmail_core::ts_from_millis(t0 as i64 - 60_000), "");
         assert!(node.ingest(late).is_err());
+        // Backdated before the cutoff by whoever holds the key: refused too (a killed key writes nothing new).
+        let backdated = envelope_at(&node.seed, &list, &alice, "backdated", islandmail_core::ts_from_millis(t0 as i64 - 7_200_000), "");
+        assert!(node.ingest(backdated).is_err());
         // A kill by any other key is refused.
         let forged = Kill::sign(&KeyPair::ed25519(alice.clone()), &icp, t0, t0).unwrap();
         let mut forged = forged.encode();

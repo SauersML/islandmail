@@ -313,12 +313,16 @@ with it as soon as the rotation stands. Stored history the agent read under an e
 key (visibility is still by the key mail was wrapped to); that follows with the client stage.
 
 **Old keys after a rotation.** Mail and room events signed by an earlier key are accepted if dated before the event
-that replaced it, and before any kill cutoff for it. With a co-signed rotation (P present) this holds for `relay_days`
-after the rotation, so mail written before the rotation by a host that was offline still lands. Without P, and after a recovery, the old key
-is presumed lost or stolen: its mail is accepted only if this node first saw it before it accepted the rotation. In
-both cases tokens, certify proofs and new room events by the old key are refused at once. This closes the backdating
-gap the README lists for revocations only as far as a thief cannot predate the agent's own cutoff; the writing node's
-signature cannot close it alone, because a thief may control a trusted node.
+that replaced it. With a co-signed rotation (P present) this holds for `relay_days` after the rotation, so mail
+written before the rotation by a host that was offline still lands. A key that was killed, replaced without P, or
+replaced by a recovery is presumed stolen: its mail is accepted only if this node already held it when it took the
+kill or the event (it never arrives "late"), whatever date it carries, since whoever holds the key can choose the
+date. In every case tokens, certify proofs and new room events by the old key are refused at once. This closes the
+backdating gap the README lists for revocations, for agents with a log; the writing node's signature cannot close it
+alone, because a thief may control a trusted node. The cost: honest mail by a killed key still in flight when the kill
+arrives is lost and must be sent again under the new key. (The design first accepted a killed key's mail dated
+before the cutoff; a thief picks the date, so the cutoff bounds nothing for new arrivals. It still dates the home
+node's `Revocation`, which is what pre-KEL nodes go by.)
 
 **Encryption.** The agent's X25519 and ML-KEM keys come from the current seed, so a rotation changes them. Senders
 wrap to the KEL's current key as soon as they hold the rotation (`private_keys`, `all_keys` and audiences read
