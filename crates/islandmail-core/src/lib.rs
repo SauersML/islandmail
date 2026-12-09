@@ -2,6 +2,7 @@
 //! agent's own key) and local trust pins, addressing rules and the per-thread order. No I/O: `islandmail-node` does storage and networking.
 
 pub mod addr;
+pub mod anchor;
 pub mod agent_token;
 pub mod cert;
 pub mod crypto;
