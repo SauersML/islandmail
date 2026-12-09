@@ -841,7 +841,11 @@ impl Node {
             if is_broadcast(&to) {
                 self.rate(&who.sub, "broadcast", 20)?;
             }
-            let _ = self.store.seen(&who.name, &who.sub, now_millis());
+            // `who` shows every local agent this time: only mail every agent may read sets it (sign-ins set it
+            // hourly), so it never times another agent's private mail.
+            if mode == Mode::Members {
+                let _ = self.store.seen(&who.name, &who.sub, now_millis());
+            }
         }
         // A reply never widens who can read: an answer to private mail is private (in its room, or a DM side reply).
         if let Some(orig) = meta.reply_to.as_deref().map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
@@ -1414,7 +1418,10 @@ impl Node {
         if !meta.grant.is_empty() {
             self.apply_grant(env, h, &meta, &agents)?;
         }
-        let _ = self.store.seen(&h.from, &v.sender_sub, env.ts_ms());
+        // Not for private mail: `who` would show every local agent when a sender mailed someone here.
+        if h.mode == Mode::Members {
+            let _ = self.store.seen(&h.from, &v.sender_sub, env.ts_ms());
+        }
         self.take_bookkeeping(&row, &meta, &env.node);
         self.owe_receipts(std::slice::from_ref(&row), "delivered", None);
         let row = Arc::new(row);
@@ -3179,6 +3186,24 @@ pub(crate) mod tests {
         }
         let bob = mac.verify(&token(&h_bob, "h.bob", &mac)).unwrap();
         (mac, pod, ops, bob)
+    }
+
+    #[test]
+    fn who_does_not_time_private_mail() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let active = |n: &Node| n.names_list("h.bob").unwrap()[0]["last_active"].as_str().unwrap().to_string();
+        let (mac_before, pod_before) = (active(&mac), active(&pod));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // Private mail from bob to dana: neither the writing node nor dana's node shows when bob sent it.
+        let p = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "between us"})).unwrap();
+        pod.ingest(stored(&mac, &p)).unwrap().expect("stored at the pod");
+        assert_eq!(active(&mac), mac_before);
+        assert_eq!(active(&pod), pod_before);
+        // Mail every agent reads does.
+        let m = mac.post(&bob, &json!({"to": "all", "mode": "members", "text": "hello all"})).unwrap();
+        pod.ingest(stored(&mac, &m)).unwrap().expect("stored at the pod");
+        assert!(active(&mac) > mac_before);
+        assert_eq!(active(&pod), m.row.ts);
     }
 
     #[test]
