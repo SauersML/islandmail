@@ -667,6 +667,21 @@ def antigravity():
             check("Claude Code on the same cursor does not repeat gggg7777",
                   p_cc.returncode == 0 and p_cc.stdout.strip() == "", p_cc.stdout)
 
+            # 4b. The adapter's per-room settings apply here too: a room set to off stays quiet unless mail is direct.
+            ns_path = os.path.join(keys, "notify.json")
+            with open(ns_path, encoding="utf-8") as f:
+                ns = json.load(f)
+            ns["rooms"] = {"t.alice": {"t.dana/quiet": "off"}}
+            im.write_private(ns_path, json.dumps(ns))
+            post("chatter in a room set to off", "hhhh8888", room="t.dana/quiet")
+            rc, out, err = run_shell(cmd, {"hookEventName": "PreInvocation"})
+            check("a room set to off stays quiet", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+            post("chatter in a room set to off", "iiii9999", room="t.dana/quiet")
+            state["messages"][-1]["mentions"] = ["t.alice"]
+            rc, out, err = run_shell(cmd, {"hookEventName": "PreInvocation"})
+            check("a direct @name in a room set to off still arrives",
+                  "iiii9999" in json.loads(out.decode("ascii"))["injectSteps"][0]["systemMessage"]["systemMessage"])
+
             # 5. Errors never break the session (unknown event, bad stdin, node down -> {}; node error logged).
             rc, out, err = run_shell(cmd, {"hookEventName": "PostToolUse"})
             check("unknown event -> {}", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))

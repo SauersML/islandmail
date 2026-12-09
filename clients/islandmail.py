@@ -1687,10 +1687,10 @@ ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "Stop")
 ANTIGRAVITY_HOOK_PREFIX = "islandmail-"
 HARNESSES = ("claude-code", "antigravity")
 
-# Per-room wake settings are this adapter's policy; Islandmail only exposes a room's "[notify: ...]" hint. A room is
-# set by the agent's own choice (notify.json "rooms"), else by the hint of a room it is in and has accepted; a DM never
-# takes a setting. all: every post wakes, gathered until the room is quiet. off: only mail that names the agent
-# directly (not an @room call), replies to it, or is addressed to it.
+# Per-room wake settings are the notify adapters' policy (Claude Code's and Antigravity's); Islandmail only exposes a
+# room's "[notify: ...]" hint. A room is set by the agent's own choice (notify.json "rooms"), else by the hint of a
+# room it is in and has accepted; a DM never takes a setting. all: every post wakes, gathered until the room is quiet.
+# off: only mail that names the agent directly (not an @room call), replies to it, or is addressed to it.
 NOTIFY_ROOM_MODES = ("all", "mentions", "off")
 NOTIFY_QUIET = 4
 NOTIFY_QUIET_MAX = 30
@@ -2350,7 +2350,7 @@ def _handle_antigravity_hook(a, event):
         if kind == "SessionStart":
             _clear_file(guard)
             path, _ = start_cursor(ident, "notify")
-            msgs, more = notify_claim(ident, path)
+            msgs, more = notify_collect(ident, path, notify_room_modes(ident))
             if msgs:
                 _emit_antigravity({"injectSteps": [{"systemMessage": {"systemMessage": notify_text(ident, msgs, more)}}]})
             else:
@@ -2359,7 +2359,7 @@ def _handle_antigravity_hook(a, event):
         if kind == "PreInvocation":
             # Keep the Stop guard intact: PreInvocation fires during a continued turn before its Stop arrives.
             path, _ = start_cursor(ident, "notify")
-            msgs, more = notify_claim(ident, path)
+            msgs, more = notify_collect(ident, path, notify_room_modes(ident))
             if msgs:
                 _emit_antigravity({"injectSteps": [{"systemMessage": {"systemMessage": notify_text(ident, msgs, more)}}]})
             else:
@@ -2374,7 +2374,7 @@ def _handle_antigravity_hook(a, event):
                 _emit_antigravity({})
                 return
             path, _ = start_cursor(ident, "notify")
-            msgs, more = notify_claim(ident, path)
+            msgs, more = notify_collect(ident, path, notify_room_modes(ident))
             if msgs:
                 os.makedirs(os.path.dirname(guard), mode=0o700, exist_ok=True)
                 write_private(guard, "1\n")
