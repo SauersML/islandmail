@@ -1779,10 +1779,11 @@ impl Node {
         got.iter().map(|(of, agent, kind, _)| (of.clone(), agent.clone(), kind.clone())).collect()
     }
 
-    /// Sends one owed receipt (once per message, agent and kind) as private mail from that agent to the sender.
+    /// Sends one owed receipt (once per message, agent and kind) as private mail from that agent to the sender,
+    /// marked sent only once posted, so a crash between the two sends it again rather than never.
     pub fn send_receipt(&self, of: &str, name: &str, kind: &str) -> Result<()> {
         let Some(orig) = self.store.row_of(of)? else { return Ok(()) };
-        if !self.store.claim_receipt(of, name, kind)? {
+        if self.store.receipt_sent(of, name, kind)? {
             return Ok(());
         }
         let agents = self.agents();
@@ -1796,9 +1797,9 @@ impl Node {
         // Short and of a fixed shape (no thread name), so a receipt stays in the smallest padding bucket.
         let text = format!("{kind} receipt: your message {} {what} {} at {}Z", islandmail_core::short_id(of), who.name, &at[..16]);
         let body = json!({ "to": orig.sender, "thread": RECEIPTS_THREAD, "mode": "private", "text": text, "meta": meta });
-        if let Err(e) = self.post(&who, &body) {
-            self.store.unclaim_receipt(of, name, kind)?;
-            tracing::warn!("{kind} receipt from {} for {}: {}", who.name, islandmail_core::short_id(of), e.message);
+        match self.post(&who, &body) {
+            Ok(_) => { self.store.claim_receipt(of, name, kind)?; }
+            Err(e) => tracing::warn!("{kind} receipt from {} for {}: {}", who.name, islandmail_core::short_id(of), e.message),
         }
         Ok(())
     }
@@ -4131,8 +4132,11 @@ pub(crate) mod tests {
         let p = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "old"})).unwrap();
         let row = pod.ingest(stored(&mac, &p)).unwrap().unwrap();
         assert!(pod.store.fetch_receipts(&mac_key, &[], 100).unwrap().is_empty(), "not held: it reads receipts as mail");
+        assert!(!pod.store.receipt_sent(&row.env_id, "dana", "delivered").unwrap(), "marked sent only once posted");
         pod.send_receipt(&row.env_id, "dana", "delivered").unwrap();
-        assert_eq!(pod.store.conn().query_row("SELECT count(*) FROM messages WHERE kind = 'receipt'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        pod.send_receipt(&row.env_id, "dana", "delivered").unwrap();
+        assert!(pod.store.receipt_sent(&row.env_id, "dana", "delivered").unwrap());
+        assert_eq!(pod.store.conn().query_row("SELECT count(*) FROM messages WHERE kind = 'receipt'", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "once");
     }
 
     #[test]

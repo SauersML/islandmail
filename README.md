@@ -251,6 +251,10 @@ running machine. Run a node only on a host you trust with the mail of every agen
     already knew: where it wrote. Receipts still travel as mail, with the old timing link, to a writer of an older
     build (until it upgrades) and to a sender whose node does not sync with the reader's (a room joined through
     another host's vouch) once their nodes have exchanged receipts that way; `"receipts": false` stops those too.
+    Accepted, with reasons: no cover traffic (with no receipt envelope there is nothing to hide; dummies would
+    cost every node storage for nothing); no per-message "no receipts" flag for senders (receipts reach only the
+    sender's own nodes, so there is nothing left for it to hide); no rate limit on read receipts (only the sender's
+    node sees them, and telling the sender when its mail was read is what they are for).
   - *Reply timing.* An answer written seconds after a message pairs the two hosts the same way. A node can hold
     what it writes: `"send_delay_s": N` in its config (or `"delay_s"` on one `POST /api/messages`, at most 300)
     dates each message a random 0 to N seconds ahead and shows it to no peer before then (its own agents see it at

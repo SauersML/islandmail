@@ -1698,16 +1698,16 @@ impl Store {
         row_by(&self.db.lock().unwrap(), "id = ?", params![MAX_TEXT, id])
     }
 
-    /// Claims the sending of one receipt: true the first time for (message, agent, kind).
+    /// Marks one receipt sent: true the first time for (message, agent, kind).
     pub fn claim_receipt(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {
         let db = self.db.lock().unwrap();
         Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind])? > 0)
     }
 
-    pub fn unclaim_receipt(&self, of: &str, agent: &str, kind: &str) -> Result<()> {
+    pub fn receipt_sent(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {
         let db = self.db.lock().unwrap();
-        db.execute("DELETE FROM receipts_sent WHERE of = ? AND agent = ? AND kind = ?", params![of, norm(agent), kind])?;
-        Ok(())
+        let sent = db.prepare("SELECT 1 FROM receipts_sent WHERE of = ? AND agent = ? AND kind = ?")?.exists(params![of, norm(agent), kind])?;
+        Ok(sent)
     }
 
     /// Keeps the first time of each kind of receipt per (message, agent, writing node).
