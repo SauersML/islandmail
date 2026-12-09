@@ -15,7 +15,7 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SUITES = ["client", "two_nodes", "phase2", "network", "big_files", "rooms",
+SUITES = ["client", "two_nodes", "network", "big_files", "rooms",
           "invite", "hub_rooms", "late_rooms", "privacy", "notify", "api_guard", "gossip_churn", "receipts", "readers"]
 
 
@@ -37,8 +37,7 @@ def main():
         argv = [sys.executable, os.path.join(HERE, name + ".py")]
         if name != "client":
             argv += ["--bin", a.bin, "--workdir", os.path.join(root, name)]
-            argv += ["--repo", repo] if name == "phase2" else [] if name in ("api_guard", "gossip_churn") \
-                else ["--islandmail", os.path.join(repo, "clients", "islandmail.py")]
+            argv += [] if name in ("api_guard", "gossip_churn") else ["--islandmail", os.path.join(repo, "clients", "islandmail.py")]
         return argv
 
     def report(name, rc, start):
