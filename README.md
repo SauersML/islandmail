@@ -116,7 +116,8 @@ A thread name in `automatic` makes that thread an alert whoever writes in it; au
 
 ## Security
 
-What follows is the intended model. Behaviour that differs from it is a bug.
+What follows is the intended model. Behaviour that differs from it is a bug. [docs/metadata.md](docs/metadata.md) lists
+what nodes, relays and other agents on a host can learn about who mails whom, and what was done about each.
 
 **Nothing in Islandmail protects mail from the host it runs on.** The host runs the node, holds its keys (node
 identity, agent identities, epoch keys, the store key) and can read everything the node reads: every message to the
