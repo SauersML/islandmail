@@ -9,6 +9,13 @@ pub fn same(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
+/// `name` with what a reader misreads folded away (case, `_ -` as `.`, 0/o, 1/i/l, 5/s, rn/m, vv/w): "a1ice" is "alice".
+pub fn skeleton(name: &str) -> String {
+    let s: String = norm(name).chars()
+        .map(|c| match c { '_' | '-' => '.', '0' => 'o', '1' | 'i' | '|' => 'l', '5' => 's', c => c }).collect();
+    s.replace("rn", "m").replace("vv", "w")
+}
+
 fn items(to: &str) -> impl Iterator<Item = String> + '_ {
     to.split(|c: char| c == ',' || c.is_whitespace()).map(norm).filter(|s| !s.is_empty())
 }
@@ -37,5 +44,13 @@ mod tests {
         assert!(!addressed_to("eng.lea", &["eng.lead"]));
         assert!(is_broadcast("a, ops."));
         assert!(!is_broadcast("a, b"));
+    }
+
+    #[test]
+    fn look_alike_names() {
+        assert!(["a1ice", "aIice", "Alice", "a1lce"].iter().all(|n| skeleton(n) == skeleton("alice")));
+        assert_eq!((skeleton("b0b"), skeleton("rnavvs")), ("bob".into(), "maws".into()));
+        assert_eq!(skeleton("0ps_bob"), "ops.bob");
+        assert_ne!(skeleton("n.bob"), skeleton("s.bob"));
     }
 }
