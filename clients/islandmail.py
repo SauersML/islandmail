@@ -556,6 +556,7 @@ def token_for(ident, ttl=REQUEST_TTL):
     # process that took the port while the node restarted would otherwise get an hour of this agent's mail.
     if ttl > REQUEST_TTL:
         _node_info.pop(MAIL, None)
+    other_network(ident, node_info().get("network"))
     return agent_token(ident, node_key(), ttl, bound_network(node_info()))
 
 
@@ -1054,8 +1055,13 @@ def cmd_invite(a):
 
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
+    inv = read_invite(node_exe(a), a.invite)
+    if not a.reuse_identity:
+        # Before the invite's one-time nonce is spent, so a refusal can be retried with --reuse-identity.
+        for name in inv["names"]:
+            if os.path.exists(ident_path(name)):
+                other_network(_read_identity(name), inv["network"])
     if not os.path.exists(config):
-        inv = read_invite(node_exe(a), a.invite)
         folder = os.path.dirname(config)
         if inv["for_key_prefix"]:
             # Bound to a node key: the one `nodekey` made here, or the invite is someone else's.
@@ -1091,8 +1097,11 @@ def cmd_join(a):
         try:
             if os.path.exists(ident_path(name)):
                 ident = _read_identity(name)
-                if not identity_for_network(ident, network, a.reuse_identity, notes):
-                    continue
+                if ident.get("networks") is not None and network not in ident["networks"]:
+                    ident["networks"].append(network)
+                    write_private(ident_path(name), json.dumps(ident, indent=1))
+                    notes.append("%s now uses the same key on %d networks (--reuse-identity): anyone who sees both "
+                                 "can link them" % (name, len(ident["networks"])))
             else:
                 ident = new_identity(name, network=network)
             certify(ident)
@@ -1126,23 +1135,13 @@ def cmd_join(a):
     print("next: %sislandmail.py send --to %s \"hello\"" % (url, who))
 
 
-def identity_for_network(ident, network, reuse, notes):
-    # Whether IDENT may be used on NETWORK: made for it, from before per-network identities (no "networks"), or
-    # REUSE (join --reuse-identity), which adds NETWORK to the file. Otherwise a note says what to do.
+def other_network(ident, network):
+    # An identity is for the networks its file names ("networks"; none named: made before this, any network).
     nets = ident.get("networks")
-    if nets is None or not network or network in nets:
-        return True
-    if not reuse:
-        notes.append("%s's key is for another network (%s), so this one does not use it: the same key on two networks "
-                     "lets anyone who sees both link them. For a fresh %s here, join with another ISLANDMAIL_DIR (and "
-                     "--config); to use this key here as well, join again with --reuse-identity"
-                     % (ident["name"], ", ".join(nets), ident["name"]))
-        return False
-    ident["networks"] = list(nets) + [network]
-    write_private(ident_path(ident["name"]), json.dumps(ident, indent=1))
-    notes.append("%s now uses the same key on %d networks (--reuse-identity): anyone who sees both can link them"
-                 % (ident["name"], len(ident["networks"])))
-    return True
+    if network and nets is not None and network not in nets:
+        raise Fail("%s's key is for another network (%s): the same key on two networks lets anyone who sees both link "
+                   "them. For a fresh %s here use another ISLANDMAIL_DIR; to use this key here too, join with "
+                   "--reuse-identity" % (ident["name"], ", ".join(nets), ident["name"]))
 
 
 def cmd_accept(a):
