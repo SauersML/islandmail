@@ -395,13 +395,15 @@ impl Node {
         out
     }
 
-    fn v1_closed(&self) -> bool {
-        now_millis() >= islandmail_core::versions::v1_closes_ms()
-    }
 
     /// Whether this node writes only v2 (no v1 fallback for a reader without an ML-KEM key).
     pub fn v2_only(&self) -> bool {
-        self.opts.envelope_v2_only || self.v1_closed()
+        self.v2_only_at(now_millis())
+    }
+
+    /// For mail dated `at` (a held send is dated ahead): v1 is never written dated at or after it closes.
+    fn v2_only_at(&self, at: i64) -> bool {
+        self.opts.envelope_v2_only || at >= islandmail_core::versions::v1_closes_ms()
     }
 
     /// The wrap targets of private mail from `who` to `to` that lack an ML-KEM key here (empty: it can be v2).
@@ -953,7 +955,10 @@ impl Node {
         };
         let mut classical = Vec::new();
         // Content keys of v2 envelopes travel only in v2 grants.
-        if !self.v2_only() && !self.grants_v2(&meta) && targets.iter().any(|w| w.target.kem.is_none()) {
+        // A held send is dated up to MAX_SEND_DELAY_S ahead (and never before earlier ones, themselves held at most
+        // that long), so v1 stops that long before it closes: no v1 envelope is ever dated after.
+        let latest = now_millis() + MAX_SEND_DELAY_S as i64 * 1000;
+        if !self.v2_only_at(latest) && !self.grants_v2(&meta) && targets.iter().any(|w| w.target.kem.is_none()) {
             // A mixed network (the default until every node runs a release that publishes ML-KEM keys): a reader whose
             // ML-KEM key is not here (an older node, or one not synced yet) gets this message sealed v1 for everyone.
             // That costs every reader its post-quantum protection and shows every node that the audience holds a node
@@ -3897,6 +3902,15 @@ pub(crate) mod tests {
         assert_eq!(pod.ingest(env.clone()).unwrap().unwrap().text.as_deref(), Some("to the epoch"));
         pod.epoch_keys.write().unwrap().clear();
         assert!(env.open_by(&pod.opening_keys(env.ts_ms())).unwrap().is_none(), "the epoch seed gone, nothing opens it");
+    }
+
+    /// v1 closes by the mail's own date, so a held send dated past the instant is never sealed v1 (#72).
+    #[test]
+    fn v1_closes_by_the_date_the_mail_carries() {
+        let (mac, ..) = sealed_net();
+        let closes = islandmail_core::versions::v1_closes_ms();
+        assert!(!mac.v2_only_at(closes - 1));
+        assert!(mac.v2_only_at(closes));
     }
 
     /// Just after a six-hour boundary the reader's new epoch record may not be here yet: mail then goes to its previous
