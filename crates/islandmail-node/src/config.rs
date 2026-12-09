@@ -48,6 +48,10 @@ pub struct Config {
     /// 0 keeps them for good. Default 14, the life of a node's rotating encryption keys.
     #[serde(default = "default_relay_days")]
     pub relay_days: u64,
+    /// Hold each message this node writes for a random 0..=N seconds before peers can see it (its time is the
+    /// release time), so a reply's timing links its host to the asker's less. 0 (default): no hold. At most 300.
+    #[serde(default)]
+    pub send_delay_s: u64,
     /// Write envelope v2 (hybrid X25519 + ML-KEM-1024 key wrap). Unset: this build's default
     /// (`islandmail_core::versions::WRITE_V2`). Every build reads both versions.
     #[serde(default)]
@@ -62,9 +66,9 @@ pub struct Config {
     pub pq_transport_only: bool,
 }
 
-const KEYS: [&str; 16] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
+const KEYS: [&str; 17] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
                           "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "receipts", "relay_days",
-                          "envelope_v2", "envelope_v2_only", "pq_transport_only"];
+                          "envelope_v2", "envelope_v2_only", "pq_transport_only", "send_delay_s"];
 
 /// Whether env var `name` is set to a true value (1, true, yes, on).
 pub fn env_on(name: &str) -> bool {

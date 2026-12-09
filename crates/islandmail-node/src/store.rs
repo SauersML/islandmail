@@ -305,15 +305,23 @@ fn visible_sql(viewer: &Caller) -> &'static str {
 /// still holds are exactly those its agents read or wrote, so serving them would tell any peer who they were for.
 /// Envelopes older than the cutoff (written and received before it) are therefore served only by the node that wrote
 /// them, whether or not this node can read them; newer ones by every node. `cutoff_ms` 0: everything (relay_days 0).
+///
+/// Mail this node writes with a hold ("delay_s") is dated later than now; until then it is not served at all, nor
+/// counted in the day hashes peers compare, so no peer learns of it before its time.
 pub struct Served {
     /// This node's key (`fmt_key`), as envelopes name their writer.
     pub me: String,
     pub cutoff_ms: i64,
+    pub now_ms: i64,
 }
 
 impl Served {
     fn cutoff_ts(&self) -> String {
         islandmail_core::ts_from_millis(self.cutoff_ms)
+    }
+
+    fn now_ts(&self) -> String {
+        islandmail_core::ts_from_millis(self.now_ms)
     }
 }
 
@@ -733,13 +741,24 @@ impl Store {
 
     /// Anti-entropy: BLAKE3 over the sorted envelope ids of each day (the day is the envelope's ts date).
     pub fn day_hashes(&self) -> Result<BTreeMap<String, String>> {
+        self.day_hashes_for(None)
+    }
+
+    /// `day_hashes` as peers are told them: without this node's held mail (`Served`).
+    pub fn served_day_hashes(&self, served: &Served) -> Result<BTreeMap<String, String>> {
+        self.day_hashes_for(Some(served))
+    }
+
+    fn day_hashes_for(&self, served: Option<&Served>) -> Result<BTreeMap<String, String>> {
         let db = self.db.lock().unwrap();
         // Dropped envelopes (`pruned`) count as held: the hash matches peers that keep them, and no peer resends them.
         let mut st = db.prepare("SELECT day, env_id FROM messages WHERE day != 'local'
+                                   AND NOT (json_extract(env, '$.node') = ?1 AND ts > ?2)
                                  UNION SELECT day, env_id FROM pruned ORDER BY day, env_id")?;
+        let (me, now) = served.map_or((String::new(), String::new()), |s| (s.me.clone(), s.now_ts()));
         let mut out = BTreeMap::new();
         let mut cur: Option<(String, blake3::Hasher, u64)> = None;
-        let mut rows = st.query([])?;
+        let mut rows = st.query(params![me, now])?;
         while let Some(r) = rows.next()? {
             let day: String = r.get(0)?;
             let id: String = r.get(1)?;
@@ -764,8 +783,9 @@ impl Store {
     pub fn served_ids_for_day(&self, day: &str, after: &str, limit: usize, served: &Served) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
         let mut st = db.prepare("SELECT env_id FROM messages WHERE day = ?1 AND day != 'local' AND env_id > ?2
-                                 AND (json_extract(env, '$.node') = ?3 OR ts >= ?4 OR received >= ?5) ORDER BY env_id LIMIT ?6")?;
-        let ids = st.query_map(params![day, after, served.me, served.cutoff_ts(), served.cutoff_ms, limit as i64],
+                                 AND (json_extract(env, '$.node') = ?3 OR ts >= ?4 OR received >= ?5)
+                                 AND NOT (json_extract(env, '$.node') = ?3 AND ts > ?7) ORDER BY env_id LIMIT ?6")?;
+        let ids = st.query_map(params![day, after, served.me, served.cutoff_ts(), served.cutoff_ms, limit as i64, served.now_ts()],
                                |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(ids)
     }
@@ -774,11 +794,12 @@ impl Store {
     pub fn served_envelopes(&self, ids: &[String], served: &Served) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
         let mut st = db.prepare("SELECT env FROM messages WHERE env_id = ?1 AND day != 'local'
-                                 AND (json_extract(env, '$.node') = ?2 OR ts >= ?3 OR received >= ?4)")?;
-        let cut = served.cutoff_ts();
+                                 AND (json_extract(env, '$.node') = ?2 OR ts >= ?3 OR received >= ?4)
+                                 AND NOT (json_extract(env, '$.node') = ?2 AND ts > ?5)")?;
+        let (cut, now) = (served.cutoff_ts(), served.now_ts());
         let mut out = Vec::new();
         for id in ids {
-            if let Some(e) = st.query_row(params![id, served.me, cut, served.cutoff_ms], |r| r.get::<_, String>(0)).optional()? {
+            if let Some(e) = st.query_row(params![id, served.me, cut, served.cutoff_ms, now], |r| r.get::<_, String>(0)).optional()? {
                 out.push(e);
             }
         }
@@ -1819,8 +1840,8 @@ mod tests {
             store.insert_with(e, None, None, "[]", None, at, &Extra { kind: "mail", ..Default::default() })?.unwrap();
             store.put_blob(blob, b"ciphertext", at)?;
         }
-        let served = Served { me: fmt_key(&me.public()), cutoff_ms: now - 14 * day_ms };
-        let all = Served { me: served.me.clone(), cutoff_ms: 0 };
+        let served = Served { me: fmt_key(&me.public()), cutoff_ms: now - 14 * day_ms, now_ms: now };
+        let all = Served { me: served.me.clone(), cutoff_ms: 0, now_ms: now };
         let ids = |s: &Served, e: &Envelope| store.served_ids_for_day(e.day(), "", 100, s).unwrap();
         assert!(!ids(&served, &theirs).contains(&theirs.id), "an old envelope another node wrote is not offered");
         assert!(ids(&served, &mine).contains(&mine.id) && ids(&served, &recent).contains(&recent.id));
