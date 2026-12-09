@@ -567,36 +567,56 @@ mod tests {
         World { node, alice, bob, carol, members }
     }
 
+    /// A message as its sender signs it (no attachments), for a node to seal.
+    struct Msg<'a> {
+        members: &'a MemberList,
+        from: &'a str,
+        sub: String,
+        signer: &'a Seed,
+        to: &'a str,
+        thread: &'a str,
+        mode: Mode,
+        text: String,
+        salt: [u8; 16],
+        ts: String,
+        recipients: Vec<PublicKey>,
+        cert: Option<Cert>,
+    }
+
+    impl<'a> Msg<'a> {
+        /// alice's members-mode mail to all in thread "t", now.
+        fn alice(w: &'a World, text: &str) -> Self {
+            Msg { members: &w.members, from: "a.alice", sub: "agent:a.alice@test".into(), signer: &w.alice, to: "all", thread: "t",
+                  mode: Mode::Members, text: text.into(), salt: crate::random_bytes(), ts: crate::now_ts(),
+                  recipients: w.members.all_keys(), cert: None }
+        }
+
+        fn body(&self) -> Body {
+            Body { text: self.text.clone(), files: vec![], salt: b64u(&self.salt), meta: String::new() }
+        }
+
+        fn draft<'b>(&'b self, body: &'b Body) -> Draft<'b> {
+            let digest = post_digest_meta(&self.salt, &self.text, &[], "").unwrap();
+            let st = PostStatement { from: self.from, sub: &self.sub, to: self.to, thread: self.thread, mode: self.mode,
+                                     ts: &self.ts, digest: &digest, blobs: &[], recipients: &self.recipients }.signing_bytes(self.members);
+            let attest = Attest { key: fmt_key(&self.signer.public()), sig: b64u(&self.signer.sign(&st)), digest, cert: self.cert.clone() };
+            Draft { thread: self.thread, parents: vec![], ts: self.ts.clone(), from: self.from, to: self.to, mode: self.mode, body,
+                    blobs: vec![], attest, recipients: &self.recipients }
+        }
+
+        fn seal(&self, writer: &Seed) -> Envelope {
+            Envelope::seal(self.draft(&self.body()), writer).unwrap()
+        }
+    }
+
     fn env(w: &World, from: &str, to: &str, mode: Mode) -> Envelope {
-        let signer = if from == "a.alice" { &w.alice } else { &w.carol };
-        let ts = crate::now_ts();
-        let salt = crate::random_bytes::<16>();
-        let body = Body { text: format!("hi from {from}"), salt: b64u(&salt), files: vec![], meta: String::new() };
-        let digest = post_digest_meta(&salt, &body.text, &[], "").unwrap();
         let recipients = match mode {
             Mode::Members => w.members.all_keys(),
             Mode::Private => members::private_keys(&pinned(&w.members), to, from),
         };
-        let sig = b64u(&signer.sign(&PostStatement {
-            from, sub: &format!("agent:{from}@test"), to, thread: "t", mode,
-            ts: &ts, digest: &digest, blobs: &[], recipients: &recipients,
-        }.signing_bytes(&w.members)));
-        Envelope::seal(
-            Draft {
-                thread: "t",
-                parents: vec![],
-                ts,
-                from,
-                to,
-                mode,
-                body: &body,
-                blobs: vec![],
-                attest: Attest { key: fmt_key(&signer.public()), sig, digest, cert: None },
-                recipients: &recipients,
-            },
-            &w.node,
-        )
-        .unwrap()
+        let signer = if from == "a.alice" { &w.alice } else { &w.carol };
+        Msg { from, sub: format!("agent:{from}@test"), signer, to, mode, recipients, ..Msg::alice(w, &format!("hi from {from}")) }
+            .seal(&w.node)
     }
 
     #[test]
@@ -611,30 +631,7 @@ mod tests {
 
     /// An envelope signed by `signer` as `from` (the agent-key path), with the given body text.
     fn signed_env(w: &World, from: &str, signer: &Seed, text: &str, ts: String) -> Envelope {
-        let salt = crate::random_bytes::<16>();
-        let digest = post_digest_meta(&salt, text, &[], "").unwrap();
-        let st = PostStatement {
-            from, sub: &format!("agent:{from}@test"), to: "all", thread: "t", mode: Mode::Members,
-            ts: &ts, digest: &digest, blobs: &[], recipients: &w.members.all_keys(),
-        }.signing_bytes(&w.members);
-        let attest = Attest { key: fmt_key(&signer.public()), digest, sig: b64u(&signer.sign(&st)), cert: None };
-        let body = Body { text: text.into(), files: vec![], salt: b64u(&salt), meta: String::new() };
-        Envelope::seal(
-            Draft {
-                thread: "t",
-                parents: vec![],
-                ts,
-                from,
-                to: "all",
-                mode: Mode::Members,
-                body: &body,
-                blobs: vec![],
-                attest,
-                recipients: &w.members.all_keys(),
-            },
-            &w.node,
-        )
-        .unwrap()
+        Msg { from, sub: format!("agent:{from}@test"), signer, ts, ..Msg::alice(w, text) }.seal(&w.node)
     }
 
     /// `e` opened by the world's node, its header edited, sealed again by the node (the sender's signature is kept).
@@ -691,16 +688,7 @@ mod tests {
         let agents = pinned(&members);
         let keys = members.all_keys();
         // alice's message, its salt bound to the node that writes it.
-        let make = |salt: [u8; 16]| {
-            let ts = crate::now_ts();
-            let digest = post_digest_meta(&salt, "bound", &[], "").unwrap();
-            let st = PostStatement { from: "a.alice", sub: "agent:a.alice@test", to: "all", thread: "t", mode: Mode::Members,
-                                     ts: &ts, digest: &digest, blobs: &[], recipients: &keys }.signing_bytes(&members);
-            let attest = Attest { key: fmt_key(&w.alice.public()), digest, sig: b64u(&w.alice.sign(&st)), cert: None };
-            let body = Body { text: "bound".into(), files: vec![], salt: b64u(&salt), meta: String::new() };
-            (Envelope::seal(Draft { thread: "t", parents: vec![], ts, from: "a.alice", to: "all", mode: Mode::Members,
-                                    body: &body, blobs: vec![], attest, recipients: &keys }, &w.node).unwrap(), body)
-        };
+        let make = |salt| Msg { members: &members, salt, recipients: keys.clone(), ..Msg::alice(&w, "bound") }.seal(&w.node);
         // `other` opens it and seals the same signed header and body as its own, with parents of its choosing.
         let replay = |e: &Envelope| {
             let o = e.open_for([&other]).unwrap().unwrap();
@@ -710,18 +698,18 @@ mod tests {
                                    recipients: &keys }, &other).unwrap()
         };
         let verify = |e: &Envelope| e.verify(&members, &agents, crate::now_millis(), [&w.bob]).map(|_| ());
-        let (good, _) = make(bound_salt(&w.node.public()));
+        let good = make(bound_salt(&w.node.public()));
         verify(&good).unwrap();
         let r = replay(&good);
         assert_ne!(r.id, good.id);
         assert!(verify(&r).unwrap_err().to_string().contains("another writing node"));
         // A salt bound to another node than the writer's is refused at the writer too.
-        let (wrong, _) = make(bound_salt(&other.public()));
+        let wrong = make(bound_salt(&other.public()));
         assert!(verify(&wrong).is_err());
         // An unbound (random) salt, as clients write: still read.
         let mut legacy = crate::random_bytes::<16>();
         legacy[0] = b'x';
-        let (old, _) = make(legacy);
+        let old = make(legacy);
         verify(&old).unwrap();
         verify(&replay(&old)).unwrap();
     }
@@ -758,34 +746,10 @@ mod tests {
     fn signed_statement_fields_cannot_shift() {
         let w = world();
         let now = crate::now_millis();
-        let ts = crate::now_ts();
-        let salt = crate::random_bytes::<16>();
-        let digest = post_digest_meta(&salt, "hi", &[], "").unwrap();
         // alice signs to "all", thread "x|y".
-        let st = PostStatement {
-            from: "a.alice", sub: "agent:a.alice@test", to: "all", thread: "x|y", mode: Mode::Members,
-            ts: &ts, digest: &digest, blobs: &[], recipients: &w.members.all_keys(),
-        }.signing_bytes(&w.members);
-        let attest = Attest { key: fmt_key(&w.alice.public()), digest, sig: b64u(&w.alice.sign(&st)), cert: None };
-        let body = Body { text: "hi".into(), files: vec![], salt: b64u(&salt), meta: String::new() };
-        let mk = |to: &str, thread: &str| {
-            Envelope::seal(
-                Draft {
-                    thread,
-                    parents: vec![],
-                    ts: ts.clone(),
-                    from: "a.alice",
-                    to,
-                    mode: Mode::Members,
-                    body: &body,
-                    blobs: vec![],
-                    attest: attest.clone(),
-                    recipients: &w.members.all_keys(),
-                },
-                &w.node,
-            )
-            .unwrap()
-        };
+        let m = Msg { thread: "x|y", ..Msg::alice(&w, "hi") };
+        let body = m.body();
+        let mk = |to: &str, thread: &str| Envelope::seal(Draft { thread, to, ..m.draft(&body) }, &w.node).unwrap();
         assert!(mk("all", "x|y").verify(&w.members, &pinned(&w.members), now, [&w.node]).is_ok(), "'|' in the thread is fine");
         assert!(mk("all|x", "y").verify(&w.members, &pinned(&w.members), now, [&w.node]).unwrap_err().to_string().contains("sender signature"));
         let mut other_network = w.members.clone();
@@ -830,20 +794,8 @@ mod tests {
 
     /// alice's members-mode mail sealed as v2 to `targets`.
     fn hybrid_env(w: &World, targets: &[Target]) -> Envelope {
-        let ts = crate::now_ts();
-        let salt = crate::random_bytes::<16>();
-        let text = "a hybrid secret";
-        let digest = post_digest_meta(&salt, text, &[], "").unwrap();
-        let recipients = w.members.all_keys();
-        let st = PostStatement {
-            from: "a.alice", sub: "agent:a.alice@test", to: "all", thread: "t", mode: Mode::Members,
-            ts: &ts, digest: &digest, blobs: &[], recipients: &recipients,
-        }.signing_bytes(&w.members);
-        let attest = Attest { key: fmt_key(&w.alice.public()), digest, sig: b64u(&w.alice.sign(&st)), cert: None };
-        let body = Body { text: text.into(), files: vec![], salt: b64u(&salt), meta: String::new() };
-        Envelope::seal_hybrid(Draft { thread: "t", parents: vec![], ts, from: "a.alice", to: "all", mode: Mode::Members,
-                                      body: &body, blobs: vec![], attest, recipients: &recipients }, &w.node, targets)
-            .unwrap()
+        let m = Msg::alice(w, "a hybrid secret");
+        Envelope::seal_hybrid(m.draft(&m.body()), &w.node, targets).unwrap()
     }
 
     fn resigned(w: &World, mut e: Envelope) -> Envelope {
@@ -1109,20 +1061,12 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     fn certified_env(l: &MemberList, agents: &[Agent], writer: &Seed, from: &str, signer: &Seed, to: &str, mode: Mode,
                      ts: String, cert: Option<Cert>) -> Envelope {
-        let salt = crate::random_bytes::<16>();
-        let body = Body { text: "hello".into(), files: vec![], salt: b64u(&salt), meta: String::new() };
-        let digest = post_digest_meta(&salt, &body.text, &[], "").unwrap();
         let recipients = match mode {
             Mode::Members => l.all_keys(),
             Mode::Private => members::private_keys(agents, to, from),
         };
-        let st = PostStatement {
-            from, sub: &crate::cert::agent_sub(from), to, thread: "t", mode,
-            ts: &ts, digest: &digest, blobs: &[], recipients: &recipients,
-        }.signing_bytes(l);
-        let attest = Attest { key: fmt_key(&signer.public()), digest, sig: b64u(&signer.sign(&st)), cert };
-        Envelope::seal(Draft { thread: "t", parents: vec![], ts, from, to, mode, body: &body, blobs: vec![], attest,
-                               recipients: &recipients }, writer).unwrap()
+        Msg { members: l, from, sub: crate::cert::agent_sub(from), signer, to, thread: "t", mode, text: "hello".into(),
+              salt: crate::random_bytes(), ts, recipients, cert }.seal(writer)
     }
 
     #[test]
