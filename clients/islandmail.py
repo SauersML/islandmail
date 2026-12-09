@@ -583,8 +583,30 @@ def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
         try:
             return http(method, MAIL + path, body, h, raw=raw, timeout=timeout)
         except Fail as e:
-            if attempt or not certify_missing(ident, e):
-                raise
+            try:
+                again = not attempt and certify_missing(ident, e)
+            except Fail as e2:
+                e, again = e2, False
+            if not again:
+                raise Fail("%s%s" % (e, key_left_log(ident, e))) from None
+
+
+def key_left_log(ident, error):
+    # A refused token by a key its log no longer has: say what the log did (the agent's own node cannot mail it now).
+    if not re.match(r"40[13] ", str(error)) or not ident.get("kel"):
+        return ""
+    try:
+        state = kel_state(ident["name"])
+    except Fail:
+        return ""
+    if not state or state.get("signing") == ident["id"]:
+        return ""
+    last = state["eras"][-1]
+    what = ("its key was killed" if last.get("killed") else "it is frozen (its rotation key signed twice)"
+            if state["status"] == "frozen" else "it moved to %s at sn %d (%s)" % (last["key"], last["sn"], state["status"]))
+    return ("\n%s's key event log no longer signs with this identity's key: %s. If that was not you: islandmail "
+            "identity rotate --compromised with your rotation key, or identity recover with your witnesses' operators"
+            % (ident["name"], what))
 
 
 def certify_missing(ident, error):

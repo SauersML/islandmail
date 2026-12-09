@@ -369,6 +369,10 @@ impl Node {
         let view = self.kel_resolve(&list);
         let base = list.agents(&certs, &|_| None, i64::MAX);
         *roster = self.kel_roster(&view, &list, base, &certs);
+        self.store.set_aliases(view.states.values().filter_map(|s| {
+            let current = fmt_key(&s.signing_key()?.id());
+            Some((current, s.eras.iter().map(|e| fmt_key(&e.key.id())).collect()))
+        }).collect());
         *self.kel.write().unwrap() = view;
         self.trust.send_modify(|g| *g += 1);
     }
@@ -1053,7 +1057,7 @@ impl Node {
         if file_ids.is_empty() && meta.event.is_none() && meta.grant.is_empty() {
             let since = ts_from_millis(now_millis() - REPEAT_MS);
             if let Some(row) = self.store.repeat(who, &since, &to, &thread, &text)?
-                .filter(|r| r.mode == mode.as_str() && r.visible_to(who) && r.sealed_to(&recipients)) {
+                .filter(|r| r.mode == mode.as_str() && self.store.visible(r, who) && r.sealed_to(&recipients)) {
                 return Ok(Posted { reaches: self.reaches(&row.recipient, &who.sub), row, repeated: true, sealed: None });
             }
         }
@@ -1202,7 +1206,7 @@ impl Node {
             Some(row) => row,
             None => {
                 let Attest { sig, .. } = &o.header.attest;
-                let row = self.store.by_agent_sig(sig)?.filter(|r| r.visible_to(who))
+                let row = self.store.by_agent_sig(sig)?.filter(|r| self.store.visible(r, who))
                     .ok_or_else(|| ApiError::new(409, "signed message already stored"))?;
                 let reaches = self.reaches(&to, &who.sub);
                 return Ok(Posted { row, reaches, repeated: true, sealed: None });
@@ -2130,6 +2134,13 @@ impl Node {
             out.push((format!("node:{}", n.key), format!(
                 "this host now trusts node {} ({}): it gets your members (--open) mail, and as every trusted node, \
                  the sealed copies and metadata of the rest.", one_line(&n.name), short_key(&n.key))));
+        }
+        // A recovery its witnesses vouched for: the agent has until it takes effect to stop it with its rotation key.
+        if let Some(s) = self.kel_view().of(&who.name).filter(|s| s.pending_recovery.is_some()) {
+            out.push((format!("recovery:{}:{}", islandmail_core::kel::fmt_aid(&s.aid), s.sn + 1), format!(
+                "the witnesses of your key event log vouched for its recovery to a new key, which takes effect at {}. \
+                 If you did not ask for it and still hold your rotation key, rotate before then (islandmail identity \
+                 rotate): your receipted rotation wins.", islandmail_core::ts_from_millis(s.pending_recovery.unwrap_or(0) as i64))));
         }
         // Each other member of a private room the agent is in, unless the agent added it: a later add (who reads the
         // room's history too) is news to every member, being added is news to the one added.
@@ -3351,7 +3362,7 @@ pub(crate) mod tests {
         let after = node.post(&who, &post).unwrap();
         assert!(!after.repeated);
         let bob = node.verify(&islandmail_core::agent_token::mint(&bob, None, "a.bob", "agent:bob", &node.me(), now_millis(), 60)).unwrap();
-        assert!(!before.row.visible_to(&bob) && after.row.visible_to(&bob));
+        assert!(!node.store.visible(&before.row, &bob) && node.store.visible(&after.row, &bob));
         assert_eq!(node.post(&who, &post).unwrap().row.env_id, after.row.env_id);
     }
 

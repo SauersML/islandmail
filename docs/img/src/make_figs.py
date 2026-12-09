@@ -212,7 +212,7 @@ def fig_rotation():
         return box(x, y, 150, 60, '#fff', SLATE, 4, 10) + T(x + 75, y + 40, label, 26, SLATE, 'middle', True)
 
     # event log row
-    o.append(box(1180, 20, 380, 46, PINK, PINK, 2, 23) + T(1370, 52, 'design, not built yet', 26, '#fff', 'middle', True))
+    o.append(box(1180, 20, 380, 46, TEAL, TEAL, 2, 23) + T(1370, 52, 'one log per network', 26, '#fff', 'middle', True))
     ev = [('inception', 60), ('rotation', 560), ('kill', 1060)]
     for lab, x in ev:
         o.append(box(x, 80, 440, 330, '#fff', INK, 4, 20))
@@ -235,7 +235,7 @@ def fig_rotation():
     # kill: current key says dead
     o.append(key(1120, 220, 'K2', PLUM))
     o.append(T(1310, 235, 'key dead', 32, PINK, 'middle', True))
-    o.append(T(1280, 300, 'from cutoff on', 24, PINK, 'middle'))
+    o.append(T(1280, 300, 'nothing new counts', 24, PINK, 'middle'))
     o.append(T(1280, 370, 'R2 can still rotate', 26, TEAL, 'middle', True))
     # thief note under rotation/kill
     o.append(box(700, 470, 420, 160, LPLUM, PLUM, 4, 18))

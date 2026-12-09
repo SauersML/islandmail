@@ -317,8 +317,8 @@ In release A (as built): the roster keeps, for each name a log speaks for, only 
 certificates for its earlier keys stop counting (`kel::apply`). A hybrid current key signs nothing until release C (no
 envelope, token or certify proof carries a hybrid signature yet). The identity file may hold a rotation the agent made
 and its witnesses have not receipted yet (`"pending": {"seed": …}`): the node holds that key too, so it opens and signs
-with it as soon as the rotation stands. Stored history the agent read under an earlier key is not yet shown to its new
-key (visibility is still by the key mail was wrapped to); that follows with the client stage.
+with it as soon as the rotation stands. A log's keys read as one: mail sealed to any key the log had stays visible to its current key (the
+store's `reads_as`), so an agent keeps its history across rotations and recoveries.
 
 **Old keys after a rotation.** Mail and room events signed by an earlier key are accepted if dated before the event
 that replaced it. With a co-signed rotation (P present) this holds for `relay_days` after the rotation, so mail
