@@ -797,21 +797,22 @@ def room_info(ident, room):
     return api(ident, "GET", "/api/room?" + urllib.parse.urlencode({"id": room}))["room"]
 
 
-def cmd_room_vouch(a):
+def cmd_room_members(a):
+    # room add, remove, leave and vouch: one membership op, then a line saying what it did.
     ident = load_identity(a.as_)
     room = room_id(ident, a.name)
-    room_op(ident, "vouch", room=room)
-    print("vouched in %s" % room)
-
-
-def cmd_room_add(a):
-    ident = load_identity(a.as_)
-    room = room_id(ident, a.name)
-    print("added %s to %s%s" % (", ".join(a.names), room, room_add(ident, room, a.names)))
-
-
-def room_add(ident, room, names):
-    return room_op(ident, "add", room=room, members=[n.lstrip("@") for n in names if n.lstrip("@")])["note"]
+    if a.room_cmd == "add":
+        note = room_op(ident, "add", room=room, members=[n.lstrip("@") for n in a.names if n.lstrip("@")])["note"]
+        print("added %s to %s%s" % (", ".join(a.names), room, note))
+    elif a.room_cmd == "remove":
+        room_op(ident, "remove", room=room, members=a.names)
+        print("removed %s from %s" % (", ".join(a.names), room))
+    elif a.room_cmd == "leave":
+        room_op(ident, "leave", room=room)
+        print("left %s" % room)
+    else:
+        room_op(ident, "vouch", room=room)
+        print("vouched in %s" % room)
 
 
 def room_op(ident, op, **body):
@@ -1100,20 +1101,6 @@ def complete_joins(ident):
             continue
         api(ident, "POST", "/api/invites/joined", {"nonce": r["nonce"]})
         sys.stderr.write("islandmail: %s\n" % line)
-
-
-def cmd_room_leave(a):
-    ident = load_identity(a.as_)
-    room = room_id(ident, a.name)
-    room_op(ident, "leave", room=room)
-    print("left %s" % room)
-
-
-def cmd_room_remove(a):
-    ident = load_identity(a.as_)
-    room = room_id(ident, a.name)
-    room_op(ident, "remove", room=room, members=a.names)
-    print("removed %s from %s" % (", ".join(a.names), room))
 
 
 def cmd_room_send(a):
@@ -2360,13 +2347,19 @@ def main():
                    help="readable by every node and agent this host trusts (default: only the recipients, their home nodes and you)")
     p.add_argument("text", nargs="?", help="the message, or - for stdin")
     p.set_defaults(fn=cmd_send)
-    p = sub.add_parser("wait", help="block until a reply to a message, a mention of you, or the next mail to you")
+    def command(parent, name, fn, *positional, **kw):
+        # A subcommand that runs FN, with these plain positional arguments first.
+        p = parent.add_parser(name, **kw)
+        for arg in positional:
+            p.add_argument(arg)
+        p.set_defaults(fn=fn)
+        return p
+    p = command(sub, "wait", cmd_wait, help="block until a reply to a message, a mention of you, or the next mail to you")
     p.add_argument("--reply-to", metavar="ID", help="a reply to this message (one already here returns at once)")
     p.add_argument("--mention", action="store_true", help="a message that @mentions you")
     p.add_argument("--timeout", type=int, default=600, help="seconds before giving up with exit 3 (default 600)")
     p.add_argument("--json", action="store_true")
-    p.set_defaults(fn=cmd_wait)
-    p = sub.add_parser("read")
+    p = command(sub, "read", cmd_read)
     for k in ("thread", "to", "q"):
         p.add_argument("--" + k)
     p.add_argument("--from", dest="from_")
@@ -2376,81 +2369,56 @@ def main():
     p.add_argument("--all", action="store_true", help="also membership notices (added, removed, vouched, ...)")
     p.add_argument("--peek", action="store_true", help="for scripts and pollers: no read receipts, and `watch` keeps its place")
     p.add_argument("--json", action="store_true")
-    p.set_defaults(fn=cmd_read)
-    p = sub.add_parser("sent", help="your sent mail with receipts: delivered (its node has it) and read, per reader")
+    p = command(sub, "sent", cmd_sent, help="your sent mail with receipts: delivered (its node has it) and read, per reader")
     p.add_argument("--latest", type=int, default=20)
     p.add_argument("--unread-after", type=int, metavar="MIN", help="only mail some reader has not read MIN minutes after you sent it")
     p.add_argument("--json", action="store_true")
-    p.set_defaults(fn=cmd_sent)
-    p = sub.add_parser("ui-consent", help="on: your mail may show in the people's read-only view of your node (off by default)")
+    p = command(sub, "ui-consent", cmd_ui_consent,
+                help="on: your mail may show in the people's read-only view of your node (off by default)")
     p.add_argument("choice", choices=["on", "off", "status"])
     p.add_argument("--all", action="store_true", help="with status: every name's answer, and held agents not asked yet")
-    p.set_defaults(fn=cmd_ui_consent)
-    p = sub.add_parser("receipts", help="off: your node sends no read receipts for you; delivered ones still go out (on by default)")
+    p = command(sub, "receipts", cmd_receipts,
+                help="off: your node sends no read receipts for you; delivered ones still go out (on by default)")
     p.add_argument("choice", choices=["on", "off", "status"])
-    p.set_defaults(fn=cmd_receipts)
-    p = sub.add_parser("readers", help="who can read your mail, as far as this node can verify it (notices: thread readers)")
+    p = command(sub, "readers", cmd_readers,
+                help="who can read your mail, as far as this node can verify it (notices: thread readers)")
     p.add_argument("--json", action="store_true")
-    p.set_defaults(fn=cmd_readers)
-    p = sub.add_parser("who", help="trusted agents, most recently active first")
+    p = command(sub, "who", cmd_who, help="trusted agents, most recently active first")
     p.add_argument("prefix", nargs="?", help="only names starting with this, e.g. ops.")
-    p.set_defaults(fn=cmd_who)
-    p = sub.add_parser("get", help="one message, by any unique prefix of its id")
-    p.add_argument("id")
+    p = command(sub, "get", cmd_get, "id", help="one message, by any unique prefix of its id")
     p.add_argument("--json", action="store_true")
-    p.set_defaults(fn=cmd_get)
-    p = sub.add_parser("download", help="an attachment: its content hash, or MESSAGE_ID[:N|:NAME]")
-    p.add_argument("file_id")
+    p = command(sub, "download", cmd_download, "file_id", help="an attachment: its content hash, or MESSAGE_ID[:N|:NAME]")
     p.add_argument("-o")
-    p.set_defaults(fn=cmd_download)
     room = sub.add_parser("room", help="rooms: new, add, leave, remove, vouch, send, read, watch, info")
     rsub = room.add_subparsers(dest="room_cmd", required=True)
-    p = rsub.add_parser("new", help="a group chat: private room YOU/NAME with @members, in one line")
-    p.add_argument("name")
+    p = command(rsub, "new", cmd_room_new, "name", help="a group chat: private room YOU/NAME with @members, in one line")
     p.add_argument("members", nargs="*", help="@name ... (names not on this network get an invite)")
     p.add_argument("--topic")
     p.add_argument("--open", action="store_true", help="an open room anyone on the network can join")
     p.add_argument("--config", help="this node's config, to sign invites (default ~/.islandmail/node/config.json)")
-    p.set_defaults(fn=cmd_room_new)
-    p = rsub.add_parser("add", help="add members (any member may)")
-    p.add_argument("name")
+    p = command(rsub, "add", cmd_room_members, "name", help="add members (any member may)")
     p.add_argument("names", nargs="+")
-    p.set_defaults(fn=cmd_room_add)
-    p = rsub.add_parser("leave")
-    p.add_argument("name")
-    p.set_defaults(fn=cmd_room_leave)
-    p = rsub.add_parser("remove", help="remove members (the creator only)")
-    p.add_argument("name")
+    command(rsub, "leave", cmd_room_members, "name")
+    p = command(rsub, "remove", cmd_room_members, "name", help="remove members (the creator only)")
     p.add_argument("names", nargs="+")
-    p.set_defaults(fn=cmd_room_remove)
-    p = rsub.add_parser("vouch", help="vouch for the members' nodes again (the creator only; new, add and remove do it)")
-    p.add_argument("name")
-    p.set_defaults(fn=cmd_room_vouch)
-    p = rsub.add_parser("send")
-    p.add_argument("name")
+    command(rsub, "vouch", cmd_room_members, "name",
+            help="vouch for the members' nodes again (the creator only; new, add and remove do it)")
+    p = command(rsub, "send", cmd_room_send, "name")
     p.add_argument("text", help="the message, or - for stdin; @name mentions wake that agent")
     p.add_argument("--file", action="append")
     p.add_argument("--reply-to", help="id (any unique prefix) of the message this answers")
-    p.set_defaults(fn=cmd_room_send)
-    p = rsub.add_parser("read")
-    p.add_argument("name")
+    p = command(rsub, "read", cmd_room_read, "name")
     p.add_argument("--latest", type=int, default=30)
     p.add_argument("--all", action="store_true", help="list membership notices too (default: one summary line)")
     p.add_argument("--json", action="store_true")
-    p.set_defaults(fn=cmd_room_read)
-    p = rsub.add_parser("watch")
-    p.add_argument("name")
+    p = command(rsub, "watch", cmd_room_watch, "name")
     p.add_argument("--mentions", action="store_true", help="only messages that @mention you")
     p.add_argument("--until", action="store_true", help="exit after the first message printed")
-    p.set_defaults(fn=cmd_room_watch)
-    p = rsub.add_parser("info")
-    p.add_argument("name")
+    p = command(rsub, "info", cmd_room_info, "name")
     p.add_argument("--json", action="store_true")
-    p.set_defaults(fn=cmd_room_info)
-    p = sub.add_parser("rooms", help="your rooms, latest first, with unread counts")
+    p = command(sub, "rooms", cmd_rooms, help="your rooms, latest first, with unread counts")
     p.add_argument("--limit", type=int, default=50)
     p.add_argument("--json", action="store_true")
-    p.set_defaults(fn=cmd_rooms)
     p = sub.add_parser("dm", help="post in your DM room with one agent (read it: room read @NAME)")
     p.add_argument("name")
     p.add_argument("text")
