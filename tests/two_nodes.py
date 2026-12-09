@@ -305,8 +305,13 @@ def main():
     # Throwaway keys: three nodes (C joins later), four agents (u.dave only on the later member list).
     pub = {n: run(a.bin, "keygen", k(n)) for n in ["nodeA", "nodeB", "nodeC", "alice", "bob", "carol", "dave"]}
     agents = {"alice": "t.alice", "bob": "t.bob", "carol": "u.carol", "dave": "u.dave"}
-    ports = {"api" + h: free_port() for h in "ABC"}
-    ports.update({"udp" + h: free_port(socket.SOCK_DGRAM) for h in "ABC"})
+    ports = {}
+
+    def take_ports(*hosts):
+        # Chosen right before a node first needs them, so another suite running meanwhile cannot take them.
+        ports.update({"api" + h: free_port() for h in hosts})
+        ports.update({"udp" + h: free_port(socket.SOCK_DGRAM) for h in hosts})
+    take_ports("A", "B")
     network_id = run(a.bin, "network-id")
 
     def member_list(seq, nodes, members):
@@ -349,11 +354,12 @@ def main():
     def msgs(host, who, q=""):
         return req("GET", ports["api" + host], "/api/messages?" + q, token(host, who))[1].get("messages", [])
 
-    A, B, C = [Node(a.bin, work, h, cfg(h)) for h in "ABC"]
+    A, B = [Node(a.bin, work, h, cfg(h)) for h in "AB"]
+    C = None
     try:
         check("node A starts", A.start())
         check("node B starts", B.start())
-        pa, pb, pc = A.port, B.port, C.port
+        pa, pb = A.port, B.port
 
         # Auth, exactly like the old server.
         st, me = req("GET", pa, "/api/me", token("A", "alice"))
@@ -573,6 +579,9 @@ def main():
             check("downloading again preserves an existing destination", rc != 0 and dst.read() == b"keep existing file")
 
         # 5. Local trust change: seq 2 (adds node C and member u.dave) given only to A.
+        take_ports("C")
+        C = Node(a.bin, work, "C", cfg("C"))
+        pc = C.port
         m2 = member_list(2, "ABC", agents)
         shutil.copy(m2, os.path.join(work, "members.A.json"))
         got, dt = wait_for(lambda: req("GET", pa, "/api/node")[1]["members_seq"] == 2)
@@ -627,7 +636,8 @@ def main():
         check("C logs the sign-in kind (agent-token) and never a token", "signed in with an agent-token token" in log and "v4.public." not in log)
     finally:
         for n in (A, B, C):
-            n.stop()
+            if n:
+                n.stop()
     report(work)
 
 
