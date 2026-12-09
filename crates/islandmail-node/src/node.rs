@@ -1870,12 +1870,9 @@ fn short_key(key: &str) -> String {
     key.chars().take(20).collect::<String>() + "…"
 }
 
-/// ",name,…," readers of a private envelope. A room post (`to` = room:…) is for the agents in its signed audience
-/// (the room's members when it was sent); other private mail for the sender and whom `to` addresses.
+/// ",name,…," readers of a private envelope: the sender and the agents whose keys it signed as the audience, whatever
+/// `to` says.
 pub fn readers_of(agents: &[Agent], h: &Header) -> String {
-    if !h.to.starts_with("room:") {
-        return readers_for(agents, &h.to, &h.from);
-    }
     reader_list(names_with_keys(agents, &h.audience), &h.from)
 }
 
@@ -1986,10 +1983,6 @@ fn grantable(o: &Opened, thread: &str) -> Option<bool> {
 }
 
 /// ",name1,name2," of the member names a private envelope is for: the sender and every member `to` addresses.
-pub fn readers_for(agents: &[Agent], to: &str, from: &str) -> String {
-    reader_list(agents.iter().filter(|m| addressed_to(to, &[m.name.as_str()])).map(|m| norm(&m.name)).collect(), from)
-}
-
 /// What the host owner signs with the node key to revoke this node's certificates for `name`.
 pub fn revoke_statement(name: &str, node: &str, ts: &str) -> String {
     format!("islandmail-revoke-request|v1|{name}|{node}|{ts}")
@@ -2819,6 +2812,21 @@ pub(crate) mod tests {
         // Forwarding the new one again gives yet another id.
         let third = post("three", &again);
         assert_ne!(third.row.to_message()["files"][0]["id"], json!(again));
+    }
+
+    #[test]
+    fn private_mail_reaches_only_its_signed_audience() {
+        let (_node, alice, _b, mut list, _rx) = setup();
+        let (bob, shadow) = (Seed::generate(), Seed::generate());
+        for (n, s) in [("a.bob", &bob), ("a.shadow", &shadow)] {
+            list.members.push(Member { name: n.into(), sub: format!("agent:{n}"), key: fmt_key(&s.public()) });
+        }
+        let agents = list.agents(&[], &|_| None, 0);
+        // `to` names shadow too, but the sender signed only bob's key as who may read it.
+        let h = Header { thread: "t".into(), parents: vec![], from: "a.alice".into(), to: "a.bob,a.shadow".into(),
+                         mode: Mode::Private, audience: vec![fmt_key(&alice.public()), fmt_key(&bob.public())],
+                         attest: Attest { key: String::new(), digest: String::new(), sig: String::new(), cert: None } };
+        assert_eq!(readers_of(&agents, &h), ",a.alice,a.bob,");
     }
 
     #[test]
