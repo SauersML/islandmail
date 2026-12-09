@@ -161,6 +161,11 @@ pub struct Node {
     /// Receipts this node's agents owe (envelope id, agent name, kind), sent by `run_receipts`.
     receipt_tx: mpsc::UnboundedSender<Owed>,
     receipt_rx: Mutex<Option<mpsc::UnboundedReceiver<Owed>>>,
+    /// Set after this node's first trust sync with a peer (or at once with no peer): only then does a local agent
+    /// get its audience baseline, so what the first sync brings is not announced as new (`check_audience`).
+    trust_synced: std::sync::atomic::AtomicBool,
+    /// The (trust generation, last room event id) `check_audience` last ran at; None: run at the next tick.
+    audience_at: Mutex<Option<(u64, i64)>>,
 }
 
 /// A receipt to send: (envelope id, the agent that owes it, "delivered" or "read").
@@ -168,6 +173,12 @@ pub type Owed = (String, String, &'static str);
 /// Mail to more readers than this gets no receipts (and no undelivered notice).
 pub const MAX_RECEIPT_READERS: usize = 8;
 pub const RECEIPTS_THREAD: &str = "receipts";
+/// The thread of the notices an agent gets when the set of who can read its mail grows (`check_audience`).
+pub const READERS_THREAD: &str = "readers";
+/// What `readers` (client, API, MCPL) says about its own limits, in one line.
+pub const READERS_LIMIT: &str = "This is only what this node can verify (certificates, its trust file, room events, \
+    settings); it cannot see who can read this host's disk, memory or your harness transcript (its owner and anyone \
+    with admin rights on it can).";
 pub const UNDELIVERED_THREAD: &str = "undelivered";
 
 impl Node {
@@ -207,6 +218,8 @@ impl Node {
             sealed_seen: Mutex::new(HashSet::new()),
             receipt_tx,
             receipt_rx: Mutex::new(Some(receipt_rx)),
+            trust_synced: std::sync::atomic::AtomicBool::new(false),
+            audience_at: Mutex::new(None),
         };
         node.refresh();
         node
@@ -1461,12 +1474,18 @@ impl Node {
         }
     }
 
-    /// The node's receipt worker: sends owed receipts as they are queued and checks alarms every 20 seconds.
+    /// The node's receipt worker: sends owed receipts as they are queued, checks alarms every 20 seconds and the
+    /// audience of its agents' mail every 5 seconds (cheap when nothing changed).
     pub async fn run_receipts(self: Arc<Self>) {
         let Some(mut rx) = self.receipt_rx.lock().unwrap().take() else { return };
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
+        let mut audience = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             tokio::select! {
+                _ = audience.tick() => {
+                    let n = self.clone();
+                    let _ = tokio::task::spawn_blocking(move || n.check_audience()).await;
+                }
                 owed = rx.recv() => {
                     let Some((of, name, kind)) = owed else { return };
                     let n = self.clone();
@@ -1480,6 +1499,150 @@ impl Node {
                     let _ = tokio::task::spawn_blocking(move || n.check_alarms()).await;
                 }
             }
+        }
+    }
+
+    /* Readers: who can read an agent's mail, as this node can verify it (`islandmail readers`), and notices when that
+       set grows */
+
+    /// The agents this node holds (an identity file here) and signs in, as callers.
+    fn local_agents(&self) -> Vec<Caller> {
+        let held: HashSet<(String, String)> = self.held().into_iter().map(|(n, s)| (norm(&n), fmt_key(&s.public()))).collect();
+        let me = self.me();
+        let mut out: Vec<Caller> = self.agents().into_iter()
+            .filter(|a| (a.pinned || a.homes.contains(&me)) && held.contains(&(norm(&a.name), fmt_key(&a.key))))
+            .map(|a| Caller { key: fmt_key(&a.key), name: a.name, sub: a.sub, exp_ms: i64::MAX })
+            .collect();
+        out.sort_by(|a, b| (norm(&a.name), &a.key).cmp(&(norm(&b.name), &b.key)));
+        out.dedup_by(|a, b| norm(&a.name) == norm(&b.name));
+        out
+    }
+
+    /// Who can read `who`'s mail, as far as this node can verify it: the live certificates for its name (each one's
+    /// node can open private mail to the name and sign as that key), pins of the name in this host's trust file, the
+    /// nodes this host trusts (they get members mail), the caller's private rooms and their members, its ui-consent
+    /// and whether its receipts go out.
+    pub fn readers(&self, who: &Caller) -> Result<Value, ApiError> {
+        let me = fmt_key(&self.me());
+        let agents = self.agents();
+        let mut certs = Vec::new();
+        let mut pins = Vec::new();
+        for a in members::named(&agents, &who.name) {
+            let key = fmt_key(&a.key);
+            let yours = key == who.key;
+            for c in &a.certs {
+                certs.push(json!({ "node": c.node, "host": self.host_name(&c.node), "key": key, "yours": yours,
+                                   "issued": c.issued, "this_node": c.node == me }));
+            }
+            if a.pinned {
+                pins.push(json!({ "key": key, "yours": yours }));
+            }
+        }
+        let nodes: Vec<Value> = self.members.read().unwrap().nodes.iter()
+            .map(|n| json!({ "name": n.name, "key": n.key, "names": n.names, "this_node": n.key == me })).collect();
+        let consent = self.store.consents()?.into_iter().find(|(n, _, _)| islandmail_core::addr::same(n, &who.name));
+        let rooms = self.rooms(who)?;
+        let private: Vec<Value> = rooms.iter().filter(|r| r["kind"] != "open" && r["member"] == true).map(|r| json!({
+            "id": r["id"], "label": r["label"], "kind": r["kind"], "creator": r["creator"], "history": r["history"],
+            "members": r["members"], "accepted": r["accepted"].as_bool().unwrap_or(true), "added_by": r["added_by"],
+        })).collect();
+        let open = rooms.iter().filter(|r| r["kind"] == "open").count();
+        Ok(json!({
+            "name": who.name, "key": who.key, "node": me, "host": self.host_name(&me),
+            "certs": certs, "pins": pins, "nodes": nodes,
+            "ui_consent": { "consent": consent.as_ref().is_some_and(|c| c.1), "at": consent.map(|c| c.2) },
+            "rooms": private, "open_rooms": open,
+            "receipts": self.receipts_setting(who)?,
+            "limit": READERS_LIMIT,
+        }))
+    }
+
+    /// The parts of `who`'s audience a notice is sent for when they appear, as (item id, notice line): a certificate
+    /// under its name (except this node's own for the agent's own key), a pin of its name with another key, a node
+    /// this host trusts, a private room (not a DM) it is a member of.
+    fn audience_items(&self, who: &Caller) -> Result<Vec<(String, String)>, ApiError> {
+        let me = fmt_key(&self.me());
+        let mut out = Vec::new();
+        let agents = self.agents();
+        for a in members::named(&agents, &who.name) {
+            let key = fmt_key(&a.key);
+            let yours = key == who.key;
+            let whose = if yours { "your key".to_string() } else { format!("ANOTHER key than yours, {key},") };
+            for c in a.certs.iter().filter(|c| !(yours && c.node == me)) {
+                out.push((format!("cert:{}:{key}", c.node), format!(
+                    "node {} ({}) certified {whose} under your name {} (issued {}). That node can now open private mail \
+                     to {} and sign as that key.", self.host_name(&c.node), short_key(&c.node), who.name, c.issued, who.name)));
+            }
+            if a.pinned && !yours {
+                out.push((format!("pin:{key}"), format!(
+                    "this host's trust file pins {whose} under your name {}: whoever holds it can sign as {} here and \
+                     open private mail to that name.", who.name, who.name)));
+            }
+        }
+        for n in self.members.read().unwrap().nodes.iter().filter(|n| n.key != me) {
+            out.push((format!("node:{}", n.key), format!(
+                "this host now trusts node {} ({}): it gets your members (--open) mail, and as every trusted node, \
+                 the sealed copies and metadata of the rest.", one_line(&n.name), short_key(&n.key))));
+        }
+        // A private room the agent is a member of and did not create (its own rooms are no news to it).
+        let mine = |r: &Value| r["creator"].as_str().is_some_and(|c| islandmail_core::addr::same(c, &who.name));
+        for r in self.rooms(who)?.iter().filter(|r| r["kind"] == "private" && r["member"] == true && !mine(r)) {
+            let s = |v: &Value| one_line(v.as_str().unwrap_or("?"));
+            let by = if r["added_by"].is_string() { format!("{} added you to", s(&r["added_by"])) }
+                     else { "you are now a member of".to_string() };
+            let members: Vec<String> = r["members"].as_array().map(|m| m.iter().map(s).collect()).unwrap_or_default();
+            out.push((format!("room:{}", s(&r["id"])), format!(
+                "{by} the private room \"{}\" (members: {}). Its members read every post there{}.", s(&r["id"]),
+                members.join(", "), if r["history"] == "full" { ", earlier ones included" } else { "" })));
+        }
+        Ok(out)
+    }
+
+    /// This node completed a trust sync with a peer: agents not baselined yet can be now.
+    pub fn note_trust_synced(&self) {
+        if !self.trust_synced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            *self.audience_at.lock().unwrap() = None;
+        }
+    }
+
+    /// Readers notices: each agent this node holds gets a notice (from `islandmail`, thread `readers`) when something
+    /// appears in its audience (`audience_items`). An agent's first look is a silent baseline, taken once this node
+    /// has synced trust with a peer, so the certificates, nodes and rooms a node learns in its first sync, or that
+    /// existed before the agent came here, are never announced. Runs when trust or room membership changed.
+    pub fn check_audience(&self) {
+        let now_at = (*self.trust.borrow(), self.store.last_event_id().unwrap_or(0));
+        if *self.audience_at.lock().unwrap() == Some(now_at) {
+            return;
+        }
+        let ready = self.trust_synced.load(std::sync::atomic::Ordering::SeqCst)
+            || self.members.read().unwrap().nodes.iter().all(|n| parse_key(&n.key).ok() == Some(self.me()));
+        let me = fmt_key(&self.me());
+        let mut ok = true;
+        for who in self.local_agents() {
+            let items = match self.audience_items(&who) {
+                Ok(i) => i,
+                Err(e) => { tracing::warn!("readers of {}: {}", who.name, e.message); ok = false; continue; }
+            };
+            let ids: Vec<String> = items.iter().map(|i| i.0.clone()).collect();
+            let new = match self.store.audience_news(&who.name, &ids, ready) {
+                Ok(n) => n,
+                Err(e) => { tracing::warn!("readers of {}: {e:#}", who.name); ok = false; continue; }
+            };
+            for id in new {
+                let Some((_, line)) = items.iter().find(|i| i.0 == id) else { continue };
+                let text = format!("{line} Who can read your mail now: islandmail readers. Only what this node can verify.");
+                match self.store.insert_notice(&me, &who.name, &who.key, READERS_THREAD, &text) {
+                    Ok(Some(n)) => {
+                        tracing::info!("readers: notice to {} ({})", who.name, id.split(':').next().unwrap_or(""));
+                        let _ = self.events.send(n.id);
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("readers notice to {}: {e:#}", who.name),
+                }
+            }
+        }
+        if ok {
+            *self.audience_at.lock().unwrap() = Some(now_at);
         }
     }
 
@@ -1526,6 +1689,11 @@ impl Node {
         out
     }
 
+}
+
+/// The start of a key, enough to tell keys apart in a notice.
+fn short_key(key: &str) -> String {
+    key.chars().take(20).collect::<String>() + "…"
 }
 
 /// ",name,…," readers of a private envelope. A room post (`to` = room:…) is for the agents in its signed audience
@@ -3033,5 +3201,70 @@ pub(crate) mod tests {
         assert!(carried.is_some_and(|c| c.node == fmt_key(&pod.seed.public())));
         let row = mac.ingest(env).unwrap().unwrap();
         assert!(mac.store.get(row.id, &bob).unwrap().is_some());
+    }
+
+    /// Issues #40 and #41: an agent hears from its own node when a key is certified under its name, its host trusts a
+    /// new node, or it is added to a private room. What the node knew when the agent came, or learned in its first
+    /// trust sync, is not news, and neither is the same certificate again.
+    #[test]
+    fn readers_notices_announce_what_grows_the_audience_once() {
+        let (mac, pod, ops, list) = homes();
+        let (dana, evil, h_bob) = (Seed::generate(), Seed::generate(), Seed::generate());
+        mac.store.bind_roster(&mac.seed.public(), &list).unwrap();
+        hold(&mac, "dana", &dana);
+        hold(&mac, "h.bob", &h_bob);
+        mac.certify_identities();
+        // Before its first trust sync the node takes no baseline, and the sync's certificates (dana's second home at
+        // the pod, same key) come in silently.
+        mac.check_audience();
+        assert!(mac.take_cert(&Cert::issue(&pod.seed, "dana", &dana.public(), &now_ts())).unwrap());
+        mac.check_audience();
+        mac.note_trust_synced();
+        mac.check_audience();
+        assert!(mac.store.notices(READERS_THREAD).unwrap().is_empty(), "the baseline is silent");
+        let at_mac = mac.verify(&token(&dana, "dana", &mac)).unwrap();
+        let r = mac.readers(&at_mac).unwrap();
+        assert_eq!(r["certs"].as_array().unwrap().len(), 2);
+        assert!(r["certs"].as_array().unwrap().iter().all(|c| c["yours"] == true));
+        assert_eq!(r["receipts"]["send"], true);
+        assert_eq!(r["ui_consent"]["consent"], false);
+        assert!(r["limit"].as_str().unwrap().contains("cannot see who can read this host's disk"));
+
+        // The pod certifies another key under dana's name: dana is told, once.
+        let squat = Cert::issue(&pod.seed, "dana", &evil.public(), &now_ts());
+        assert!(mac.take_cert(&squat).unwrap());
+        mac.check_audience();
+        let got = mac.store.notices(READERS_THREAD).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, "dana");
+        assert!(got[0].1.contains("node pod") && got[0].1.contains("ANOTHER key"), "{}", got[0].1);
+        assert!(!mac.take_cert(&squat).unwrap());
+        *mac.audience_at.lock().unwrap() = None;
+        mac.check_audience();
+        assert_eq!(mac.store.notices(READERS_THREAD).unwrap().len(), 1, "the same certificate again is not news");
+        let r = mac.readers(&at_mac).unwrap();
+        assert!(r["certs"].as_array().unwrap().iter().any(|c| c["yours"] == false && c["host"] == "pod"));
+        assert!(crate::mcpl::readers_text(&r).contains("ANOTHER key"));
+
+        // The host trusts a new node: both of its agents are told.
+        let extra = Seed::generate();
+        let mut next = list.clone();
+        next.seq = 2;
+        next.nodes.push(NodeEntry { name: "lab".into(), key: fmt_key(&extra.public()), addrs: vec![], names: vec!["lab.".into()] });
+        assert!(mac.reload_members(&next).unwrap());
+        mac.check_audience();
+        let got = mac.store.notices(READERS_THREAD).unwrap();
+        assert_eq!(got.iter().filter(|n| n.1.contains("now trusts node lab")).count(), 2, "{got:?}");
+
+        // A private room dana is added to.
+        let bob = mac.verify(&token(&h_bob, "h.bob", &mac)).unwrap();
+        mac.new_room(&bob, "plan", &["dana".to_string()], "", false).unwrap();
+        mac.check_audience();
+        let got = mac.store.notices(READERS_THREAD).unwrap();
+        let room: Vec<_> = got.iter().filter(|n| n.1.contains("private room \"h.bob/plan\"")).collect();
+        assert_eq!(room.len(), 1, "{got:?}");
+        assert_eq!(room[0].0, "dana", "the creator is not told about its own room");
+        assert!(room[0].1.contains("h.bob added you"), "{}", room[0].1);
+        let _ = ops;
     }
 }

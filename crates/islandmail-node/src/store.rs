@@ -94,6 +94,10 @@ CREATE INDEX IF NOT EXISTS receipts_waiting_node ON receipts_waiting (node);
 CREATE TABLE IF NOT EXISTS alarms (env_id TEXT PRIMARY KEY, due INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS ui_consent (name TEXT PRIMARY KEY, consent INTEGER NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+-- Readers notices: what each local agent's audience held when last checked (certificates, pins, trusted nodes,
+-- private rooms; `Node::check_audience`), and when its baseline was taken (no notices for what was there then).
+CREATE TABLE IF NOT EXISTS audience (agent TEXT NOT NULL, item TEXT NOT NULL, PRIMARY KEY (agent, item)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS audience_since (agent TEXT PRIMARY KEY, since INTEGER NOT NULL);
 -- Envelopes this node could not open and dropped after relay_days: only the id and day, so anti-entropy counts them
 -- as held (no peer sends them again) and day hashes still match peers that keep them.
 CREATE TABLE IF NOT EXISTS pruned (env_id TEXT PRIMARY KEY, day TEXT NOT NULL) WITHOUT ROWID;
@@ -573,6 +577,15 @@ impl Store {
     pub fn set_raw_ck(&self, env_id: &str, ck: Option<&str>) -> Result<()> {
         self.db.lock().unwrap().execute("UPDATE messages SET ck = ? WHERE env_id = ?", params![ck, env_id])?;
         Ok(())
+    }
+
+    /// (recipient, text) of every local notice in `thread`, oldest first.
+    #[cfg(test)]
+    pub fn notices(&self, thread: &str) -> Result<Vec<(String, String)>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT recipient, text FROM messages WHERE day = 'local' AND thread = ? ORDER BY id")?;
+        let rows = st.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     #[cfg(test)]
@@ -1619,6 +1632,39 @@ impl Store {
 
     /// A notice from this node to one of its agents: a local row (day "local") that is never offered to peers, shown
     /// as mail from "islandmail" to `to` only (private, audience `to_key`).
+    /// The audience items of `agent` that are new since the last call (`Node::check_audience`); items gone since are
+    /// forgotten, so one that comes back is new again. An agent with no baseline yet gets one, silently, when
+    /// `baseline` is true (else nothing is recorded and nothing is new).
+    pub fn audience_news(&self, agent: &str, items: &[String], baseline: bool) -> Result<Vec<String>> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let agent = norm(agent);
+        let since: Option<i64> = tx.query_row("SELECT since FROM audience_since WHERE agent = ?", [&agent], |r| r.get(0)).optional()?;
+        if since.is_none() && !baseline {
+            return Ok(vec![]);
+        }
+        let mut new = Vec::new();
+        for item in items {
+            if tx.execute("INSERT OR IGNORE INTO audience (agent, item) VALUES (?, ?)", params![agent, item])? > 0 {
+                new.push(item.clone());
+            }
+        }
+        tx.execute("DELETE FROM audience WHERE agent = ? AND item NOT IN (SELECT value FROM json_each(?))",
+                   params![agent, serde_json::to_string(items)?])?;
+        if since.is_none() {
+            tx.execute("INSERT INTO audience_since (agent, since) VALUES (?, ?)", params![agent, islandmail_core::now_millis()])?;
+            new.clear();
+        }
+        tx.commit()?;
+        Ok(new)
+    }
+
+    /// The local id of the latest room membership event stored (0: none).
+    pub fn last_event_id(&self) -> Result<i64> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE kind = 'event'", [], |r| r.get(0))?)
+    }
+
     pub fn insert_notice(&self, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str) -> Result<Option<Row>> {
         let db = self.db.lock().unwrap();
         let now = islandmail_core::now_millis();
