@@ -898,8 +898,8 @@ mod tests {
         // The same JSON on every node, slot ciphertexts included.
         let back: Envelope = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
         assert_eq!(back.signing_bytes(), e.signing_bytes());
-        // Slots: a power of two, each with a ciphertext of the same length; one recipient looks like two.
-        for (n, slots) in [(1, 2), (2, 2), (3, 4), (5, 8)] {
+        // Slots: a power of two, each with a ciphertext of the same length; one to four recipients look alike.
+        for (n, slots) in [(1, 4), (2, 4), (4, 4), (5, 8)] {
             let targets: Vec<Target> = (0..n).map(|_| id(&Seed::generate()).target()).collect();
             let e = hybrid_env(&w, &targets);
             assert_eq!(e.keys.len(), slots);

@@ -33,8 +33,10 @@ pub const WRAP_LEN: usize = 48;
 const V2_HYBRID_CONTEXT: &str = "islandmail v2 hybrid wrap";
 const V2_WRAP_CONTEXT: &str = "islandmail v2 key wrap";
 const V2_TAG_CONTEXT: &str = "islandmail v2 wrap tag";
-/// Fewest wrap slots an envelope carries (one recipient looks like two).
+/// Fewest wrap slots a reader accepts (what earlier builds wrote).
 pub const MIN_SLOTS: usize = 2;
+/// Fewest wrap slots this build writes: an audience of one to four keys (a DM, a reply, a small room) looks the same.
+pub const WRITE_SLOTS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wrapped {
@@ -126,7 +128,7 @@ pub fn identity_targets(keys: &[PublicKey]) -> Result<Vec<[u8; 32]>> {
 }
 
 pub fn slots_for(n: usize) -> usize {
-    n.max(MIN_SLOTS).next_power_of_two()
+    n.max(WRITE_SLOTS).next_power_of_two()
 }
 
 /// Encrypts `plain` (already padded by the caller) and wraps its key to each X25519 key in `targets`.
@@ -421,15 +423,16 @@ mod tests {
         let (a, b, c) = (Seed::generate(), Seed::generate(), Seed::generate());
         let targets = identity_targets(&[a.public(), b.public()]).unwrap();
         let s = seal(b"hello", b"hdr", &targets).unwrap();
-        assert_eq!(s.keys.len(), 2);
+        assert_eq!(s.keys.len(), 4);
         assert_eq!(open(&s.ciphertext, b"hdr", &s.epk, &s.keys, &a).unwrap().unwrap(), b"hello");
         assert_eq!(open(&s.ciphertext, b"hdr", &s.epk, &s.keys, &b).unwrap().unwrap(), b"hello");
         assert!(open(&s.ciphertext, b"hdr", &s.epk, &s.keys, &c).unwrap().is_none());
         assert!(open(&s.ciphertext, b"other", &s.epk, &s.keys, &a).is_err(), "changed AD fails");
-        // One recipient: two slots, the other random. Three: four. Tags differ per envelope for the same key.
+        // One to four recipients: four slots, the rest random. Five: eight. Tags differ per envelope for the same key.
         let one = seal(b"x", b"", &targets[..1]).unwrap();
-        assert_eq!(one.keys.len(), 2);
-        assert_eq!(seal(b"x", b"", &identity_targets(&[a.public(), b.public(), c.public()]).unwrap()).unwrap().keys.len(), 4);
+        assert_eq!(one.keys.len(), 4);
+        let five: Vec<Seed> = (0..5).map(|_| Seed::generate()).collect();
+        assert_eq!(seal(b"x", b"", &identity_targets(&five.iter().map(|s| s.public()).collect::<Vec<_>>()).unwrap()).unwrap().keys.len(), 8);
         let again = seal(b"x", b"", &targets[..1]).unwrap();
         assert!(one.keys.iter().all(|w| again.keys.iter().all(|v| v.tag != w.tag)));
         assert!(one.keys.windows(2).all(|w| w[0].tag <= w[1].tag));

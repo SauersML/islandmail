@@ -3342,6 +3342,7 @@ pub(crate) mod tests {
         let counted = || mac.rates.lock().unwrap().values().map(Vec::len).sum::<usize>();
         let before = counted();
         for _ in 0..200 {
+            mac.kem_missing.lock().unwrap().clear(); // the grace starts now each time: no wall clock in the test
             let e = match mac.post(&bob, &mixed) { Err(e) => e, Ok(_) => panic!("sealed v1 before the key had time to sync") };
             assert!(e.status == 503 && e.message.starts_with(NO_KEM) && e.message.contains("node pod yet"), "{}", e.message);
         }
