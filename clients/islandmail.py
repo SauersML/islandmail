@@ -326,7 +326,7 @@ def _load_identity(name, create=True):
         raise Fail("no identity named %s in %s" % (name, folder))
     name = name or default_name()
     try:
-        ident = new_identity(name)
+        ident = new_identity(name, network=node_info().get("network"))
     except FileExistsError:
         return _read_identity(name)  # Another first command published the complete key.
     sys.stderr.write("islandmail: new key for %s in %s\n" % (ident["name"], ident_path(ident["name"])))
@@ -342,11 +342,14 @@ def _load_identity(name, create=True):
     return ident
 
 
-def new_identity(name, path=None):
+def new_identity(name, path=None, network=None):
     # The sub is always agent:NAME, the id nodes certify the name under (a held file with another sub is refused).
+    # NETWORK: the one network this key is for; nodes of other networks do not use it.
     name = safe_name(name)
     seed = os.urandom(32)
     ident = {"name": name, "sub": "agent:" + name, "id": "ed25519:" + b64u(ed25519_public(seed)), "seed": seed.hex()}
+    if network:
+        ident["networks"] = [network]
     write_private(path or ident_path(name), json.dumps(ident, indent=1), create=True)
     return ident
 
@@ -1080,11 +1083,18 @@ def cmd_join(a):
     if "n0" in out["relay"]["invite"] and "n0" not in out["relay"]["node"]:
         notes.append("relay: the inviter also uses iroh's public relays; if this host cannot reach it directly, add "
                      "\"relay\": [\"n0\"] to %s and restart the node" % config)
-    # Each invited name gets its key now, so the inviter's node learns them as soon as the nodes sync.
+    # Each invited name gets its key now, so the inviter's node learns them as soon as the nodes sync. A key is for
+    # one network: an identity of the same name made for another network is not reused unless asked.
     idents = []
+    network = node_info().get("network")
     for name in out["names"]:
         try:
-            ident = _read_identity(name) if os.path.exists(ident_path(name)) else new_identity(name)
+            if os.path.exists(ident_path(name)):
+                ident = _read_identity(name)
+                if not identity_for_network(ident, network, a.reuse_identity, notes):
+                    continue
+            else:
+                ident = new_identity(name, network=network)
             certify(ident)
             idents.append(ident)
         except Fail as e:
@@ -1114,6 +1124,25 @@ def cmd_join(a):
                 time.sleep(1)
     join_notify(a, ident)
     print("next: %sislandmail.py send --to %s \"hello\"" % (url, who))
+
+
+def identity_for_network(ident, network, reuse, notes):
+    # Whether IDENT may be used on NETWORK: made for it, from before per-network identities (no "networks"), or
+    # REUSE (join --reuse-identity), which adds NETWORK to the file. Otherwise a note says what to do.
+    nets = ident.get("networks")
+    if nets is None or not network or network in nets:
+        return True
+    if not reuse:
+        notes.append("%s's key is for another network (%s), so this one does not use it: the same key on two networks "
+                     "lets anyone who sees both link them. For a fresh %s here, join with another ISLANDMAIL_DIR (and "
+                     "--config); to use this key here as well, join again with --reuse-identity"
+                     % (ident["name"], ", ".join(nets), ident["name"]))
+        return False
+    ident["networks"] = list(nets) + [network]
+    write_private(ident_path(ident["name"]), json.dumps(ident, indent=1))
+    notes.append("%s now uses the same key on %d networks (--reuse-identity): anyone who sees both can link them"
+                 % (ident["name"], len(ident["networks"])))
+    return True
 
 
 def cmd_accept(a):
@@ -2530,6 +2559,8 @@ def main():
     p.add_argument("--listen", metavar="HOST:PORT", help="first join: a UDP address peers can dial directly")
     p.add_argument("--wait", type=int, default=60, help="seconds to reach the inviting node before printing a reply instead")
     p.add_argument("--no-notify", action="store_true", help="do not set up Claude Code notifications (on by default)")
+    p.add_argument("--reuse-identity", action="store_true",
+                   help="use an identity made for another network here too (links you across them; default: refuse)")
     p.set_defaults(fn=cmd_join)
     p = sub.add_parser("invite", help="an invite for exact agent names (and optionally a room); best bound to their node key. "
                                       "invite list: the open ones; invite revoke NAME: close them")

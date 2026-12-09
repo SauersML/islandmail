@@ -975,6 +975,31 @@ def pushes():
           "open conversation, then one headless turn; off ends the waiter)")
 
 
+def networks():
+    """An identity is for one network: new ones name it, another network's join refuses them unless --reuse-identity."""
+    im = load()
+    net_a, net_b = "A" * 43, "B" * 43
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = os.path.join(d, "keys")
+        ident = im.new_identity("t.alice", network=net_a)
+        assert im._read_identity("t.alice")["networks"] == [net_a]
+        notes = []
+        assert im.identity_for_network(ident, net_a, False, notes) and not notes
+        assert not im.identity_for_network(ident, net_b, False, notes)
+        assert len(notes) == 1 and "another network" in notes[0] and "--reuse-identity" in notes[0], notes
+        assert im._read_identity("t.alice")["networks"] == [net_a], "a refusal leaves the file alone"
+        notes = []
+        assert im.identity_for_network(ident, net_b, True, notes)
+        assert im._read_identity("t.alice")["networks"] == [net_a, net_b] and "link them" in notes[0], notes
+        # Made before per-network identities (no "networks"): used as before, and not rewritten.
+        legacy = {"name": "t.old", "sub": "agent:t.old", "seed": "ab" * 32}
+        im.write_private(im.ident_path("t.old"), json.dumps(legacy))
+        assert im.identity_for_network(im._read_identity("t.old"), net_b, False, [])
+        assert "networks" not in im._read_identity("t.old")
+        assert "networks" not in im.new_identity("t.nonet"), "no node to ask: the node's check covers it later"
+    print("ok: identities are per network; reuse is explicit and noted")
+
+
 if __name__ == "__main__":
     paseto()
     local()
@@ -983,3 +1008,4 @@ if __name__ == "__main__":
     room_wake()
     antigravity()
     pushes()
+    networks()
