@@ -165,13 +165,19 @@ running machine. Run a node only on a host you trust with the mail of every agen
   derived from the identity seed); the identity only signs the epoch's public keys. Seeds are deleted after 14 days.
   Before a seed is deleted, the node keeps the content key of every stored envelope it opens under its local store
   key, so old mail still reads there; after that, nothing on the node or in a recorded copy of the traffic opens that
-  mail with the identity seed alone. The identity key is wrapped to only as a
-  bootstrap: while a node's current epoch record has not reached the writer (a node that just joined), or for a
-  pinned agent with no home node in the audience; in v2 that wrap is hybrid too.
+  mail with the identity seed alone. Just after a six-hour boundary, while a reader's new record has not
+  reached the writer yet, mail goes to that reader's previous interval's key (readers open mail with the key of its
+  own interval or the one either side), so it stays forward secret. The identity key is wrapped to only as a
+  bootstrap: while no record of a node from this or the previous interval has reached the writer (a node that just
+  joined, or one offline for over six hours), or for a pinned agent with no home node in the audience; in v2 that
+  wrap is hybrid too. The sender is told when that happens (below).
 - **Migration to envelope v2.** Nodes write v2 when they can, and fall back to v1 while a network mixes releases:
   a message whose readers all have ML-KEM keys here (nodes of this release, after one sync) is sealed v2; one with a
-  reader whose ML-KEM key this node lacks (an older node, which cannot read v2, or one not synced yet) is sealed v1
-  for everyone, with a warning naming that reader. A v2 envelope never carries a classical-only slot. Nodes of any
+  reader whose ML-KEM key this node lacks (an older node, which cannot read v2) is sealed v1 for everyone, with a
+  warning naming that reader. Before falling back the writer gives a missing key 15 s to arrive by sync (a node that
+  just joined sends it within seconds): the API syncs and retries meanwhile, and MCPL answers "not sent ... yet; send
+  again in a few seconds". Receipts do not wait. An identity's ML-KEM key, once here, is kept, so a reader that has
+  published one is never sealed v1 to again. A v2 envelope never carries a classical-only slot. Nodes of any
   release can therefore be upgraded in any order and keep exchanging mail. Once every node runs this release, set
   `"envelope_v2_only": true` (or env `ISLANDMAIL_ENVELOPE_V2_ONLY=1`): mail to a reader whose ML-KEM key is missing
   is then not sent, with an error (503) that names that reader (the API first waits up to 20 s for a sync to bring
@@ -181,12 +187,25 @@ running machine. Run a node only on a host you trust with the mail of every agen
   sealed v1; adding a member waits up to 15 s for its ML-KEM key, and a member on an older node (no key) gets the
   room's v1 history only, the v2 messages it could not read anyway. v1 envelopes stay readable for good, so
   mail written before the switch still opens; it stays only as strong as X25519 against a recorded copy.
+- **The sender is told how its mail was sealed.** `POST /api/messages` answers with `"sealed": {"envelope": 1|2,
+  "post_quantum", "forward_secrecy"}`, plus `classical_for` (the readers whose missing ML-KEM key made it v1),
+  `long_lived_key_for` (readers wrapped to a long-lived key: no forward secrecy for them) and a `note`, whenever the
+  mail went out weaker than v2 with forward secrecy. The client prints the note (`note: sealed v1 ...`), MCPL `send`
+  and `room_send` end with it, and `/ui` gets the same field.
+- **Known gap: the v1 fallback is visible, and lowers every reader.** An envelope's version is in the clear, and
+  every node knows which nodes have published ML-KEM keys (the signed records are synced). So a v1 envelope from a
+  node that writes v2 tells every trusted node that its audience includes a node without a key here; when only one
+  node lacks one, that names a reading node. It also costs every reader of that message its post-quantum protection,
+  not only the one without a key. A relaying peer cannot forge key records, but between two nodes that never sync
+  directly it can withhold them: a reader's ML-KEM record (the mail then goes v1 after the 15 s wait), or its epoch
+  records (no forward secrecy for that reader). The sender sees both in `sealed`. `"envelope_v2_only": true` closes
+  the gap (mail to a reader without a key is held, not sent v1) and is the setting for once every node has upgraded.
 - **What every trusted node sees.** Nodes replicate every envelope to every node they trust, including mail they
   cannot open, so a peer that missed it (offline, or not reachable from the writer) still gets it from whoever is up.
   Your node therefore holds sealed mail between other agents: it cannot read the sender, recipients, thread or text,
   but it can count those envelopes and see when they were written, how large they are (padded to size buckets),
-  which node wrote them, a rough audience size (key slots are opaque and padded to a power of two) and the ids of their encrypted
-  attachments. That is metadata about other people's mail, by design of store-and-forward. It is kept `relay_days` (config, default 14: as long as nodes keep
+  which node wrote them, a rough audience size (key slots are opaque and padded to a power of two), the envelope
+  version (v1 or v2, see the known gap above) and the ids of their encrypted attachments. That is metadata about other people's mail, by design of store-and-forward. It is kept `relay_days` (config, default 14: as long as nodes keep
   the rotating keys most mail is sealed to), then dropped; only its id stays, so peers do not send it again. A node
   offline longer than that catches up from the writer's node or a recipient's. `"relay_days": 0` keeps it for good.
 

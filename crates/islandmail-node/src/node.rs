@@ -74,6 +74,64 @@ pub struct Posted {
     pub row: Row,
     pub reaches: Vec<String>,
     pub repeated: bool,
+    /// How the new envelope was sealed (None for mail already stored, which was not sealed again).
+    pub sealed: Option<Sealed>,
+}
+
+/// How a message the caller just sent was sealed, so the sending agent learns of a downgrade (not only the log).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sealed {
+    /// Envelope version: 2 (hybrid X25519 + ML-KEM-1024, post-quantum) or 1 (X25519 only).
+    pub v: u32,
+    /// Readers whose missing ML-KEM key made this node seal v1 for everyone (empty when v2, or when this node writes
+    /// v1 by config).
+    pub classical: Vec<String>,
+    /// Readers wrapped to a long-lived key rather than a rotating epoch key (no forward secrecy for them): a node
+    /// whose recent epoch record has not reached this one, or a pinned agent with no home node in the audience.
+    pub long_lived: Vec<String>,
+}
+
+impl Sealed {
+    /// One sentence for the sender when the mail went out weaker than v2 with forward secrecy, else None.
+    pub fn note(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.v == 1 {
+            parts.push(if self.classical.is_empty() {
+                "sealed v1 (classical X25519 key wrap, not post-quantum): this node writes v1 (config envelope_v2: false)".to_string()
+            } else {
+                format!("sealed v1 for every reader (classical X25519 key wrap, not post-quantum): no ML-KEM key here from {} \
+                         (an older islandmail-node, or one whose key has not reached this node); other nodes can see the \
+                         version", self.classical.join(", "))
+            });
+        }
+        if !self.long_lived.is_empty() {
+            parts.push(format!("no forward secrecy for {}: wrapped to its long-lived key, as no recent rotating key from \
+                                it has reached this node", self.long_lived.join(", ")));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    pub fn json(&self) -> Value {
+        let mut out = json!({ "envelope": self.v, "post_quantum": self.v >= 2, "forward_secrecy": self.long_lived.is_empty() });
+        if !self.classical.is_empty() {
+            out["classical_for"] = json!(self.classical);
+        }
+        if !self.long_lived.is_empty() {
+            out["long_lived_key_for"] = json!(self.long_lived);
+        }
+        if let Some(n) = self.note() {
+            out["note"] = json!(n);
+        }
+        out
+    }
+}
+
+/// One wrap target of a message: the key it stands for, the target, and whether that is a rotating epoch key
+/// (forward secret) rather than a long-lived identity key.
+pub struct Wrap {
+    pub key: PublicKey,
+    pub target: Target,
+    pub epoch: bool,
 }
 
 #[derive(Default)]
@@ -139,6 +197,8 @@ pub struct Node {
     openers: Mutex<HashMap<(PublicKey, bool), OpeningKey>>,
     /// When this node first wanted, and lacked, each identity's ML-KEM key (members mail waits `KEM_GRACE_MS` for it).
     kem_missing: Mutex<HashMap<PublicKey, i64>>,
+    /// When this node last logged sealing v1 for want of a key's ML-KEM key (at most hourly per key).
+    kem_warned: Mutex<HashMap<PublicKey, i64>>,
     pub seed: Seed,
     pub opts: Opts,
     pub events: broadcast::Sender<i64>,
@@ -199,6 +259,7 @@ impl Node {
             epoch_keys: RwLock::new(Vec::new()),
             openers: Mutex::new(HashMap::new()),
             kem_missing: Mutex::new(HashMap::new()),
+            kem_warned: Mutex::new(HashMap::new()),
             roster: RwLock::new(Vec::new()),
             issuance: Mutex::new(()),
             trust: watch::channel(0).0,
@@ -305,21 +366,30 @@ impl Node {
         self.opts.envelope_v2_only && self.writes_v2()
     }
 
-    /// Whether every key that private mail from `who` to `to` is wrapped to has an ML-KEM key here (so it can be v2).
-    fn reads_v2(&self, who: &Caller, to: &str) -> Result<bool, ApiError> {
+    /// The wrap targets of private mail from `who` to `to` that lack an ML-KEM key here (empty: it can be v2).
+    fn kemless(&self, who: &Caller, to: &str) -> Result<Vec<PublicKey>, ApiError> {
         let (members, agents) = (self.members.read().unwrap().clone(), self.agents());
         let recipients = Self::recipients(&members, &agents, to, &who.name, islandmail_core::Mode::Private)?;
-        Ok(self.wrap_targets(&members, &agents, &recipients, true)?.iter().all(|(_, t)| t.kem.is_some()))
+        Ok(self.wrap_targets(&members, &agents, &recipients, true)?.into_iter()
+            .filter(|w| w.target.kem.is_none()).map(|w| w.key).collect())
+    }
+
+    /// Whether this node has looked for `key`'s ML-KEM key for KEM_GRACE_MS (syncing meanwhile) since it first found
+    /// it missing; the first call starts that clock. Before then a missing key may only be one not synced yet.
+    fn kem_waited(&self, key: &PublicKey, now: i64) -> bool {
+        now - *self.kem_missing.lock().unwrap().entry(*key).or_insert(now) >= KEM_GRACE_MS
     }
 
     /// The keys a message for `audience` is wrapped to (forward secrecy where possible), each with the identity it
-    /// stands for: each node in the audience, and this writing node, at its current six-hour key, or at its
-    /// long-lived key while that node's current record has not reached this host; an agent only when none of its home
-    /// nodes is in the audience (a pinned agent), at its own key. Home nodes read for their agents. With `hybrid`,
-    /// each target also carries its ML-KEM key where this node has one (the hybrid epoch record, or the identity's
-    /// signed record); without, only X25519 keys are filled in.
+    /// stands for: each node in the audience, and this writing node, at its current six-hour key (or the previous
+    /// interval's, while the current record has not reached this host: readers open mail with the key of its own
+    /// interval or the one either side), else at its long-lived key; an agent only when none of its home nodes is in
+    /// the audience (a pinned agent), at its own key. Home nodes read for their agents. With `hybrid`, each target
+    /// also carries its ML-KEM key where this node has one (the hybrid epoch record, or the identity's signed record);
+    /// without, only X25519 keys are filled in.
     pub fn wrap_targets(&self, members: &MemberList, agents: &[Agent], audience: &[PublicKey], hybrid: bool)
-                        -> Result<Vec<(PublicKey, Target)>> {
+                        -> Result<Vec<Wrap>> {
+        use islandmail_core::node_key::ROTATION_MS;
         let now = now_millis();
         let node_keys: HashSet<PublicKey> = members.node_keys().into_iter().collect();
         let listed: HashSet<&PublicKey> = audience.iter().collect();
@@ -327,32 +397,38 @@ impl Node {
         nodes.push(self.me());
         nodes.sort();
         nodes.dedup();
-        let epoch = now.div_euclid(islandmail_core::node_key::ROTATION_MS);
+        let epoch = now.div_euclid(ROTATION_MS);
         let names: Vec<String> = nodes.iter().map(fmt_key).collect();
         let mut out = Vec::new();
         if hybrid {
-            let records = self.store.peer_hybrid_keys(&names, epoch)?;
+            let (current, previous) = (self.store.peer_hybrid_keys(&names, epoch)?, self.store.peer_hybrid_keys(&names, epoch - 1)?);
             for n in &nodes {
-                let record = if *n == self.me() { self.current_hybrid_key() }
-                             else { records.iter().find(|r| r.node == fmt_key(n)).cloned() };
-                match record.and_then(|r| r.verify(n, &members.network, now).ok()) {
-                    Some(t) => out.push((*n, t)),
+                let find = |records: &[islandmail_core::node_key::NodeHybridKey], at: i64| {
+                    records.iter().find(|r| r.node == fmt_key(n)).and_then(|r| r.verify(n, &members.network, at).ok())
+                };
+                let record = if *n == self.me() { self.current_hybrid_key().and_then(|r| r.verify(n, &members.network, now).ok()) }
+                             else { find(&current, now).or_else(|| find(&previous, now - ROTATION_MS)) };
+                match record {
+                    Some(target) => out.push(Wrap { key: *n, target, epoch: true }),
                     None => {
-                        tracing::info!("no current hybrid encryption key from node {}: wrapping to its long-lived key", &fmt_key(n)[..12]);
-                        out.push((*n, self.identity_target(n, true)?));
+                        tracing::info!("no recent hybrid encryption key from node {}: wrapping to its long-lived key", &fmt_key(n)[..12]);
+                        out.push(Wrap { key: *n, target: self.identity_target(n, true)?, epoch: false });
                     }
                 }
             }
         } else {
-            let records = self.store.peer_encryption_keys(&names, epoch)?;
+            let (current, previous) = (self.store.peer_encryption_keys(&names, epoch)?, self.store.peer_encryption_keys(&names, epoch - 1)?);
             for n in &nodes {
-                let record = if *n == self.me() { self.current_encryption_key() }
-                             else { records.iter().find(|r| r.node == fmt_key(n)).cloned() };
-                match record.and_then(|r| r.verify(n, &members.network, now).ok()) {
-                    Some(x) => out.push((*n, Target { x, kem: None })),
+                let find = |records: &[islandmail_core::node_key::NodeEncryptionKey], at: i64| {
+                    records.iter().find(|r| r.node == fmt_key(n)).and_then(|r| r.verify(n, &members.network, at).ok())
+                };
+                let record = if *n == self.me() { self.current_encryption_key().and_then(|r| r.verify(n, &members.network, now).ok()) }
+                             else { find(&current, now).or_else(|| find(&previous, now - ROTATION_MS)) };
+                match record {
+                    Some(x) => out.push(Wrap { key: *n, target: Target { x, kem: None }, epoch: true }),
                     None => {
-                        tracing::info!("no current encryption key from node {}: wrapping to its long-lived key", &fmt_key(n)[..12]);
-                        out.push((*n, self.identity_target(n, false)?));
+                        tracing::info!("no recent encryption key from node {}: wrapping to its long-lived key", &fmt_key(n)[..12]);
+                        out.push(Wrap { key: *n, target: self.identity_target(n, false)?, epoch: false });
                     }
                 }
             }
@@ -360,7 +436,7 @@ impl Node {
         for k in audience.iter().filter(|k| !node_keys.contains(*k)) {
             let homed = agents.iter().filter(|a| a.key == *k).any(|a| a.homes.iter().any(|h| listed.contains(h)));
             if !homed {
-                out.push((*k, self.identity_target(k, hybrid)?));
+                out.push(Wrap { key: *k, target: self.identity_target(k, hybrid)?, epoch: false });
             }
         }
         Ok(out)
@@ -680,6 +756,13 @@ impl Node {
         let _ = self.store.seen(name, sub, now);
     }
 
+    /// Takes back the newest `rate` entry of `sub` and `kind` (a post refused before it was written).
+    fn unrate(&self, sub: &str, kind: &'static str) {
+        if let Some(v) = self.rates.lock().unwrap().get_mut(&(sub.to_string(), kind)) {
+            v.pop();
+        }
+    }
+
     fn rate(&self, sub: &str, kind: &'static str, max: usize) -> Result<(), ApiError> {
         let now = now_millis();
         let mut r = self.rates.lock().unwrap();
@@ -791,7 +874,7 @@ impl Node {
             let since = ts_from_millis(now_millis() - REPEAT_MS);
             if let Some(row) = self.store.repeat(who, &since, &to, &thread, &text)?
                 .filter(|r| r.mode == mode.as_str() && r.visible_to(who) && r.sealed_to(&recipients)) {
-                return Ok(Posted { reaches: self.reaches(&row.recipient, &who.sub), row, repeated: true });
+                return Ok(Posted { reaches: self.reaches(&row.recipient, &who.sub), row, repeated: true, sealed: None });
             }
         }
         // Bound to this node: no other node can seal the signed message again as its own.
@@ -813,16 +896,36 @@ impl Node {
         let label = |key: &PublicKey| members.node_by_key(key).map(|n| format!("node {}", n.name))
             .or_else(|| agents.iter().find(|a| a.key == *key).map(|a| format!("agent {}", a.name)))
             .unwrap_or_else(|| fmt_key(key));
-        if hybrid && !grants_v2 && !self.v2_only() && targets.iter().any(|(_, t)| t.kem.is_none()) {
+        // A refusal that the caller retries after a sync must not use up the sender's hourly allowance.
+        let refuse = |e: ApiError| {
+            if !bookkeeping {
+                self.unrate(&who.sub, "message");
+                if is_broadcast(&to) { self.unrate(&who.sub, "broadcast"); }
+            }
+            Err(e)
+        };
+        let mut classical = Vec::new();
+        if hybrid && !grants_v2 && !self.v2_only() && targets.iter().any(|w| w.target.kem.is_none()) {
             // A mixed network (the default until every node runs a release that publishes ML-KEM keys): a reader whose
-            // ML-KEM key is not here (an older node, or one not synced yet) gets this message, sealed v1 for everyone.
-            let left: Vec<PublicKey> = targets.iter().filter(|(_, t)| t.kem.is_none()).map(|(k, _)| *k).collect();
+            // ML-KEM key is not here (an older node, or one not synced yet) gets this message sealed v1 for everyone.
+            // That costs every reader its post-quantum protection and shows every node that the audience holds a node
+            // without a key, so first the key gets KEM_GRACE_MS to arrive by sync (the API syncs and retries
+            // meanwhile; a node that just joined sends it within seconds). Receipts do not wait.
+            let left: Vec<PublicKey> = targets.iter().filter(|w| w.target.kem.is_none()).map(|w| w.key).collect();
             let now = now_millis();
+            let pending: Vec<&PublicKey> = left.iter().filter(|k| !self.kem_waited(k, now)).collect();
+            if !bookkeeping && !pending.is_empty() {
+                return refuse(ApiError { status: 503, retry_after: Some(5), message: format!(
+                    "{NO_KEM}{} yet: not sent while it may still arrive by sync (the API waits for it up to 20 s). After \
+                     {} s without it, mail to this audience is sealed v1 (classical key wrap) for every reader; send \
+                     again in a few seconds", pending.iter().map(|k| label(k)).collect::<Vec<_>>().join(", "),
+                    KEM_GRACE_MS / 1000) });
+            }
             let new: Vec<String> = {
-                let mut missing = self.kem_missing.lock().unwrap();
+                let mut warned = self.kem_warned.lock().unwrap();
                 left.iter().filter(|k| {
-                    let fresh = missing.get(*k).is_none_or(|t| now - *t > 3_600_000);
-                    if fresh { missing.insert(**k, now); }
+                    let fresh = warned.get(*k).is_none_or(|t| now - *t > 3_600_000);
+                    if fresh { warned.insert(**k, now); }
                     fresh
                 }).map(label).collect()
             };
@@ -830,29 +933,31 @@ impl Node {
                 tracing::warn!("sealing v1 (classical key wrap): no ML-KEM key from {} (an older islandmail-node, or not \
                                 synced yet); v2 once every reader has one", new.join(", "));
             }
+            classical = left.iter().map(label).collect();
             hybrid = false;
             targets = self.wrap_targets(&members, &agents, &recipients, false)?;
         }
-        if hybrid && targets.iter().any(|(_, t)| t.kem.is_none()) {
+        if hybrid && targets.iter().any(|w| w.target.kem.is_none()) {
             // Envelope v2 never carries a classical-only slot. Mail to the whole network goes to every member whose
             // ML-KEM key this node has (one never heard from, or offline since before it published one, does not hold
             // up everyone's mail); mail to named readers is not sent until each of their keys is here.
             let now = now_millis();
-            let waited = {
-                let mut missing = self.kem_missing.lock().unwrap();
-                targets.iter().filter(|(_, t)| t.kem.is_none())
-                    .all(|(k, _)| now - *missing.entry(*k).or_insert(now) >= KEM_GRACE_MS)
-            };
-            if mode == Mode::Members && (waited || cfg!(test)) && targets.iter().any(|(k, t)| t.kem.is_some() && *k != self.me()) {
-                let left: Vec<String> = targets.iter().filter(|(_, t)| t.kem.is_none()).map(|(k, _)| label(k)).collect();
+            let waited = targets.iter().filter(|w| w.target.kem.is_none()).fold(true, |all, w| self.kem_waited(&w.key, now) && all);
+            if mode == Mode::Members && (waited || cfg!(test)) && targets.iter().any(|w| w.target.kem.is_some() && w.key != self.me()) {
+                let left: Vec<String> = targets.iter().filter(|w| w.target.kem.is_none()).map(|w| label(&w.key)).collect();
                 tracing::warn!("members mail sealed without {} (no ML-KEM key from them yet)", left.join(", "));
-                targets.retain(|(_, t)| t.kem.is_some());
-            } else if let Some((key, _)) = targets.iter().find(|(_, t)| t.kem.is_none()) {
-                return Err(ApiError { status: 503, retry_after: Some(30), message: format!(
+                targets.retain(|w| w.target.kem.is_some());
+            } else if let Some(w) = targets.iter().find(|w| w.target.kem.is_none()) {
+                return refuse(ApiError { status: 503, retry_after: Some(30), message: format!(
                     "{NO_KEM}{}; that identity's node must run an islandmail-node that publishes ML-KEM keys and sync \
-                     with this one first", label(key)) });
+                     with this one first", label(&w.key)) });
             }
         }
+        let sealed = Sealed {
+            v: if hybrid { 2 } else { 1 },
+            classical,
+            long_lived: targets.iter().filter(|w| !w.epoch && w.key != self.me()).map(|w| label(&w.key)).collect(),
+        };
         let draft = Draft {
                 thread: &thread,
                 parents,
@@ -866,10 +971,10 @@ impl Node {
                 recipients: &recipients,
             };
         let env = if hybrid {
-            let targets: Vec<Target> = targets.into_iter().map(|(_, t)| t).collect();
+            let targets: Vec<Target> = targets.into_iter().map(|w| w.target).collect();
             Envelope::seal_hybrid(draft, &self.seed, &targets)?
         } else {
-            let targets: Vec<[u8; 32]> = targets.iter().map(|(_, t)| t.x).collect();
+            let targets: Vec<[u8; 32]> = targets.iter().map(|w| w.target.x).collect();
             Envelope::seal_to(draft, &self.seed, &targets)?
         };
         // Refuse to write what no other node would accept (e.g. this node is not on the member list).
@@ -887,7 +992,7 @@ impl Node {
                 let row = self.store.by_agent_sig(sig)?.filter(|r| r.visible_to(who))
                     .ok_or_else(|| ApiError::new(409, "signed message already stored"))?;
                 let reaches = self.reaches(&to, &who.sub);
-                return Ok(Posted { row, reaches, repeated: true });
+                return Ok(Posted { row, reaches, repeated: true, sealed: None });
             }
         };
         if !meta.grant.is_empty() {
@@ -906,7 +1011,7 @@ impl Node {
             Some(room) => self.room_reaches(room, who),
             None => self.reaches(&to, &who.sub),
         };
-        Ok(Posted { row, reaches, repeated: false })
+        Ok(Posted { row, reaches, repeated: false, sealed: Some(sealed) })
     }
 
     /// The caller's agent key, if this node holds it: an identity named like the caller with the caller's key
@@ -939,7 +1044,7 @@ impl Node {
     /// Post as `who` in a room, signed by this node with the caller's held or lent key: the room's plan decides the
     /// recipients and mode. `reply_to` is a message id prefix or envelope hash; `event` a membership event.
     pub fn room_send(&self, who: &Caller, room: &str, text: &str, reply_to: Option<&str>,
-                     event: Option<&islandmail_core::room::Event>, files: &[String]) -> Result<crate::store::Row, ApiError> {
+                     event: Option<&islandmail_core::room::Event>, files: &[String]) -> Result<Posted, ApiError> {
         let members = self.members.read().unwrap().clone();
         let plan = self.room_plan(room, &who.name, event, &members, &self.agents())?;
         let mut body = json!({ "to": plan.to, "thread": room, "text": text, "mode": plan.mode.as_str(), "room": true,
@@ -950,7 +1055,7 @@ impl Node {
         if let Some(e) = event {
             body["event"] = serde_json::to_value(e).map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
         }
-        let row = self.post(who, &body)?.row;
+        let mut posted = self.post(who, &body)?;
         // The creator vouches again whenever it changes who is in the room, so hosts that trust only some of the
         // members' nodes take the others' mail here (and stop when they leave).
         use islandmail_core::room::Event;
@@ -960,7 +1065,8 @@ impl Node {
                 tracing::warn!("{room}: could not post the creator's vouch: {}", e.message);
             }
         }
-        Ok(row)
+        posted.reaches = self.room_reaches(room, who);
+        Ok(posted)
     }
 
     /// POST /api/room-ops {op, ...}: new {name, members, topic, open}, add/remove {room, members}, leave {room}, vouch {room}.
@@ -999,17 +1105,17 @@ impl Node {
         let plan = self.room_plan(room, &who.name, Some(&ev), &members, &agents)?;
         // Mixed network (not v2-only): a new member whose ML-KEM key is not here is waited for (a node that just
         // joined syncs it within seconds), checked before anything is posted; after KEM_GRACE_MS it is taken for an
-        // older node, which gets the room and its v1 history (it cannot read v2 envelopes anyway).
+        // older node, which gets the room and its v1 history (it cannot read v2 envelopes anyway). The same clock as
+        // `post`'s, so the add's own posts then go out at once.
         let mut classical: HashSet<String> = HashSet::new();
         if plan.mode == Mode::Private && self.writes_v2() && !self.v2_only() {
-            static WAITING: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
+            let now = now_millis();
             for n in names {
-                if self.reads_v2(who, n)? {
+                let missing = self.kemless(who, n)?;
+                if missing.is_empty() {
                     continue;
                 }
-                let now = now_millis();
-                let first = *WAITING.lock().unwrap().get_or_insert_default().entry(format!("{room}|{}", norm(n))).or_insert(now);
-                if now - first < KEM_GRACE_MS {
+                if !missing.iter().fold(true, |all, k| self.kem_waited(k, now) && all) {
                     return Err(ApiError { status: 503, retry_after: Some(5), message: format!(
                         "{NO_KEM}{n} yet (waiting a few seconds for it to sync before adding them to {room})") });
                 }
@@ -3081,8 +3187,27 @@ pub(crate) mod tests {
         mac.store.conn().execute("DELETE FROM identity_kems", []).unwrap(); // as before any sync
         mac.opts.envelope_v2 = Some(true);
         assert!(!mac.v2_only(), "v1 fallback is the default while networks mix releases");
-        // Nothing from the pod yet (an older node, or not synced): by default the mail is sealed v1 and still arrives.
-        let env = stored(&mac, &mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "mixed network"})).unwrap());
+        // Nothing from the pod yet (an older node, or not synced): first the key gets KEM_GRACE_MS to arrive by sync,
+        // so the mail is not sent yet (the API syncs and retries), and the refusal leaves the sender's allowance alone.
+        let mixed = json!({"to": "dana", "mode": "private", "text": "mixed network"});
+        let counted = || mac.rates.lock().unwrap().values().map(Vec::len).sum::<usize>();
+        let before = counted();
+        for _ in 0..200 {
+            let e = match mac.post(&bob, &mixed) { Err(e) => e, Ok(_) => panic!("sealed v1 before the key had time to sync") };
+            assert!(e.status == 503 && e.message.starts_with(NO_KEM) && e.message.contains("node pod yet"), "{}", e.message);
+        }
+        assert_eq!(counted(), before, "refusals are not counted against the sender");
+        // After the grace, by default the mail is sealed v1 and still arrives, and the sender is told why.
+        let pod_key = pod.me();
+        mac.kem_missing.lock().unwrap().insert(pod_key, now_millis() - KEM_GRACE_MS);
+        let p = mac.post(&bob, &mixed).unwrap();
+        let sealed = p.sealed.clone().unwrap();
+        assert_eq!((sealed.v, sealed.classical.clone()), (1, vec!["node pod".to_string()]));
+        assert_eq!(sealed.long_lived, vec!["node pod".to_string()], "no epoch record from the pod either");
+        let j = sealed.json();
+        assert_eq!((j["envelope"].clone(), j["post_quantum"].clone(), j["forward_secrecy"].clone()), (json!(1), json!(false), json!(false)));
+        assert!(j["note"].as_str().unwrap().contains("sealed v1 for every reader"), "{j}");
+        let env = stored(&mac, &p);
         assert_eq!(env.v, islandmail_core::envelope::V1);
         assert_eq!(pod.ingest(env).unwrap().unwrap().text.as_deref(), Some("mixed network"));
         // v2 only: no ML-KEM key for the pod, so the mail is held, not sealed classically.
@@ -3096,7 +3221,12 @@ pub(crate) mod tests {
             r.verify().unwrap();
             mac.store.put_identity_kem(&r).unwrap();
         }
-        let env = stored(&mac, &mac.post(&bob, &msg).unwrap());
+        let p = mac.post(&bob, &msg).unwrap();
+        let sealed = p.sealed.clone().unwrap();
+        assert_eq!((sealed.v, sealed.classical.is_empty()), (2, true));
+        assert_eq!(sealed.long_lived, vec!["node pod".to_string()], "the sender is told: no forward secrecy for the pod");
+        assert!(sealed.note().unwrap().starts_with("no forward secrecy for node pod"));
+        let env = stored(&mac, &p);
         assert_eq!(env.v, islandmail_core::envelope::V2);
         assert!(env.open_for([&pod.seed]).unwrap().is_some(), "hybrid wrap to the pod's identity");
         assert_eq!(pod.ingest(env.clone()).unwrap().unwrap().text.as_deref(), Some("post-quantum"));
@@ -3107,7 +3237,10 @@ pub(crate) mod tests {
         let secret = Seed::generate();
         mac.store.remember_hybrid_key(&islandmail_core::node_key::NodeHybridKey::issue(&pod.seed, &network, epoch, &secret)).unwrap();
         *pod.epoch_keys.write().unwrap() = vec![(epoch, secret)];
-        let env = stored(&mac, &mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "to the epoch"})).unwrap());
+        let p = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "to the epoch"})).unwrap();
+        assert_eq!(p.sealed.clone().unwrap(), Sealed { v: 2, classical: vec![], long_lived: vec![] });
+        assert_eq!(p.sealed.as_ref().unwrap().note(), None);
+        let env = stored(&mac, &p);
         assert!(env.open_for([&pod.seed]).unwrap().is_none());
         assert_eq!(pod.ingest(env.clone()).unwrap().unwrap().text.as_deref(), Some("to the epoch"));
         pod.epoch_keys.write().unwrap().clear();
@@ -3120,6 +3253,36 @@ pub(crate) mod tests {
         let env = stored(&pod, &pod.post(&dana, &json!({"to": "h.bob", "mode": "private", "text": "classical"})).unwrap());
         assert_eq!(env.v, islandmail_core::envelope::V1);
         assert_eq!(mac.ingest(env).unwrap().unwrap().text.as_deref(), Some("classical"));
+    }
+
+    /// Just after a six-hour boundary the reader's new epoch record may not be here yet: mail then goes to its previous
+    /// interval's key (which the reader still holds and opens mail of the next interval with), not to its long-lived
+    /// key, so it keeps forward secrecy. The same for v1 writers.
+    #[test]
+    fn a_missing_current_epoch_record_falls_back_to_the_previous_one_not_the_identity() {
+        use islandmail_core::node_key::{NodeEncryptionKey, NodeHybridKey, ROTATION_MS};
+        let (mut mac, pod, _ops, bob) = sealed_net();
+        let network = pod.members.read().unwrap().network.clone();
+        let epoch = now_millis().div_euclid(ROTATION_MS);
+        let secret = Seed::generate();
+        mac.store.remember_hybrid_key(&NodeHybridKey::issue(&pod.seed, &network, epoch - 1, &secret)).unwrap();
+        mac.store.remember_encryption_key(&NodeEncryptionKey::issue(&pod.seed, &network, epoch - 1, &secret)).unwrap();
+        *pod.epoch_keys.write().unwrap() = vec![(epoch - 1, secret)];
+        for v2 in [true, false] {
+            mac.opts.envelope_v2 = Some(v2);
+            let p = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": format!("after the boundary {v2}")})).unwrap();
+            assert_eq!(p.sealed.clone().unwrap().long_lived, Vec::<String>::new(), "forward secret (v2 {v2})");
+            let env = stored(&mac, &p);
+            assert!(env.open_for([&pod.seed]).unwrap().is_none(), "the pod's long-lived key has no slot");
+            assert!(pod.ingest(env.clone()).unwrap().unwrap().text.is_some(), "the previous epoch's seed opens it");
+        }
+        // Two intervals old is too old: the long-lived key then, and the sender is told.
+        let secret = Seed::generate();
+        mac.store.conn().execute("DELETE FROM node_hybrid_keys", []).unwrap();
+        mac.store.remember_hybrid_key(&NodeHybridKey::issue(&pod.seed, &network, epoch - 2, &secret)).unwrap();
+        mac.opts.envelope_v2 = Some(true);
+        let p = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "stale"})).unwrap();
+        assert_eq!(p.sealed.unwrap().long_lived, vec!["node pod".to_string()]);
     }
 
     /// Forward secrecy: mail sealed to a node's epoch keys still reads there after the epoch seed is deleted (its

@@ -119,8 +119,12 @@ pub async fn post(State(s): State<AppState>, Poster(who): Poster, body: axum::bo
     }
     let reply_to = v["reply_to"].as_str().map(String::from);
     let out = blocking(&s.node, move |n| {
-        let row = n.room_send(&who, &room, &text, reply_to.as_deref(), None, &[])?;
-        Ok(json!({ "message": messages_json(n, &[row], &who).pop() }))
+        let p = n.room_send(&who, &room, &text, reply_to.as_deref(), None, &[])?;
+        let mut out = json!({ "message": messages_json(n, &[p.row], &who).pop() });
+        if let Some(sealed) = &p.sealed {
+            out["sealed"] = sealed.json();
+        }
+        Ok(out)
     }).await?;
     Ok(json_resp(out, 201))
 }

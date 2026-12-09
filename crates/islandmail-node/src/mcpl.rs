@@ -415,7 +415,13 @@ impl Conn {
                 let text: Vec<&str> = params["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect())
                     .unwrap_or_default();
                 match self.node.room_send(&self.who, &room, &text.join("\n"), params["replyTo"].as_str(), None, &[]) {
-                    Ok(row) => reply(self, json!({ "delivered": true, "messageId": islandmail_core::short_id(&row.env_id) })),
+                    Ok(p) => {
+                        let mut r = json!({ "delivered": true, "messageId": islandmail_core::short_id(&p.row.env_id) });
+                        if let Some(sealed) = &p.sealed {
+                            r["sealed"] = sealed.json();
+                        }
+                        reply(self, r)
+                    }
                     Err(e) => fail(self, -32603, e.message),
                 }
             }
@@ -437,6 +443,10 @@ impl Conn {
     }
 
     fn call_tool(&self, name: &str, args: &Value) -> Result<String, ApiError> {
+        // A downgrade (v1, or no forward secrecy for a reader) is said to the sender, not only logged.
+        fn sealed_note(p: &crate::node::Posted) -> String {
+            p.sealed.as_ref().and_then(|s| s.note()).map(|n| format!(" Note: {n}.")).unwrap_or_default()
+        }
         let cap = |v: &Value, d: i64| v.as_i64().unwrap_or(d).clamp(1, 100);
         let int = |v: &Value| v.as_i64().filter(|&x| x >= 0);
         let n = &self.node;
@@ -462,7 +472,8 @@ impl Conn {
                 } else {
                     format!("stored here for {}, copied to their nodes as they sync", p.reaches.join(", "))
                 };
-                Ok(format!("Sent {} to {} in thread \"{}\"; {reach}.", islandmail_core::short_id(&m.env_id), m.recipient, m.thread))
+                Ok(format!("Sent {} to {} in thread \"{}\"; {reach}.{}", islandmail_core::short_id(&m.env_id), m.recipient, m.thread,
+                           sealed_note(&p)))
             }
             "inbox" => {
                 let limit = cap(&args["limit"], 20);
@@ -562,8 +573,8 @@ impl Conn {
             "room_send" => {
                 let room = args["room"].as_str().unwrap_or("").to_string();
                 let reply_to = args["reply_to"].as_str();
-                let row = n.room_send(me, &room, args["text"].as_str().unwrap_or(""), reply_to, None, &[])?;
-                Ok(format!("Posted {} in room {}.", islandmail_core::short_id(&row.env_id), room))
+                let p = n.room_send(me, &room, args["text"].as_str().unwrap_or(""), reply_to, None, &[])?;
+                Ok(format!("Posted {} in room {}.{}", islandmail_core::short_id(&p.row.env_id), room, sealed_note(&p)))
             }
             "get" => {
                 let id = args["id"].as_str().map(String::from).unwrap_or_else(|| args["id"].to_string());

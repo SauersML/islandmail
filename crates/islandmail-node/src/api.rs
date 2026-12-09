@@ -447,8 +447,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
             Some(room) => {
                 let files: Vec<String> = v["files"].as_array().map(|a| a.iter().filter_map(|f| f.as_str().map(String::from)).collect())
                     .unwrap_or_default();
-                let row = n.room_send(&who, room, v["text"].as_str().unwrap_or(""), v["reply_to"].as_str(), None, &files)?;
-                Ok(crate::node::Posted { reaches: n.room_reaches(room, &who), row, repeated: false })
+                n.room_send(&who, room, v["text"].as_str().unwrap_or(""), v["reply_to"].as_str(), None, &files)
             }
             None => n.post(&who, &v),
         }).await;
@@ -463,6 +462,10 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
     if p.repeated {
         out["repeated"] = json!(true);
+    }
+    // How it was sealed, so the sender learns of a downgrade (v1, or no forward secrecy for some reader).
+    if let Some(sealed) = &p.sealed {
+        out["sealed"] = sealed.json();
     }
     Ok(json_resp(out, if p.repeated { 200 } else { 201 }))
 }
