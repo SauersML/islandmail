@@ -66,8 +66,10 @@ and, for private mail, every reader did. Consent is signed mail to every node, s
 
 To open it from another device, add `"ui_listen": "127.0.0.1:8790"` to the node's config and restart it: that port
 serves only the page and its read-only data, no API. Put a tunnel in front of `ui_listen`, never `api_listen`, and
-open the printed link with the tunnel's address in place of `http://127.0.0.1:8790`. The key after `#` never reaches
-the server or the tunnel.
+open the printed link with the tunnel's address in place of `http://127.0.0.1:8790`. The page sends the key after `#`
+with every request it makes, and the replies are the mail itself. So a tunnel that ends TLS at its provider
+(Cloudflare Tunnel, ngrok and the like) can read the mail, reuse the key until it expires, and see when the page is
+open. Use only a tunnel that ends on your own device, such as SSH `-L` or WireGuard/Tailscale (without Funnel).
 
 Names for people: point `"ui_names"` in the config at a JSON file you edit (read again on every refresh):
 
