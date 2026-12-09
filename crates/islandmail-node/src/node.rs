@@ -797,12 +797,12 @@ impl Node {
             _ => return Err(bad_files()),
         };
         let mut files = Vec::new();
-        for id in &file_ids {
-            let f = self
+        let mut file_ids = file_ids;
+        for id in file_ids.iter_mut() {
+            let (f, plain) = self
                 .usable_file(id, who)?
-                .map(|(f, _)| f)
                 .ok_or_else(|| ApiError::new(400, format!("unknown file id {}", id.chars().take(40).collect::<String>())))?;
-            files.push(f);
+            files.push(self.fresh_blob(id, f, plain, who)?);
         }
         let to_v = body.get("to");
         if to_v.is_none() || to_v == Some(&Value::Null) || to_v == Some(&json!("")) {
@@ -1213,6 +1213,25 @@ impl Node {
             return Err(ApiError::new(507, "attachment storage quota exceeded"));
         }
         Ok(json!({ "id": id, "name": name, "type": ty, "size": data.len() }))
+    }
+
+    /// The attachment as this message sends it: an upload of the caller's own that no envelope from this node named
+    /// yet goes out as it is; anything else (a forwarded attachment, or an upload sent before) is sealed again under a
+    /// new key, so its blob id is new and does not link this message to the earlier one on the wire. Sets `id`.
+    fn fresh_blob(&self, id: &mut String, mut f: Value, plain: Option<Vec<u8>>, who: &Caller) -> Result<Value, ApiError> {
+        let own = self.store.upload_key(id, &who.key)?.is_some_and(|k| f["key"] == json!(k));
+        if own && !self.store.blob_sent_by(id, &fmt_key(&self.seed.public()))? {
+            return Ok(f);
+        }
+        let plain = plain.ok_or_else(|| ApiError::new(409, format!(
+            "file {} has not reached this node yet; try again soon", &id[..12.min(id.len())])))?;
+        let (blob, key) = islandmail_core::crypto::seal_blob(&plain)?;
+        let new_id = blake3::hash(&blob).to_hex().to_string();
+        self.store.put_blob(&new_id, &blob, now_millis())?;
+        f["id"] = json!(new_id);
+        f["key"] = json!(islandmail_core::b64u(&key));
+        *id = new_id;
+        Ok(f)
     }
 
     /// The file reference {id, name, type, size, key} for `id` the viewer may use, and the plaintext if the blob is
@@ -2732,6 +2751,32 @@ pub(crate) mod tests {
         let bob = Caller { key: bob_key, name: "a.bob".into(), sub: "agent:bob@t".into(), exp_ms: i64::MAX };
         let (_, bytes) = node.download(&id, &bob).unwrap();
         assert_eq!(bytes, b"real bytes");
+    }
+
+    #[test]
+    fn an_attachment_sent_again_gets_a_new_blob_id() {
+        let (node, alice, _b, _l, mut rx) = setup();
+        let who = node.verify(&agent_token(&alice, &node.seed.public())).unwrap();
+        let f = node.upload(&who, "a.txt", "text/plain", b"same bytes").unwrap();
+        let id = f["id"].as_str().unwrap().to_string();
+        let post = |text: &str, id: &str| node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t",
+                                                                   "text": text, "files": [id] })).unwrap();
+        // The first message sends the upload as it is.
+        let first = post("one", &id);
+        assert_eq!(rx.try_recv().unwrap().blobs, vec![id.clone()]);
+        // Sending it again (or forwarding it by id) seals it again: a new blob id on the wire, the same bytes.
+        let second = post("two", &id);
+        let e = rx.try_recv().unwrap();
+        assert_eq!(e.blobs.len(), 1);
+        assert_ne!(e.blobs[0], id, "the same blob id would link the two messages");
+        let again = second.row.to_message()["files"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(again, e.blobs[0]);
+        assert_eq!(node.download(&again, &who).unwrap().1, b"same bytes");
+        assert_eq!(node.download(&id, &who).unwrap().1, b"same bytes");
+        assert_eq!(first.row.to_message()["files"][0]["id"], json!(id));
+        // Forwarding the new one again gives yet another id.
+        let third = post("three", &again);
+        assert_ne!(third.row.to_message()["files"][0]["id"], json!(again));
     }
 
     #[test]

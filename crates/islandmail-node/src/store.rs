@@ -1020,6 +1020,21 @@ impl Store {
         Ok(db.query_row("SELECT data FROM blobs WHERE id = ?", [id], |r| r.get(0)).optional()?)
     }
 
+    /// The blob key of `owner`'s own upload `id`, if it has one.
+    pub fn upload_key(&self, id: &str, owner: &str) -> Result<Option<String>> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row("SELECT key FROM uploads WHERE id = ? AND owner = ?", [id, owner], |r| r.get(0)).optional()?)
+    }
+
+    /// Whether an envelope written by `node` already names blob `id` (its id is on the wire: another message naming
+    /// it would be linked to that one).
+    pub fn blob_sent_by(&self, id: &str, node: &str) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        let sent = db.prepare("SELECT 1 FROM messages, json_each(messages.blobs) j WHERE j.value = ? AND json_extract(env, '$.node') = ?")?
+            .exists(params![id, node])?;
+        Ok(sent)
+    }
+
     /// Blob ids some stored envelope references that this node does not hold yet.
     pub fn missing_blobs(&self, after: &str, limit: usize) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
