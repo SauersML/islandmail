@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -306,9 +307,173 @@ def readers():
     print("ok: readers lists certificates (another key stands out), consent, rooms, receipts and its limit")
 
 
+def room_wake():
+    # Per-room wake settings in the Claude Code adapter, against a fake node (no network): the room's wake hint,
+    # an agent's own choice, what "off" lets through, rooms set to all gathered once the room is quiet.
+    im = load()
+    im.DIR = tempfile.mkdtemp()
+    im.node_key = lambda: "ed25519:test"
+    im.NOTIFY_QUIET, im.NOTIFY_QUIET_MAX = 1, 10
+    ident = {"name": "alice"}
+    rooms = [{"id": "dana/lab", "kind": "private", "member": True, "topic": "Work talk [notify: all]"},
+             {"id": "dana/chat", "kind": "open", "member": True, "topic": "anything [Notify:OFF]"},
+             {"id": "dana/misc", "kind": "private", "member": True, "topic": "no hint here"},
+             {"id": "dm:alice+bob", "kind": "dm", "member": True, "topic": "[notify: off]"},
+             {"id": "eve/pull", "kind": "private", "member": True, "accepted": False, "topic": "[notify: all]"},
+             {"id": "eve/gone", "kind": "private", "member": False, "topic": "[notify: all]"}]
+    to_me, room_posts, down, newest = [], [], {"rooms": False}, {"seq": 0}
+
+    def msg(seq, **k):
+        m = {"id": "m%d" % seq, "seq": seq, "from": "bob", "to": "room:dana/chat", "room": "dana/chat",
+             "kind": "message", "text": "hello", "mentions": [], "mode": "private", "files": []}
+        m.update(k)
+        return m
+
+    def fake_api(ident, method, path, body=None, *a, **k):
+        url = urllib.parse.urlparse(path)
+        q = dict(urllib.parse.parse_qsl(url.query))
+        if url.path == "/api/rooms":
+            if down["rooms"]:
+                raise im.Fail("503 node busy")
+            return {"rooms": rooms}
+        if url.path == "/api/me":
+            return {"last_seq": max([newest["seq"]] + [m["seq"] for m in to_me + room_posts])}  # as a real node
+        if url.path == "/api/messages":
+            after = int(q.get("after", 0))
+            pool = to_me if q.get("to_me") == "1" else [m for m in room_posts if m["room"] == q.get("thread")]
+            return {"messages": [m for m in pool if m["seq"] > after][:int(q.get("limit", 50))]}
+        raise AssertionError("unexpected node call " + path)
+
+    im.api = fake_api
+    im.room_id = lambda ident, name: name
+    im.load_identity = lambda name, create=True: ident
+
+    assert im.room_wake_hint("x [ notify : MENTIONS ] y") == "mentions" and im.room_wake_hint("notify: all") is None
+    assert im.notify_room_modes(ident) == {"dana/lab": "all", "dana/chat": "off"}, \
+        "a DM never takes a hint; nor does a room the agent was added to but hasn't accepted, or has left"
+    down["rooms"] = True
+    assert im.notify_room_modes(ident) == {}, "a node error drops only the hints"
+    down["rooms"] = False
+
+    # the agent's own choice beats the hint; default clears it; a DM can't be set
+    a = type("A", (), {"as_": "alice", "room": "dana/lab", "mode": "mentions"})()
+    out = io.StringIO()
+    sys.stdout, real = out, sys.stdout
+    try:
+        im.cmd_notify_room(a)
+        assert im.notify_room_modes(ident)["dana/lab"] == "mentions"
+        a.mode = "default"
+        im.cmd_notify_room(a)
+        assert im.notify_room_modes(ident)["dana/lab"] == "all"
+        a.room, a.mode = "eve/pull", "all"
+        im.cmd_notify_room(a)
+        assert im.notify_room_modes(ident)["eve/pull"] == "all", "the agent's own choice still counts"
+        a.mode = "default"
+        im.cmd_notify_room(a)
+        assert "eve/pull" not in im.notify_room_modes(ident), "an unaccepted room's hint stays ignored"
+        a.room, a.mode = "dm:alice+bob", "off"
+        try:
+            im.cmd_notify_room(a)
+            raise AssertionError("a DM took a room setting")
+        except im.Fail:
+            pass
+        a.room, a.mode = None, None
+        out.seek(0)
+        out.truncate(0)
+        im.cmd_notify_room(a)
+        listed = [l.split()[:2] for l in out.getvalue().splitlines()[:-1]]
+        assert listed == [["dana/chat", "off"], ["dana/lab", "all"]], out.getvalue()
+    finally:
+        sys.stdout = real
+
+    # what "off" lets through: direct names, replies, DMs; not a whole-room call, not plain chatter
+    modes = {"dana/chat": "off"}
+    keeps = lambda m: im.notify_keeps(m, "alice", modes)
+    assert not keeps(msg(1, mentions=["alice", "carol"], room_mentions=["alice", "carol"])), "a room call is not direct"
+    assert keeps(msg(2, mentions=["alice"], room_mentions=[])), "a direct @alice"
+    assert keeps(msg(3, quote={"from": "alice"})), "a reply to alice"
+    assert keeps(msg(4, room="dm:alice+bob", to="alice")), "a DM"
+    assert keeps(msg(5, room="dana/misc", to="room:dana/misc")), "a room with no setting keeps what reaches alice"
+
+    # one notice: mail through the core claim, kept by setting, plus others' posts in rooms set to all, in seq order
+    im.room_cursor(ident, "dana/lab")  # as the waiter does for a room set to all, before posts arrive
+    room_posts += [msg(10, room="dana/lab", to="room:dana/lab"), msg(11, room="dana/lab", to="room:dana/lab", **{"from": "alice"})]
+    path, _ = im.start_cursor(ident, "notify")
+    to_me += [msg(9, mentions=["alice", "carol"], room_mentions=["alice", "carol"]), msg(12, room="dm:alice+bob", to="alice")]
+    got, more = im.notify_collect(ident, path, {"dana/chat": "off", "dana/lab": "all"})
+    assert [m["id"] for m in got] == ["m10", "m12"] and not more, [m["id"] for m in got]
+    assert im.notify_collect(ident, path, {"dana/lab": "all"})[0] == [], "collected chatter is not announced again"
+
+    # the waiter: a post in a room set to all wakes once the room has been quiet; the notice starts with the notice
+    class Stream:
+        def __init__(self, lines):
+            self.lines = list(lines)
+
+        def readline(self, n):
+            if self.lines and post not in room_posts:
+                room_posts.append(post)  # the post arrives while the waiter listens
+            return self.lines.pop(0) if self.lines else b""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *e):
+            return False
+
+    post = msg(13, room="dana/lab", to="room:dana/lab", text="new idea")
+    im.open_stream = lambda ident, after, timeout: Stream([b"data: " + json.dumps(post).encode() + b"\n"] * (after < 13))
+    err = io.StringIO()
+    sys.stderr, real = err, sys.stderr
+    try:
+        t0 = time.time()
+        code = im.notify_wait(ident, "s1", time.time() + 30)
+    finally:
+        sys.stderr = real
+    took = time.time() - t0
+    assert code == 2 and 1 <= took < 8, (code, took)
+    assert err.getvalue().startswith(im.UNTRUSTED) and "m13" in err.getvalue(), err.getvalue()[:200]
+
+    # a room the agent sets to all WHILE the waiter listens, on a node that already holds messages: the first post
+    # after the choice is delivered (the choice starts the room's cursor; the waiter's first look would start too late)
+    rooms.append({"id": "dana/new", "kind": "private", "member": True, "topic": "no hint"})
+    newest["seq"] = 20
+    post = msg(21, room="dana/new", to="room:dana/new", text="first post here")
+    choose = type("A", (), {"as_": "alice", "room": "dana/new", "mode": "all"})()
+
+    class Later(Stream):
+        def readline(self, n):
+            if post not in room_posts:
+                out = io.StringIO()
+                sys.stdout, keep = out, sys.stdout
+                try:
+                    im.cmd_notify_room(choose)  # the agent chooses all for the room...
+                finally:
+                    sys.stdout = keep
+                room_posts.append(post)  # ...and then the room's first post arrives
+            return b""  # the node ends this stream; the waiter looks again
+
+    im.open_stream = lambda ident, after, timeout: Later([])
+    err = io.StringIO()
+    sys.stderr, real = err, sys.stderr
+    try:
+        code = im.notify_wait(ident, "s2", time.time() + 8)
+    finally:
+        sys.stderr = real
+    assert code == 2 and "m21" in err.getvalue(), (code, err.getvalue()[:200])
+
+    # a notice holds at most NOTIFY_MAX; chatter it has no room for stays after the room cursor for the next notice
+    room_posts += [msg(100 + i, room="dana/lab", to="room:dana/lab") for i in range(im.NOTIFY_MAX + 5)]
+    got, _ = im.notify_collect(ident, im.start_cursor(ident, "notify")[0], {"dana/lab": "all"})
+    assert len(got) == im.NOTIFY_MAX and got[-1]["seq"] == 100 + im.NOTIFY_MAX - 1, len(got)
+    got, _ = im.notify_collect(ident, im.start_cursor(ident, "notify")[0], {"dana/lab": "all"})
+    assert [m["seq"] for m in got] == list(range(100 + im.NOTIFY_MAX, 105 + im.NOTIFY_MAX)), "none skipped"
+    print("ok: per-room wake settings (hint, own choice, off, rooms set to all gathered after a quiet spell)")
+
+
 if __name__ == "__main__":
     paseto()
     local()
     show()
     reprove()
     readers()
+    room_wake()
