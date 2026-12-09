@@ -1134,7 +1134,7 @@ def show_room_header(ident, info):
         line += "\ntopic: " + _one_line(info["topic"])
         hint = room_wake_hint(info["topic"])
         if hint and info["kind"] != "dm":
-            line += "\nwake hint: %s (notify room sets your own)" % hint
+            line += "\nthe topic asks for notify %s; only you set yours: notify room" % hint
     if info["kind"] == "private":
         line += "\nnew members see " + ("the full history" if info.get("history") == "full" else "only later messages")
     if info.get("accepted") is False:
@@ -1685,32 +1685,23 @@ ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "Stop")
 ANTIGRAVITY_HOOK_PREFIX = "islandmail-"
 HARNESSES = ("claude-code", "antigravity")
 
-# Per-room wake settings are the notify adapters' policy (Claude Code's and Antigravity's); Islandmail only exposes a
-# room's "[notify: ...]" hint. A room is set by the agent's own choice (notify.json "rooms"), else by the hint of a
-# room it is in and has accepted; a DM never takes a setting. all: every post wakes, gathered until the room is quiet.
-# off: only mail that names the agent directly (not an @room call), replies to it, or is addressed to it.
+# Per-room wake settings are the notify adapters' policy (Claude Code's and Antigravity's), set only by the agent itself
+# (notify.json "rooms"): a room's topic is untrusted, so its "[notify: ...]" hint is shown, never followed. A DM never
+# takes a setting. all: every post wakes, gathered until the room is quiet. off: only mail that names the agent in its
+# text (not an @room call), replies to it, or is addressed to it.
 NOTIFY_ROOM_MODES = ("all", "mentions", "off")
 NOTIFY_QUIET = 4
 NOTIFY_QUIET_MAX = 30
-
-
-def notify_room_choices(name):
-    try:
-        rooms = notify_state().get("rooms", {}).get(name)
-    except Fail:
-        return {}
-    return {r: m for r, m in rooms.items() if m in NOTIFY_ROOM_MODES} if isinstance(rooms, dict) else {}
+NOTIFY_CONTINUED = 3600  # how long a continued Antigravity turn keeps the next Stop from continuing
 
 
 def notify_room_modes(ident):
     try:
-        rooms = api(ident, "GET", "/api/rooms", timeout=10).get("rooms") or []
+        rooms = notify_state().get("rooms", {}).get(ident["name"])
     except Fail:
-        rooms = []
-    modes = {r["id"]: room_wake_hint(r.get("topic")) for r in rooms
-             if r.get("member", True) and r.get("accepted") is not False}
-    modes.update(notify_room_choices(ident["name"]))
-    return {r: m for r, m in modes.items() if m and not r.startswith("dm:")}
+        return {}
+    return {r: m for r, m in rooms.items() if m in NOTIFY_ROOM_MODES and not r.startswith("dm:")} \
+        if isinstance(rooms, dict) else {}
 
 
 def notify_keeps(m, name, modes):
@@ -2241,20 +2232,21 @@ def notify_wait(ident, session, deadline):
 def cmd_notify_room(a):
     ident = load_identity(a.as_)
     name = ident["name"]
-    room = a.room and room_id(ident, a.room)
+    room = a.room and room_info(ident, room_id(ident, a.room))["id"]
     if room and room.startswith("dm:"):
         raise Fail("a DM always wakes you; room settings are for rooms")
     if a.mode:
+        if a.mode == "all":
+            path, _ = room_cursor(ident, room)
+            with _CursorLock(path):
+                write_private(path, str(api(ident, "GET", "/api/me", timeout=10)["last_seq"]))
         state = notify_state()
         mine = state.setdefault("rooms", {}).setdefault(name, {})
         mine.pop(room, None) if a.mode == "default" else mine.update({room: a.mode})
         write_private(notify_state_path(), json.dumps(state, indent=1))
-        if a.mode == "all":
-            room_cursor(ident, room)
-    own, modes = notify_room_choices(name), notify_room_modes(ident)
+    modes = notify_room_modes(ident)
     for r in [room] if room else sorted(modes):
-        print("%-32s %-9s %s" % (r, modes.get(r, "mentions"),
-                                 "your choice" if r in own else "the room's hint" if r in modes else "default"))
+        print("%-32s %s" % (r, modes.get(r, "mentions")))
     if not room:
         print("other rooms: mentions; DMs always wake you. Change one: notify room ROOM all|mentions|off|default")
 
@@ -2268,8 +2260,8 @@ def antigravity_hook(a, event):
                     if isinstance(v, str) and v), "")
         guard = os.path.join(DIR, "notify", "ag-stop-%s.%s" % (safe_name(ident["name"]),
                                                                hashlib.sha256(sid.encode()).hexdigest()[:16]))
-        continued = os.path.exists(guard)
-        if continued and kind in ("SessionStart", "Stop"):
+        continued = os.path.exists(guard) and time.time() - os.path.getmtime(guard) < NOTIFY_CONTINUED
+        if kind in ("SessionStart", "Stop") and os.path.exists(guard):
             os.unlink(guard)
         stop_ok = kind == "Stop" and not continued and event.get("terminationReason") == "NO_TOOL_CALL" \
             and not event.get("continuationActive")
