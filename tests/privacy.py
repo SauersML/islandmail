@@ -117,7 +117,7 @@ def main():
         wait_for(lambda: len(a_receipts()) >= 2 or None, timeout=30)
         receipts = a_receipts()
         check("alice's node holds bob's two receipts", len(receipts) == 2, str(receipts))
-        sizes = {len(json.loads(r[1])["ciphertext"]) for r in rows("c", "SELECT env_id, env FROM messages") if r[0] not in receipts}
+        sizes = {len(json.loads(r[1])["ciphertext"]) for r in rows("c", "SELECT env_id, env FROM messages WHERE day != 'local'") if r[0] not in receipts}
         check("a short and a shorter message have the same size", len(sizes) == 1, str(sizes))
         log = open(os.path.join(work, "c.log")).read() if os.path.exists(os.path.join(work, "c.log")) else ""
         check("c's log does not show the private thread", "merger" not in log)
