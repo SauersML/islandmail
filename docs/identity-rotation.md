@@ -364,8 +364,22 @@ adds the inviting agent's `aid` (32 bytes) so the joiner can pin it. A room vouc
 "suite"}}` (one entry for an identity used on one network, the default; more only when reuse was opted in). It never
 holds a rotation key, and the node's
 `held()` refuses any file with `"role": "next"` in `identities_dir`. New commands: `identity incept`, `identity next`,
-`identity rotate`, `identity sign-rotation`, `identity kill`, `identity show`. The host check also compares the node's
-KEL head for the agent with the file's `sn` (rollback protection below). The client has no ML-DSA implementation and
+`identity rotate`, `identity sign-rotation`, `identity submit`, `identity kill`, `identity show`. The host check also
+compares the node's KEL head for the agent with the file's `sn` (rollback protection below).
+
+As built (stage 3): events are built and signed by `islandmail-node kel` (JSON on stdin, so seeds never appear in
+arguments). The rotation's body names the revealed key, which K and P sign, so the agent's host must know that key's
+public half before the standby signs: `identity next` on the standby prints the new commitment on stdout and, for an
+unspent key made before, the `identity rotate --reveal KEY --next COMMITMENT` line to run on the agent's host
+(revealing the key's public half then costs nothing: it is spent in the same rotation). `rotate` writes the new key
+into the identity file as `"pending"` (the node holds it from then on), and `identity submit` or any later command
+moves the identity to it once the rotation stands; the replaced key stays under `"previous"` so the node files it in
+`retired-identities`. A spent rotation key file keeps a record `signed: [{aid, sn, digest, event}]` and loses its
+seed, which is how the standby refuses a second rotation at one `(aid, sn)` and answers a repeated request with the
+same event. With the rotation key file at hand (the offline-file case), `rotate --rotation-key FILE` signs and submits
+in one step. The default witnesses are up to 5 other nodes from the host's trust file (not confirmed interactively;
+`--witness` overrides), and a single witness is dropped (n = 0), as section 4 of the migration says. The rollback
+record is per identity and network (`kel`), not per node URL in `nodes.json`: one identity talks to its own node. The client has no ML-DSA implementation and
 does not get one: for hybrid keys it signs tokens and events through the node binary (`islandmail-node sign`, stdin
 in, signature out), as it already runs the binary for `keygen` and `pubkey`.
 

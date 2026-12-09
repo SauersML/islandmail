@@ -205,6 +205,13 @@ pub fn held(dirs: &[PathBuf], members: &MemberList) -> Vec<(String, Seed)> {
             if let Some(Ok(next)) = v["pending"]["seed"].as_str().map(Seed::from_hex) {
                 out.push((name.to_string(), next));
             }
+            // Keys a rotation replaced (the client keeps the last): held so the node files them under
+            // retired-identities for opening; a replaced key never signs (the log's roster has only the current key).
+            for p in v["previous"].as_array().into_iter().flatten() {
+                if let Some(Ok(old)) = p["seed"].as_str().map(Seed::from_hex) {
+                    out.push((name.to_string(), old));
+                }
+            }
             out.push((name.to_string(), seed));
             continue;
         }

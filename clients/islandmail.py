@@ -304,6 +304,8 @@ def load_identity(name, create=True):
     if not _joins_checked:
         _joins_checked = True
         try:
+            if ident.get("pending"):
+                settle_rotation(ident)  # the rotation stood: sign with the new key from now on
             complete_joins(ident)
         except (Fail, OSError, ValueError, KeyError):
             pass  # the next command tries again
@@ -314,7 +316,8 @@ def _load_identity(name, create=True):
     # Your identity: --as NAME, else the only one here. None yet (first use): make a key and have the
     # local node certify it, under a name in this host's names.
     folder = os.path.join(DIR, "identities")
-    have = sorted(f[:-5] for f in os.listdir(folder) if f.endswith(".json")) if os.path.isdir(folder) else []
+    have = sorted(f[:-5] for f in os.listdir(folder) if f.endswith(".json") and not _rotation_key_file(os.path.join(folder, f))) \
+        if os.path.isdir(folder) else []
     if not name:
         if len(have) == 1:
             name = have[0]
@@ -340,6 +343,16 @@ def _load_identity(name, create=True):
             raise Fail("%s; pick another name with --as NAME" % e)
         raise
     return ident
+
+
+def _rotation_key_file(path):
+    # A rotation key ("role": "next") misplaced in the identities folder is not an identity (the node refuses it too).
+    try:
+        with open(path, encoding="utf-8") as f:
+            v = json.loads(f.read(16_385))
+        return isinstance(v, dict) and v.get("role") == "next"
+    except (OSError, ValueError):
+        return False
 
 
 def new_identity(name, path=None, network=None):
@@ -2540,6 +2553,396 @@ def join_notify(a, ident):
         sys.stderr.write("islandmail: %s also notify every session there\n" % ", ".join(others))
 
 
+# ---- identity rotation (docs/identity-rotation.md): a key event log per agent and network; the rotation key lives on
+# a standby host (identity next / sign-rotation) or in an offline file, never where the agent's key is ----
+
+
+def kel_tool(a, request):
+    # islandmail-node builds and signs the log's events; seeds go on its stdin, never in arguments.
+    env = dict(os.environ, RUST_BACKTRACE="0", RUST_LIB_BACKTRACE="0")
+    p = subprocess.run([node_exe(a), "kel"], input=json.dumps(request), capture_output=True, text=True, env=env)
+    if p.returncode != 0:
+        lines = p.stderr.split("Stack backtrace:")[0].strip().splitlines()
+        raise Fail("islandmail-node kel: %s" % (lines[-1] if lines else "failed"))
+    return json.loads(p.stdout)
+
+
+def kel_state(name):
+    # The log that speaks for NAME at this node, or None. Loopback only (the node refuses it from elsewhere).
+    node_info()  # the node proves its key first
+    try:
+        return http("GET", MAIL + "/api/kel?name=" + urllib.parse.quote(name))
+    except Fail as e:
+        if str(e).startswith("404 "):
+            return None
+        raise
+
+
+def kel_submit(*objects):
+    node_info()
+    results = http("POST", MAIL + "/api/kel", {"objects": list(objects)})["results"]
+    bad = [r for r in results if r not in ("new", "known")]
+    if bad:
+        raise Fail("the node refused it: %s" % bad[0])
+    return results
+
+
+def _inside(path, folder):
+    try:
+        return os.path.commonpath([os.path.realpath(path), os.path.realpath(folder)]) == os.path.realpath(folder)
+    except ValueError:
+        return False  # another drive
+
+
+def _node_dirs():
+    # The node's identities_dir and data_dir (from its config here), and its trust file; empty when there is none.
+    try:
+        cpath, cfg, _, trust = node_config(None)
+    except (Fail, OSError, ValueError, KeyError):
+        return [], None
+    fix = lambda p: p if os.path.isabs(p) else os.path.join(os.path.dirname(cpath), p)
+    return [fix(cfg[k]) for k in ("identities_dir", "data_dir") if cfg.get(k)], trust
+
+
+def rotation_key_path(name, out):
+    # Where a rotation key goes: --next-out, else ~/.islandmail/next/. Never where a node reads identities or keeps its
+    # data: a host holding both keys loses both to one theft.
+    path = os.path.abspath(out) if out else os.path.join(DIR, "next", "%s-%s.json" % (safe_name(name), b64u(os.urandom(6))))
+    for folder in [os.path.join(DIR, "identities")] + _node_dirs()[0]:
+        if _inside(path, folder):
+            raise Fail("the rotation key must not go in %s (a node reads that folder); pick another --next-out" % folder)
+    if os.path.exists(path):
+        raise Fail("%s already exists" % path)
+    return path
+
+
+def new_rotation_key(a, name, out):
+    # A fresh rotation key in a file of its own (owner-only); returns (path, commitment).
+    seed = os.urandom(32).hex()
+    k = kel_tool(a, {"op": "key", "seed": seed})
+    path = rotation_key_path(name, out)
+    write_private(path, json.dumps({
+        "role": "next", "name": name, "key": k["key"], "commitment": k["commitment"], "seed": seed, "signed": [],
+        "note": "a rotation key for %s: keep it off the host that runs the agent. It signs one rotation "
+                "(islandmail.py identity sign-rotation) and is then spent." % name}, indent=1), create=True)
+    return path, k["commitment"]
+
+
+def rotation_keys(name=None):
+    # Rotation key files in ~/.islandmail/next/: (path, contents).
+    folder = os.path.join(DIR, "next")
+    out = []
+    for f in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        try:
+            with open(os.path.join(folder, f), encoding="utf-8") as fh:
+                v = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(v, dict) and v.get("role") == "next" and (name is None or v.get("name") == name):
+            out.append((os.path.join(folder, f), v))
+    return out
+
+
+def network_of():
+    return node_info()["network"]
+
+
+def kel_entry(ident, network=None):
+    return (ident.get("kel") or {}).get(network or network_of())
+
+
+def save_identity(ident):
+    write_private(ident_path(ident["name"]), json.dumps(ident, indent=1))
+
+
+def check_log(ident, state):
+    # The node must not be behind what this identity has seen on this network (a restored backup, another node).
+    mine = kel_entry(ident)
+    if state is None:
+        if mine:
+            raise Fail("the node at %s has no key event log for %s, but this identity has %s on its network: is "
+                       "ISLANDMAIL_URL the agent's own node?" % (MAIL, ident["name"], mine["aid"]))
+        return
+    if not mine:
+        return
+    if state["aid"] != mine["aid"]:
+        raise Fail("the node follows another log for %s (%s, not %s)" % (ident["name"], state["aid"], mine["aid"]))
+    if state["sn"] < mine["sn"] or (state["sn"] == mine["sn"] and state["digest"] != mine["digest"]):
+        raise Fail("the node's log for %s is at sn %d (%s), behind this identity's sn %d (%s): it may have been "
+                   "rolled back" % (ident["name"], state["sn"], state["digest"][:12], mine["sn"], mine["digest"][:12]))
+
+
+def remember_log(ident, state):
+    ident.setdefault("kel", {})[network_of()] = {"aid": state["aid"], "sn": state["sn"], "digest": state["digest"],
+                                                 "suite": "hyb65" if state["key"].startswith("hyb65:") else "ed25519"}
+
+
+def settle_rotation(ident):
+    # A rotation this identity built, now standing on the node: the new key becomes the identity's own. The replaced
+    # key stays as "previous" (the node files it for opening mail sent to it before).
+    p = ident.get("pending")
+    if not p:
+        return False
+    state = kel_state(ident["name"])
+    if not state or state["sn"] < p["sn"] or state.get("key") != p["id"]:
+        return False
+    ident["previous"] = [{"seed": ident["seed"], "id": ident["id"]}]
+    ident.update(seed=p["seed"], id=p["id"])
+    del ident["pending"]
+    remember_log(ident, state)
+    save_identity(ident)
+    sys.stderr.write("islandmail: %s now signs with %s (sn %d)\n" % (ident["name"], ident["id"], state["sn"]))
+    return True
+
+
+def other_networks(ident):
+    others = sorted(n for n in (ident.get("kel") or {}) if n != network_of())
+    if others:
+        sys.stderr.write("islandmail: %s also has a key event log on network(s) %s; this acts on %s only (run it "
+                         "there too)\n" % (ident["name"], ", ".join(n[:12] for n in others), network_of()[:12]))
+
+
+def proposed_witnesses():
+    # Up to 5 trusted nodes other than this one (it holds the agent's key), from this host's trust file.
+    _, trust = _node_dirs()
+    if not trust:
+        return []
+    with open(trust, encoding="utf-8") as f:
+        nodes = json.load(f).get("nodes", [])
+    return sorted(n["key"] for n in nodes if n.get("key") and n["key"] != node_key())[:5]
+
+
+def witness_keys(a, default):
+    if a.no_witnesses:
+        return []
+    if not a.witness:
+        return default
+    keys = []
+    for w in a.witness:
+        if not re.fullmatch(r"ed25519:[A-Za-z0-9_-]{43}", w):
+            raise Fail("a witness is a node key (ed25519:...), not %r" % w)
+        keys.append(w)
+    return keys
+
+
+def wait_settled(ident, seconds):
+    deadline = time.time() + seconds
+    while not settle_rotation(ident) and time.time() < deadline:
+        time.sleep(1)
+    return not ident.get("pending")
+
+
+def cmd_identity_next(a):
+    # On the standby: a rotation key for NAME; only its commitment is printed (pass it to incept or rotate --next).
+    # The unspent keys made before are the ones a log may have committed to: rotating now reveals one of them, so its
+    # public key is shown (the agent's host needs it to build the rotation; it is spent once it signs).
+    older = [v["key"] for _, v in rotation_keys(a.for_) if v.get("seed")]
+    path, commitment = new_rotation_key(a, a.for_, a.next_out)
+    sys.stderr.write("islandmail: rotation key for %s in %s (keep it here)\n" % (a.for_, path))
+    for k in older:
+        sys.stderr.write("islandmail: to rotate now with the key committed before: identity rotate --reveal %s --next %s\n"
+                         % (k, commitment))
+    print(commitment)
+
+
+def cmd_identity_incept(a):
+    ident = load_identity(a.as_, create=False)
+    state = kel_state(ident["name"])
+    if state:
+        raise Fail("%s already has a key event log here (%s, sn %d)" % (ident["name"], state["aid"], state["sn"]))
+    other_networks(ident)
+    path = None
+    if a.next:
+        commitment = a.next
+    elif a.no_rotation_key:
+        commitment = b64u(os.urandom(32))  # commits to nothing anyone holds: the log can only be killed or recovered
+    else:
+        path, commitment = new_rotation_key(a, ident["name"], a.next_out)
+    witnesses = witness_keys(a, proposed_witnesses())
+    if len(witnesses) == 1:
+        witnesses = []  # one witness gives no recovery and lets one node hold rotations up
+    ev = kel_tool(a, {"op": "incept", "seed": ident["seed"], "network": network_of(), "name": ident["name"],
+                      "sub": ident["sub"], "next": commitment, "witnesses": witnesses})
+    kel_submit(ev["event"])
+    remember_log(ident, kel_state(ident["name"]))
+    save_identity(ident)
+    print("%s: key event log %s on network %s; witnesses: %s" % (ident["name"], ev["aid"], network_of()[:12],
+                                                                 ", ".join(witnesses) or "none"))
+    if a.no_rotation_key:
+        print("no rotation key: a stolen key can only be killed, never rotated away")
+    elif path:
+        print("rotation key: %s\nmove it off this host (a standby host or offline); left here it protects against "
+              "losing the key, not against this host being broken into" % path)
+    if not witnesses:
+        print("no witnesses: no recovery if the rotation key is lost too (2 or more: --witness NODE_KEY)")
+
+
+def cmd_identity_rotate(a):
+    ident = load_identity(a.as_, create=False)
+    settle_rotation(ident)
+    if ident.get("pending"):
+        raise Fail("a rotation to %s is waiting already (identity submit EVENT, or identity show)" % ident["pending"]["id"])
+    state = kel_state(ident["name"])
+    if state is None:
+        raise Fail("%s has no key event log here yet: identity incept first" % ident["name"])
+    check_log(ident, state)
+    other_networks(ident)
+    if state["status"] != "live":
+        raise Fail("%s's log is %s: only a recovery its witnesses' operators vouch for can move it" % (ident["name"], state["status"]))
+    path = None
+    if a.next:
+        commitment = a.next
+    else:
+        path, commitment = new_rotation_key(a, ident["name"], a.next_out)
+    new_seed = os.urandom(32).hex()
+    new_id = kel_tool(a, {"op": "key", "seed": new_seed})["key"]
+    # The revealed key is the one the log committed to; whoever holds it adds the R signature (sign-rotation).
+    reveal = None
+    local = [kf for kf in ([a.rotation_key] if a.rotation_key else []) if kf]
+    for kf in local:
+        with open(kf, encoding="utf-8") as f:
+            reveal = json.load(f).get("key")
+    if reveal is None:
+        if not a.reveal:
+            raise Fail("name the rotation key: --reveal KEY (identity show prints the committed one's hash; the "
+                       "standby's file has the key) or --rotation-key FILE")
+        reveal = a.reveal
+    req = {"op": "rotate", "head": state["head"], "seed": new_seed, "reveal": reveal, "next": commitment,
+           "witnesses": witness_keys(a, state["witnesses"])}
+    if not a.compromised:
+        req["prior_seed"] = ident["seed"]  # co-signed: mail the old key signed before now still lands, for relay_days
+    ev = kel_tool(a, req)["event"]
+    # The node holds the new key from now on, so it signs and opens with it the moment the rotation stands.
+    ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of()}
+    save_identity(ident)
+    if path:
+        print("next rotation key: %s\nmove it off this host" % path)
+    if a.rotation_key:
+        ev = sign_rotation(a, ev, a.rotation_key)
+        return submit_rotation(ident, ev, a.wait)
+    if a.out:
+        write_private(os.path.abspath(a.out), ev + "\n")
+    print("rotation to %s built (K%s). On the standby: islandmail.py identity sign-rotation %s\nthen here (or on any "
+          "host with a node): islandmail.py identity submit SIGNED_EVENT" % (new_id, "" if a.compromised else ", P",
+                                                                            a.out or ev))
+
+
+def sign_rotation(a, event, key_file=None):
+    # The standby adds R with the rotation key the event reveals, once per (log, sn): it records what it signed and
+    # refuses a different rotation at the same place, so nobody can lead it into signing two (that freezes the log).
+    shown = kel_tool(a, {"op": "show", "object": event})
+    if shown.get("type") != "rotation":
+        raise Fail("that is not a rotation event")
+    files = [(key_file, None)] if key_file else [(p, v) for p, v in rotation_keys() if v.get("key") == shown["reveal"]]
+    if not files:
+        raise Fail("no rotation key for %s here (looked in %s)" % (shown["reveal"], os.path.join(DIR, "next")))
+    path = files[0][0]
+    with open(path, encoding="utf-8") as f:
+        v = json.load(f)
+    if v.get("role") != "next" or v.get("key") != shown["reveal"]:
+        raise Fail("%s is not the rotation key this event reveals (%s)" % (path, shown["reveal"]))
+    for s in v.get("signed", []):
+        if s["aid"] == shown["aid"] and s["sn"] == shown["sn"]:
+            if s["digest"] != shown["digest"]:
+                raise Fail("this rotation key already signed another rotation of %s at sn %d (%s); a second would "
+                           "freeze the identity: refused" % (shown["aid"], shown["sn"], s["digest"][:12]))
+            return s["event"]
+    if not v.get("seed"):
+        raise Fail("%s is spent (it signed %s)" % (path, ", ".join("%s sn %d" % (s["aid"], s["sn"]) for s in v.get("signed", []))))
+    signed = kel_tool(a, {"op": "sign-rotation", "event": event, "seed": v["seed"]})["event"]
+    # Spent: the seed goes, the record of what it signed stays (a second ask for the same event gets the same answer).
+    v["signed"] = v.get("signed", []) + [{"aid": shown["aid"], "sn": shown["sn"], "digest": shown["digest"], "event": signed}]
+    v.pop("seed")
+    write_private(path, json.dumps(v, indent=1))
+    return signed
+
+
+def submit_rotation(ident, event, wait):
+    kel_submit(event)
+    if ident and wait_settled(ident, wait):
+        print("%s: rotated to %s" % (ident["name"], ident["id"]))
+    elif ident:
+        state = kel_state(ident["name"]) or {}
+        print("%s: rotation sent; it stands once %d of its %d witnesses receipt it (the next command here picks it up)"
+              % (ident["name"], state.get("tr", 0), len(state.get("witnesses", []))))
+    else:
+        print("rotation sent")
+
+
+def _event_arg(text):
+    text = text.strip()
+    if os.path.isfile(text):
+        with open(text, encoding="utf-8") as f:
+            text = f.read().strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{100,40000}", text):
+        raise Fail("expected an event (base64url) or a file holding one")
+    return text
+
+
+def cmd_identity_sign_rotation(a):
+    signed = sign_rotation(a, _event_arg(a.event), a.key)
+    if a.submit:
+        return submit_rotation(None, signed, 0)
+    print(signed)
+
+
+def cmd_identity_submit(a):
+    ident = load_identity(a.as_, create=False)
+    submit_rotation(ident, _event_arg(a.event), a.wait)
+
+
+def cmd_identity_kill(a):
+    ident = load_identity(a.as_, create=False)
+    state = kel_state(ident["name"])
+    if state is None:
+        raise Fail("%s has no key event log here: nothing to kill" % ident["name"])
+    check_log(ident, state)
+    other_networks(ident)
+    if state["key"] != ident["id"]:
+        raise Fail("the log's current key is %s, not this identity's %s" % (state["key"], ident["id"]))
+    req = {"op": "kill", "event": state["head"], "seed": ident["seed"]}
+    if a.since:
+        req["cutoff"] = int(datetime.datetime.strptime(a.since, "%Y-%m-%dT%H:%M:%SZ")
+                            .replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
+    kel_submit(kel_tool(a, req)["kill"])
+    print("%s: key %s killed; nothing it signs %s counts. To go on: identity rotate --compromised (the rotation key "
+          "signs it)" % (ident["name"], ident["id"], "from %s on" % a.since if a.since else "from now on"))
+
+
+def cmd_identity_show(a):
+    ident = load_identity(a.as_, create=False)
+    settle_rotation(ident)
+    state = kel_state(ident["name"])
+    local = [p for p, v in rotation_keys(ident["name"]) if v.get("seed")]
+    if a.json:
+        print(json.dumps({"identity": {k: ident.get(k) for k in ("name", "id", "kel")},
+                          "pending": (ident.get("pending") or {}).get("id"), "rotation_keys_here": local,
+                          "log": {k: v for k, v in (state or {}).items() if k not in ("objects", "head")} or None}, indent=1))
+        return
+    if state is None:
+        print("%s: no key event log on this network (identity incept starts one)" % ident["name"])
+        return
+    check_log(ident, state)
+    print("%s: log %s, sn %d, %s; signs with %s" % (ident["name"], state["aid"], state["sn"], state["status"],
+                                                   state["signing"] or "nothing (killed)"))
+    print("witnesses: %s (a rotation needs %d receipts; %s)" % (
+        ", ".join(state["witnesses"]) or "none", state["tr"],
+        "a recovery %d operator vouches" % state["tv"] if state["tv"] else "no recovery: that needs 2 or more witnesses"))
+    for e in state["eras"]:
+        print("  sn %d %s from %s%s%s" % (e["sn"], e["key"], e["from"],
+                                         " until %s (%s)" % (e["until"], e["ended"]) if e["until"] else "",
+                                         ", killed %s" % e["killed"] if e["killed"] else ""))
+    if ident.get("pending"):
+        print("pending: rotation to %s, not standing yet (signed by the rotation key? receipted?)" % ident["pending"]["id"])
+    if state.get("pending_recovery"):
+        print("a recovery takes effect at %s" % state["pending_recovery"])
+    if local:
+        print("warning: rotation key(s) on this host (%s): this protects against losing the key, not against this "
+              "host being broken into; move them off" % ", ".join(local))
+    for n in sorted(n for n in (ident.get("kel") or {}) if n != network_of()):
+        print("also on network %s: log %s" % (n, ident["kel"][n]["aid"]))
+
+
 def main():
     global MAIL
     # Output is UTF-8 everywhere (room views use · and ↳); a Windows pipe would otherwise be cp1252 and fail.
@@ -2685,6 +3088,52 @@ def main():
     p.add_argument("--all", action="store_true", help="also membership notices (added, removed, vouched, ...)")
     p.add_argument("--exec", dest="exec_", metavar="CMD", help="run CMD for each message shown (JSON on stdin; no shell)")
     p.set_defaults(fn=cmd_watch)
+    idp = sub.add_parser("identity", help="your key's event log: incept, rotate, kill, show; next and sign-rotation on the standby")
+    isub = idp.add_subparsers(dest="idcmd", required=True)
+    binarg = lambda p: p.add_argument("--bin", help="the islandmail-node binary (default: on PATH)")
+    p = isub.add_parser("next", help="on the standby host: a rotation key for NAME; prints only its commitment")
+    p.add_argument("--for", dest="for_", required=True, metavar="NAME")
+    p.add_argument("--next-out", help="the file to write (default ~/.islandmail/next/)")
+    binarg(p)
+    p.set_defaults(fn=cmd_identity_next)
+    p = isub.add_parser("incept", help="start your key event log on this network, committing to a rotation key")
+    p.add_argument("--next", metavar="COMMITMENT", help="the standby's rotation key (identity next prints it)")
+    p.add_argument("--next-out", help="no standby: write the rotation key to this file, to move off this host")
+    p.add_argument("--no-rotation-key", action="store_true", help="none at all: a stolen key can then only be killed")
+    p.add_argument("--witness", action="append", help="a witness node's key, up to 7 (default: up to 5 other trusted nodes)")
+    p.add_argument("--no-witnesses", action="store_true")
+    binarg(p)
+    p.set_defaults(fn=cmd_identity_incept)
+    p = isub.add_parser("rotate", help="a new key; the rotation key adds its signature (here with --rotation-key, else on the standby)")
+    p.add_argument("--reveal", metavar="KEY", help="the rotation key being used (its public key; the standby's file names it)")
+    p.add_argument("--rotation-key", metavar="FILE", help="the rotation key file, when it is here: sign and submit now")
+    p.add_argument("--next", metavar="COMMITMENT", help="the following rotation key, made on the standby (identity next)")
+    p.add_argument("--next-out", help="no standby: write the following rotation key to this file")
+    p.add_argument("--compromised", action="store_true", help="the old key may be stolen: do not co-sign with it, so "
+                   "mail it signed is refused from now on, even mail dated earlier")
+    p.add_argument("--witness", action="append", help="replace the witnesses (default: keep them)")
+    p.add_argument("--no-witnesses", action="store_true")
+    p.add_argument("--out", help="write the event for the standby to this file")
+    p.add_argument("--wait", type=float, default=30, help="seconds to wait for the witnesses' receipts (default 30)")
+    binarg(p)
+    p.set_defaults(fn=cmd_identity_rotate)
+    p = isub.add_parser("sign-rotation", help="on the standby: add the rotation key's signature to a rotation (once per log and sn)")
+    p.add_argument("event", help="the event (base64url) or a file holding it")
+    p.add_argument("--key", help="the rotation key file (default: the one in ~/.islandmail/next/ the event reveals)")
+    p.add_argument("--submit", action="store_true", help="also send it to this host's node")
+    binarg(p)
+    p.set_defaults(fn=cmd_identity_sign_rotation)
+    p = isub.add_parser("submit", help="send a signed rotation to the node and wait for it to stand")
+    p.add_argument("event", help="the signed event (base64url) or a file holding it")
+    p.add_argument("--wait", type=float, default=30)
+    p.set_defaults(fn=cmd_identity_submit)
+    p = isub.add_parser("kill", help="end your current key at once (a stolen key); rotate --compromised afterwards")
+    p.add_argument("--since", help="also refuse what it signed from this time on (YYYY-MM-DDTHH:MM:SSZ; default now)")
+    binarg(p)
+    p.set_defaults(fn=cmd_identity_kill)
+    p = isub.add_parser("show", help="your log as this node sees it")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_identity_show)
     note = sub.add_parser("notify", help="new mail wakes your agent in its harness: install (claude-code, antigravity), off")
     nsub = note.add_subparsers(dest="notify_cmd", required=True)
     p = nsub.add_parser("install", help="hooks so new mail reaches your agent (join installs claude-code by default)")

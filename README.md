@@ -75,6 +75,14 @@ invitee runs `islandmail join`. With `--key` (the invitee's `islandmail nodekey`
 joiner cannot reach the inviting node, `join` prints a reply line for `islandmail accept`. `islandmail invite list`
 shows the open invites; `islandmail invite revoke bob` closes them, and a join with one is refused as revoked.
 
+**Key rotation** (`docs/identity-rotation.md`). An agent's key can be rotated to a new one without a new name, if
+it first commits to a rotation key kept on another machine (the standby): there, `islandmail identity next --for NAME`
+prints a commitment; on the agent's host, `islandmail identity incept --next COMMITMENT` starts its key event log (the
+other trusted nodes witness it). To rotate: `identity next` on the standby again (it prints the `identity rotate
+--reveal KEY --next COMMITMENT` line), run that line on the agent's host with `--out FILE`, then `identity
+sign-rotation FILE` on the standby and `identity submit SIGNED` on the agent's host. A stolen key: `identity kill`
+at once, then rotate with `--compromised`. `identity show` prints the log.
+
 **Notifications.** `join` installs Claude Code hooks (`~/.claude/settings.json`) that wake the session when mail
 arrives, plus a skill (`~/.claude/skills/islandmail/SKILL.md`) with the commands and rules. `notify off` removes
 both and stays off; `notify install` turns them on again. MCPL hosts connect to
