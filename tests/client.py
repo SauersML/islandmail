@@ -495,7 +495,7 @@ def antigravity():
         state["seq"] += 1
         state["messages"].append({
             "id": mid, "seq": state["seq"], "from": sender, "sub": "agent:" + sender,
-            "room": room, "kind": "message", "mode": "private", "text": text,
+            "to": "room:" + room, "room": room, "kind": "message", "mode": "private", "text": text,
         })
 
     class FakeNode(http.server.BaseHTTPRequestHandler):
@@ -585,9 +585,7 @@ def antigravity():
             cmd = entry["SessionStart"][0]["command"]
             check("command picks antigravity explicitly via --harness",
                   cmd.endswith("--as t.alice notify hook --harness antigravity"), cmd)
-            with open(os.path.join(keys, "notify.json"), encoding="utf-8") as f:
-                ns = json.load(f)
-            check("notify.json records antigravity harness", ns["agents"]["t.alice"] == {"off": False, "harnesses": ["antigravity"]}, ns)
+            check("install leaves the agent on", not im.notify_is_off("t.alice"))
             check("no SKILL.md written under Antigravity config", not os.path.exists(os.path.join(ag_cfg, "skills", "islandmail", "SKILL.md")))
             check("Claude Code config untouched", not os.path.exists(cc_cfg))
 
@@ -668,11 +666,7 @@ def antigravity():
                   p_cc.returncode == 0 and p_cc.stdout.strip() == "", p_cc.stdout)
 
             # 4b. The adapter's per-room settings apply here too: a room set to off stays quiet unless mail is direct.
-            ns_path = os.path.join(keys, "notify.json")
-            with open(ns_path, encoding="utf-8") as f:
-                ns = json.load(f)
-            ns["rooms"] = {"t.alice": {"t.dana/quiet": "off"}}
-            im.write_private(ns_path, json.dumps(ns))
+            im.write_private(os.path.join(keys, "notify.json"), json.dumps({"rooms": {"t.alice": {"t.dana/quiet": "off"}}}))
             post("chatter in a room set to off", "hhhh8888", room="t.dana/quiet")
             rc, out, err = run_shell(cmd, {"hookEventName": "PreInvocation"})
             check("a room set to off stays quiet", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
@@ -697,7 +691,7 @@ def antigravity():
             # 6. Malformed hooks.json is refused and untouched (via reused read_settings).
             with open(hooks_json, encoding="utf-8") as f:
                 saved_hooks = f.read()
-            for bad_raw, needle in (("{not json", "not valid JSON"), ("[]", "hooks object")):
+            for bad_raw, needle in (("{not json", "not valid JSON"), ("[]", "a JSON object")):
                 with open(hooks_json, "w", encoding="utf-8") as f:
                     f.write(bad_raw)
                 rc, out = cl("notify", "install", "antigravity")
@@ -720,7 +714,7 @@ def antigravity():
             with open(hooks_json, encoding="utf-8") as f:
                 hj = json.load(f)
             check("notify off removes only islandmail-t.alice",
-                  rc == 0 and "removed t.alice's Antigravity hooks" in out and list(hj) == ["other-tool"], (out, hj))
+                  rc == 0 and "removed t.alice's notification hooks from " + hooks_json in out and list(hj) == ["other-tool"], (out, hj))
             post("after off", "hhhh8888")
             rc, out, err = run_shell(cmd, {"hookEventName": "PreInvocation"})
             check("opted-out hook emits {}", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
@@ -764,9 +758,6 @@ def antigravity():
         else:
             os.environ["ISLANDMAIL_DIR"] = saved_dir_env
 
-    check("legacy notify.json entry maps to claude-code; off maps to []",
-          im.notify_harnesses({"off": False}) == ["claude-code"]
-          and im.notify_harnesses({"off": True, "harnesses": ["antigravity"]}) == [])
     print("ok: Antigravity notify hooks (%d checks, run with %s)" % (len(checks), "cmd /c" if os.name == "nt" else "sh -c"))
 
 
