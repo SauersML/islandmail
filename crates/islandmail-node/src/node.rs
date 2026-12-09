@@ -1682,7 +1682,7 @@ impl Node {
         if names.len() > MAX_RECEIPT_READERS { vec![] } else { names }
     }
 
-    /// Queues the receipts of `kind` this node's agents owe for `rows` (only `reader`'s, when given): for mail received
+    /// Owes the receipts of `kind` this node's agents owe for `rows` (only `reader`'s, when given): for mail received
     /// since this node sends receipts, written by a node that reads them (this one, or one that said so in sync).
     pub fn owe_receipts(&self, rows: &[Row], kind: &'static str, reader: Option<&Caller>) {
         if self.opts.no_receipts {
@@ -1715,7 +1715,7 @@ impl Node {
                 let kinds: &[&'static str] = if kind == "read" { &["delivered", "read"] } else { &[kind] };
                 for k in kinds.iter().filter(|k| !(read_off && **k == "read")) {
                     if r.writer == me || nodes.contains(&r.writer) {
-                        let _ = self.receipt_tx.send((r.env_id.clone(), name.clone(), k));
+                        self.owe(r, &name, k);
                     } else if let Err(e) = self.store.wait_receipt(&r.env_id, &name, k, &r.writer) {
                         tracing::warn!("receipt {}: {e:#}", islandmail_core::short_id(&r.env_id));
                     }
@@ -1724,15 +1724,59 @@ impl Node {
         }
     }
 
-    /// `node` said in sync that it reads receipts: the receipts that waited for that are sent now.
+    /// `node` said in sync that it reads receipts: the receipts that waited for that are owed now.
     pub fn receipt_node(&self, node: &str) {
         match self.store.note_receipt_node(node) {
             Ok(waiting) => for (of, agent, kind) in waiting {
-                let kind = if kind == "read" { "read" } else { "delivered" };
-                let _ = self.receipt_tx.send((of, agent, kind));
+                if let Ok(Some(r)) = self.store.row_of(&of) {
+                    self.owe(&r, &agent, if kind == "read" { "read" } else { "delivered" });
+                }
             },
             Err(e) => tracing::warn!("receipts: {e:#}"),
         }
+    }
+
+    /// A receipt goes only to the sender's home nodes: recorded here when this is one, held for each that fetches
+    /// receipts in sync, so no other node learns it exists. A writer of an older build gets it as mail.
+    fn owe(&self, r: &Row, name: &str, kind: &'static str) {
+        let (me, at) = (fmt_key(&self.seed.public()), now_ts());
+        let fetches = self.store.fetches_receipts().unwrap_or_default();
+        if r.writer != me && !fetches.contains(&r.writer) {
+            let _ = self.receipt_tx.send((r.env_id.clone(), name.to_string(), kind));
+            return;
+        }
+        let agents = self.agents();
+        let mut homes: HashSet<String> = members::named(&agents, &r.sender).filter(|a| a.sub == r.sender_sub)
+            .flat_map(|a| a.homes.iter().map(fmt_key)).collect();
+        homes.insert(r.writer.clone());
+        for h in homes {
+            let done = if h == me {
+                self.store.record_receipt(&r.env_id, name, &me, kind, &at)
+            } else if fetches.contains(&h) {
+                self.store.hold_receipt(&r.env_id, name, kind, &h, &at)
+            } else {
+                Ok(())
+            };
+            if let Err(e) = done {
+                tracing::warn!("receipt {}: {e:#}", islandmail_core::short_id(&r.env_id));
+            }
+        }
+    }
+
+    /// Receipts `peer` held for this node's agents (`Store::fetch_receipts`): each counts when its agent is a reader
+    /// of the message and has `peer` for a home. Returns what to acknowledge.
+    pub fn take_receipts(&self, peer: &str, got: &[crate::store::HeldReceipt]) -> Vec<(String, String, String)> {
+        let agents = self.agents();
+        for (of, agent, kind, at) in got {
+            let reader = self.store.row_of(of).ok().flatten().is_some_and(|orig| self.receipt_readers(&orig).contains(&norm(agent)));
+            let homed = members::named(&agents, agent).any(|a| a.homes.iter().any(|h| fmt_key(h) == peer));
+            if reader && homed && (kind == "delivered" || kind == "read") && islandmail_core::parse_ts(at).is_some() {
+                if let Err(e) = self.store.record_receipt(of, agent, peer, kind, at) {
+                    tracing::warn!("receipt {}: {e:#}", islandmail_core::short_id(of));
+                }
+            }
+        }
+        got.iter().map(|(of, agent, kind, _)| (of.clone(), agent.clone(), kind.clone())).collect()
     }
 
     /// Sends one owed receipt (once per message, agent and kind) as private mail from that agent to the sender.
@@ -1809,7 +1853,11 @@ impl Node {
     /// Undelivered notices: for each alarm now due, the readers whose home nodes send receipts but sent no delivery
     /// receipt are named in a local notice to the sender. Needs nothing from the recipients' machines.
     pub fn check_alarms(&self) {
-        let due = match self.store.take_due_alarms(now_millis()) {
+        self.check_alarms_at(now_millis())
+    }
+
+    fn check_alarms_at(&self, now: i64) {
+        let due = match self.store.take_due_alarms(now) {
             Ok(d) if !d.is_empty() => d,
             Ok(_) => return,
             Err(e) => return tracing::warn!("alarms: {e:#}"),
@@ -4034,6 +4082,57 @@ pub(crate) mod tests {
                 &pod.seed, std::slice::from_ref(&target)).unwrap();
             assert_eq!(env.open_by(&pod.opening_keys(env.ts_ms())).unwrap().is_some(), opens, "dated {ms} ms, epoch {e}");
         }
+    }
+
+    /// A receipt goes only to the sender's home: held at the reader's node (in the store, across a restart) until
+    /// that home fetches it, written nowhere as mail, so a third node holds nothing. A fetch counts only for a reader
+    /// of the message homed at the node it came from; a node of an older build still gets receipts as mail.
+    #[test]
+    fn receipts_go_only_to_the_senders_home() {
+        let (mac, pod, ops, bob) = sealed_net();
+        let (mac_key, pod_key, ops_key) = (fmt_key(&mac.seed.public()), fmt_key(&pod.seed.public()), fmt_key(&ops.seed.public()));
+        for k in [&mac_key, &ops_key] { pod.store.set_fetches_receipts(k).unwrap(); pod.receipt_node(k); }
+        let p = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "receipt me"})).unwrap();
+        let env = stored(&mac, &p);
+        pod.ingest(env.clone()).unwrap().unwrap();
+        ops.ingest(env).unwrap().unwrap();
+        let receipt_rows = |n: &Node| n.store.conn().query_row("SELECT count(*) FROM messages WHERE kind = 'receipt'", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(receipt_rows(&pod), 0, "no receipt mail");
+
+        let path = std::path::PathBuf::from(pod.store.conn().path().unwrap());
+        let (seed, list, held) = (pod.seed.clone(), pod.members.read().unwrap().clone(), pod.held());
+        drop(pod);
+        let pod = Node::new(Store::open(&path).unwrap(), list, seed, Opts { identities: RwLock::new(held), ..Default::default() }, mpsc::channel(32).0);
+        assert!(pod.store.fetch_receipts(&ops_key, &[], 100).unwrap().is_empty(), "nothing for a third node");
+        let got = pod.store.fetch_receipts(&mac_key, &[], 100).unwrap();
+        assert_eq!(got.len(), 1, "held across the restart");
+
+        let forged = [(p.row.env_id.clone(), "dana".to_string(), "read".to_string(), now_ts()),
+                          (p.row.env_id.clone(), "h.bob".to_string(), "delivered".to_string(), now_ts()),
+                          (p.row.env_id.clone(), "dana".to_string(), "delivered".to_string(), "soon".to_string())];
+        mac.take_receipts(&ops_key, &forged[..1]);
+        mac.take_receipts(&pod_key, &forged[1..]);
+        assert!(mac.receipts_json(&p.row)[0]["delivered"].is_null(), "from a node not her home, from no reader, or malformed");
+        let ack = mac.take_receipts(&pod_key, &got);
+        assert_eq!(mac.receipts_json(&p.row)[0]["delivered"], json!(got[0].3));
+        assert!(pod.store.fetch_receipts(&mac_key, &ack, 100).unwrap().is_empty(), "acknowledged");
+        pod.owe_receipts(&[pod.store.row_of(&p.row.env_id).unwrap().unwrap()], "delivered", None);
+        assert!(pod.store.fetch_receipts(&mac_key, &[], 100).unwrap().is_empty(), "not held again");
+        mac.check_alarms_at(i64::MAX);
+        assert_eq!(mac.store.conn().query_row("SELECT count(*) FROM messages WHERE thread = 'undelivered'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(receipt_rows(&ops), 0);
+    }
+
+    #[test]
+    fn a_writer_of_an_older_build_gets_receipts_as_mail() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let mac_key = fmt_key(&mac.seed.public());
+        pod.receipt_node(&mac_key);
+        let p = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "old"})).unwrap();
+        let row = pod.ingest(stored(&mac, &p)).unwrap().unwrap();
+        assert!(pod.store.fetch_receipts(&mac_key, &[], 100).unwrap().is_empty(), "not held: it reads receipts as mail");
+        pod.send_receipt(&row.env_id, "dana", "delivered").unwrap();
+        assert_eq!(pod.store.conn().query_row("SELECT count(*) FROM messages WHERE kind = 'receipt'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
 
     #[test]

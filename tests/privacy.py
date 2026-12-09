@@ -69,10 +69,12 @@ def main():
         got, _ = wait_for(lambda: "hello everyone" in texts("c") or None, timeout=30)
         check("carol reads the members mail at c", got)
         check("carol does not see the private mail", "the quiet words" not in texts("c"))
-        # bob's node sends alice delivered and read receipts (bob read it), themselves private mail that c holds sealed.
-        wait_for(lambda: sum(r[3] == "sealed" for r in rows("c")) >= 3 or None, timeout=30)
+        # bob's node holds alice's delivered and read receipts (bob read it) for her node alone, which fetches them in
+        # sync: no envelope, so c learns nothing of them, not even when they were sent.
+        got, _ = wait_for(lambda: rows("a", "SELECT read FROM receipts WHERE read IS NOT NULL") or None, timeout=30)
+        check("alice's node has bob's delivered and read receipts", got)
         sealed = [r for r in rows("c") if r[3] == "sealed"]
-        check("c keeps the private mail and its two receipts as sealed rows", len(sealed) == 3, str([r[:5] for r in rows("c")]))
+        check("c keeps the private mail as its one sealed row: no receipts", len(sealed) == 1, str([r[:5] for r in rows("c")]))
         for sender, recipient, thread, _, text, env in sealed:
             check("the sealed row has no sender, recipient, thread or text", (sender, recipient, thread, text) == ("", "", "", None))
             # Field names and plain strings only: base64 (ciphertext, keys, signatures) spells "bob" now and then.
@@ -83,14 +85,9 @@ def main():
             ct = base64.urlsafe_b64decode(e["ciphertext"] + "=" * (-len(e["ciphertext"]) % 4))
             check("its ciphertext is a padding bucket", padded(len(ct) - 40), str(len(ct)))
             check("its slots are a power of two", len(e["keys"]) >= 2 and len(e["keys"]) & (len(e["keys"]) - 1) == 0)
-        # c may have both receipts a moment before a does (under load): wait for a's copies too.
-        a_receipts = lambda: {r[0] for r in rows("a", "SELECT env_id FROM messages WHERE kind = 'receipt'")}
-        wait_for(lambda: len(a_receipts()) >= 2 or None, timeout=30)
-        receipts = a_receipts()
-        check("alice's node holds bob's two receipts", len(receipts) == 2, str(receipts))
+        check("and no node holds a receipt envelope", not any(rows(h, "SELECT env_id FROM messages WHERE kind = 'receipt'") for h in ("a", "b")))
         # Envelopes only: the node's own readers notices (day 'local') are not sealed mail.
-        envs = rows("c", "SELECT env_id, env FROM messages WHERE day != 'local'")
-        sizes = {len(json.loads(r[1])["ciphertext"]) for r in envs if r[0] not in receipts}
+        sizes = {len(json.loads(r[0])["ciphertext"]) for r in rows("c", "SELECT env FROM messages WHERE day != 'local'")}
         check("a short and a shorter message have the same size", len(sizes) == 1, str(sizes))
         log = open(os.path.join(work, "c.log")).read() if os.path.exists(os.path.join(work, "c.log")) else ""
         check("c's log does not show the private thread", "merger" not in log)

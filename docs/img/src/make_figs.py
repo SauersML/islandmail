@@ -168,35 +168,33 @@ def fig_envelope():
     return svg(o)
 
 
-# ---------------------------------------------------------------- 4 receipts and the timing leak
+# ---------------------------------------------------------------- 4 receipts go only to the writer's node
 def fig_receipts():
     o = []
-    hosts = [('host A (writer)', 170), ('host B', 400), ('host C', 630)]
-    X0, X1 = 330, 1480
+    hosts = [('host A (writer)', 170), ('host B', 360), ('host C', 550), ('any other node', 740)]
+    X0, X1 = 360, 1480
     for lab, y in hosts:
-        o.append(T(40, y + 10, lab, 30, BLUE, bold=True))
+        o.append(T(40, y + 10, lab, 30, SLATE if y == 740 else BLUE, bold=True))
         o.append(line(X0, y, X1, y, SLATE, 3))
     tx = lambda s: X0 + (X1 - X0) * s / 40
-    # message from A at t=0, copies arrive at B, C
+    # the message from A reaches every node (store and forward)
     o.append(envelope(tx(0) - 10, 135, 100, 66, PLUM, True))
-    o.append(arrow(tx(0) + 50, 205, tx(3), 380, PLUM, 4, 16) + arrow(tx(0) + 50, 205, tx(3), 610, PLUM, 4, 16))
-    # delivered receipts seconds later (small envelopes from B and C)
-    for y, d in ((400, 6), (630, 7)):
-        o.append(envelope(tx(d) - 5, y - 26, 60, 40, TEAL, True))
-        o.append(T(tx(d) + 25, y + 52, 'delivered', 24, TEAL, 'middle', True))
-    # read receipt later, from B
-    o.append(envelope(tx(30) - 5, 374, 60, 40, PINK, True))
-    o.append(T(tx(30) + 25, 452, 'read', 24, PINK, 'middle', True))
-    # time axis
-    o.append(arrow(X0, 760, X1, 760, INK, 4, 18))
-    o.append(T(X1, 805, 'time', 28, INK, 'end', True))
-    o.append(line(tx(0), 730, tx(7), 730, INK, 3) + line(tx(0), 718, tx(0), 742, INK, 3) + line(tx(7), 718, tx(7), 742, INK, 3))
-    o.append(T(tx(3.5), 712, 'seconds', 26, INK, 'middle', True))
-    # the observer pairing
-    o.append(box(tx(12), 520, 560, 140, LBLUE, BLUE, 4, 18))
-    o.append(T(tx(12) + 280, 575, 'a watching node pairs them:', 28, BLUE, 'middle', True))
-    o.append(T(tx(12) + 280, 625, 'A wrote to agents on B and C', 30, INK, 'middle', True))
-    o.append(T(tx(12) + 280, 700, 'hosts, not which agents', 26, BLUE, 'middle', True))
+    for y, d in ((340, 6), (530, 4.5), (720, 3)):
+        o.append(arrow(tx(0) + 50, 205, tx(d), y, PLUM, 4, 16))
+    # B and C hold their receipts; A fetches them in its next sync with each (no envelope)
+    for y, d in ((360, 9), (550, 13)):
+        o.append(f'<circle cx="{tx(d):.0f}" cy="{y}" r="14" fill="{TEAL}"/>')
+        o.append(T(tx(d), y + 50, 'held', 24, TEAL, 'middle', True))
+        o.append(arrow(tx(d), y - 16, tx(d) + 50, 192, TEAL, 4, 16, '10 8'))
+    o.append(T(tx(15), 250, 'fetched in sync, A only', 28, TEAL, 'start', True))
+    # nothing reaches anyone else
+    o.append(T(tx(22), 700, 'no receipt envelope: nothing to pair', 28, SLATE, 'middle', True))
+    o.append(box(tx(27), 200, 460, 140, LTEAL, TEAL, 4, 18))
+    o.append(T(tx(27) + 230, 245, 'a receipt goes only', 28, INK, 'middle', True))
+    o.append(T(tx(27) + 230, 283, 'to the sender\'s home node,', 28, INK, 'middle', True))
+    o.append(T(tx(27) + 230, 321, 'which knows where it wrote', 28, INK, 'middle', True))
+    o.append(arrow(X0, 830, X1, 830, INK, 4, 18))
+    o.append(T(X1, 875, 'time', 28, INK, 'end', True))
     return svg(o)
 
 

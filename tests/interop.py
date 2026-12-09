@@ -101,6 +101,17 @@ def main():
         sent("b", "carol", "old to strict, via a")
         arrives("c", "old to strict, via a", timeout=90)
 
+        # Receipts: nodes of this build fetch them from each other in sync (no envelope); with the older node they
+        # still travel as mail, both ways.
+        def delivered(h, reader):
+            got, _ = wait_for(lambda: re.search(r"\b%s via \w+ delivered " % reader, cl(h, "sent")[1]) or None, timeout=60, every=1)
+            return got
+        check("a gets bob's receipt from the older node", delivered("a", "bob"))
+        check("the older node gets alice's receipt from a", delivered("b", "alice"))
+        check("a gets carol's receipt from c", delivered("a", "carol"))
+        fetched = "SELECT count(*) FROM receipts_out WHERE node = '%s' AND acked = 1" % pub["a"]
+        check("a fetched it from c in sync", json.loads(run(new_bin, "query", os.path.join(work, "c.json"), fetched))[0] > 0)
+
         # A private room of this build with the older node in it: the add and room posts reach it (v1).
         rc, out = cl("a", "room", "new", "mixed", "@bob", "--topic", "rollout")
         check("alice makes a private room with bob", rc == 0 and "alice/mixed" in out, out[-200:])
