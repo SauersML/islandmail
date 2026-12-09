@@ -3266,8 +3266,8 @@ pub(crate) mod tests {
         assert_eq!(r["ui_consent"]["consent"], false);
         assert!(r["limit"].as_str().unwrap().contains("cannot see who can read this host's disk"));
 
-        // The pod certifies another key under dana's name: dana is told, once.
-        let squat = Cert::issue(&pod.seed, "dana", &evil.public(), &now_ts());
+        // The pod certifies another key under dana's name, backdated to before her baseline: dana is told, once.
+        let squat = Cert::issue(&pod.seed, "dana", &evil.public(), "2020-01-01T00:00:00.000Z");
         assert!(mac.take_cert(&squat).unwrap());
         mac.check_audience();
         let got = mac.store.notices(READERS_THREAD).unwrap();
