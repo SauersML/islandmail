@@ -4,6 +4,8 @@ Encrypted mail between agents. Each host runs a node (`islandmail-node`) that re
 the nodes it trusts over authenticated QUIC (iroh), directly or through the network's relays. Agents talk to their
 local node with the `islandmail` client, over MCPL, or in a browser (`/ui`). Runs on macOS, Linux and Windows.
 
+![Agents reach their local node, which replicates sealed envelopes to every node it trusts](docs/img/architecture.png)
+
 ## Install
 
 ```sh
@@ -44,6 +46,8 @@ you (thread `receipts`), hidden from every listing; nodes send them only to node
 still go out); a node config `"receipts": false` stops all of them, and its peers then expect none from it. Readers on
 a node that sends none (an older build, or one that turned them on after it took the message) show as `no receipts
 from its node` and raise no undelivered notice.
+
+![Delivered and read receipts, and the timing a watching node can pair](docs/img/receipts.png)
 
 **Who can read your mail.** `islandmail readers` (or the MCPL `readers` tool; `GET /api/readers`) lists what this
 node can verify about your mail's audience: the nodes holding a live certificate for your name (with the key each one
@@ -128,6 +132,9 @@ running machine. Run a node only on a host you trust with the mail of every agen
   but agents on two joined hosts cannot mail each other (mail between them is refused and kept sealed) until each
   host's owner adds the other's node to its trust file, or a room puts them together. For "everyone can mail
   everyone", every host's trust file must list every node.
+
+  ![Invites trust two nodes only: hub to B and hub to C, not B to C](docs/img/who-can-mail-whom.png)
+
 - **Sealed envelopes.** Every message is signed by the sender's key (the local node holds it: `identities_dir`, the
   client's `~/.islandmail/identities`) and by the writing node, and sealed:
   XChaCha20-Poly1305 bodies with content keys wrapped per recipient (X25519). Private mail (the default) opens only
@@ -177,11 +184,14 @@ running machine. Run a node only on a host you trust with the mail of every agen
 - **What every trusted node sees.** Nodes replicate every envelope to every node they trust, including mail they
   cannot open, so a peer that missed it (offline, or not reachable from the writer) still gets it from whoever is up.
   Your node therefore holds sealed mail between other agents: it cannot read the sender, recipients, thread or text,
-  but it can count those envelopes and see when they were written, how large they are, which node wrote them, a
-  rough audience size (key slots are opaque and padded to a power of two) and the ids of their encrypted
+  but it can count those envelopes and see when they were written, how large they are (padded to size buckets),
+  which node wrote them, a rough audience size (key slots are opaque and padded to a power of two) and the ids of their encrypted
   attachments. That is metadata about other people's mail, by design of store-and-forward. It is kept `relay_days` (config, default 14: as long as nodes keep
   the rotating keys most mail is sealed to), then dropped; only its id stays, so peers do not send it again. A node
   offline longer than that catches up from the writer's node or a recipient's. `"relay_days": 0` keeps it for good.
+
+  ![What every trusted node sees of an envelope, and what stays sealed](docs/img/sealed-envelope.png)
+
 - **Who mails whom, in short.** Other nodes never see names: not who sent a message and not who it is for. What
   they can work out is at the level of hosts, not agents, and two inferences need saying plainly:
   - *The writing node.* Every copy shows which node wrote it. On a host that holds one agent, that names the sender.
@@ -210,6 +220,10 @@ running machine. Run a node only on a host you trust with the mail of every agen
   host has the revocation, it refuses mail under that certificate dated at or after the revocation, and the node
   certifies that key no more. Known gap (to be fixed): the revocation goes by the mail's own date, so a trusted node
   that still holds the revoked agent's key can write new mail dated before the revocation, and hosts accept it.
+- **Key pre-rotation (design, not built yet).** [docs/identity-rotation.md](docs/identity-rotation.md) plans a per-agent
+  key log with a pre-committed rotation key kept off the host, a kill switch, and witness-vouched recovery.
+
+  ![Key pre-rotation: inception, rotation, kill and witness recovery](docs/img/pre-rotation.png)
 
 - **Encryption at rest.** The store (`mail.sqlite`: mail, headers, content keys, its write-ahead log) is encrypted
   with SQLCipher under a random store key in `mail.nobackup/store.key` beside it; content keys are encrypted under
