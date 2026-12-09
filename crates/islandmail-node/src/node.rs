@@ -3217,7 +3217,7 @@ pub(crate) mod tests {
         let (_node, alice, _b, mut list, _rx) = setup();
         let (bob, shadow) = (Seed::generate(), Seed::generate());
         for (n, s) in [("a.bob", &bob), ("a.shadow", &shadow)] {
-            list.members.push(Member { name: n.into(), sub: format!("agent:{n}"), key: fmt_key(&s.public()) });
+            list.members.push(Member { name: n.into(), sub: format!("agent:{n}"), key: fmt_key(&s.public()), aid: None, kel_sn: None });
         }
         let agents = list.agents(&[], &|_| None, 0);
         // `to` names shadow too, but the sender signed only bob's key as who may read it.
