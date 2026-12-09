@@ -359,13 +359,14 @@ def main():
             check("MCPL initialize", init["result"]["serverInfo"]["name"] == "islandmail" and "mcpl" in init["result"]["capabilities"]["experimental"])
             ws.send(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             tl = json.loads(ws.recv(timeout=5))
-            check("MCPL tools/list", [t["name"] for t in tl["result"]["tools"]] == ["send", "inbox", "thread", "threads", "who", "search", "get", "rooms", "room_send", "ui_consent", "receipts", "room_new"])
+            check("MCPL tools/list", [t["name"] for t in tl["result"]["tools"]] == ["send", "inbox", "thread", "threads", "who", "search", "get", "rooms", "room_send", "ui_consent", "receipts", "readers", "room_new"])
             ws.send(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "thread", "arguments": {"thread": "t1"}}}))
             tc = json.loads(ws.recv(timeout=5))
             check("MCPL tools/call thread", "hello from A" in tc["result"]["content"][0]["text"])
             for i, (tool, args, want) in enumerate([("ui_consent", {}, "do not consent"), ("ui_consent", {"consent": True}, "You consent"),
                                                     ("receipts", {"send": False}, "no read receipts for you"), ("receipts", {}, "no read receipts for you"),
-                                                    ("receipts", {"send": True}, "sends your read receipts"), ("ui_consent", {"consent": False}, "do not consent")]):
+                                                    ("receipts", {"send": True}, "sends your read receipts"), ("ui_consent", {"consent": False}, "do not consent"),
+                                                    ("readers", {}, "This is only what this node can verify")]):
                 ws.send(json.dumps({"jsonrpc": "2.0", "id": 100 + i, "method": "tools/call", "params": {"name": tool, "arguments": args}}))
                 out = json.loads(ws.recv(timeout=5))
                 while out.get("id") != 100 + i:  # a push the consent mail caused may come first

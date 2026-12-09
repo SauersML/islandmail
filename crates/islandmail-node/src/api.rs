@@ -67,6 +67,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/room-read", axum::routing::post(room_read))
         .route("/api/ui-consent", get(ui_consents).post(ui_consent))
         .route("/api/receipts", get(receipts_setting).post(set_receipts))
+        .route("/api/readers", get(readers))
         .route("/api/ui-sessions", axum::routing::post(ui_session))
         .route("/ui", get(crate::ui::page))
         .route("/ui/api/me", get(crate::ui::me))
@@ -557,6 +558,12 @@ async fn set_receipts(State(s): State<AppState>, who: Caller, body: Bytes) -> Re
     let v = parse_json(&body)?;
     let send = v["send"].as_bool().ok_or_else(|| ApiError::new(400, "send must be true or false"))?;
     let out = blocking(&s.node, move |n| n.set_receipts(&who, send)).await?;
+    Ok(json_resp(out, 200))
+}
+
+/// GET /api/readers: who can read the caller's mail, as far as this node can verify it (`Node::readers`).
+async fn readers(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError> {
+    let out = blocking(&s.node, move |n| n.readers(&who)).await?;
     Ok(json_resp(out, 200))
 }
 

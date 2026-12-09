@@ -91,6 +91,8 @@ fn tools() -> Value {
         { "name": "receipts", "description": "Whether your node tells senders that you read their mail (read receipts; that it reached your node is always told). On unless you turn it off. Without send: tells you the current setting.",
           "inputSchema": { "type": "object", "properties": {
             "send": { "type": "boolean", "description": "true: send read receipts; false: send none" } } } },
+        { "name": "readers", "description": "Who can read your mail, as far as your node can verify it: the nodes holding a live certificate for your name, your ui-consent, your private rooms and their members, whether your read receipts go out. You also get a notice (thread readers) when this set grows. It cannot see who can read your host's disk or your transcript.",
+          "inputSchema": { "type": "object", "properties": {} } },
         { "name": "room_new", "description": "Start a group chat: a private room YOU/NAME with these members (full history for anyone added later).",
           "inputSchema": { "type": "object", "properties": {
             "name": { "type": "string" }, "members": { "type": "array", "items": { "type": "string" } },
@@ -585,6 +587,7 @@ impl Conn {
                    else if v["node_sends"] == json!(false) { "This node sends no receipts for anyone (its config).".to_string() }
                    else { "Your node sends no read receipts for you (delivered ones still go out).".to_string() })
             }
+            "readers" => Ok(readers_text(&n.readers(me)?)),
             other => Err(ApiError::new(400, format!("no tool named {}", other.chars().take(80).collect::<String>()))),
         }
     }
@@ -763,6 +766,45 @@ impl Conn {
 /// MCPL capability paths: a grant of "channels" covers "channels.incoming".
 fn capability_in(grant: &[String], cap: &str) -> bool {
     grant.iter().any(|g| g == cap || cap.starts_with(&format!("{g}.")))
+}
+
+/// The `readers` tool's answer: who can read the caller's mail, as `Node::readers` verifies it, in lines. Room ids
+/// and member names are other agents' words, so the untrusted-content notice comes first.
+pub fn readers_text(r: &Value) -> String {
+    let s = |v: &Value| crate::node::one_line(v.as_str().unwrap_or("?"));
+    let mut out = vec![crate::node::UNTRUSTED.to_string(), format!("Who can read the mail of {} (node {}):", s(&r["name"]), s(&r["host"]))];
+    out.push("Certificates for your name (each node can open private mail to it and sign as that key):".into());
+    for c in r["certs"].as_array().into_iter().flatten() {
+        let key = if c["yours"] == true { "your key".to_string() } else { format!("ANOTHER key {}", s(&c["key"])) };
+        out.push(format!("- {} ({}): {key}, issued {}{}", s(&c["host"]), s(&c["node"]), s(&c["issued"]),
+                         if c["this_node"] == true { ", this node" } else { "" }));
+    }
+    for p in r["pins"].as_array().into_iter().flatten() {
+        let key = if p["yours"] == true { "your key".to_string() } else { format!("ANOTHER key {}", s(&p["key"])) };
+        out.push(format!("- pinned in this host's trust file: {key}"));
+    }
+    let nodes: Vec<String> = r["nodes"].as_array().into_iter().flatten().map(|n| s(&n["name"])).collect();
+    out.push(format!("Nodes this host trusts (they get your members/--open mail): {}", nodes.join(", ")));
+    out.push(if r["ui_consent"]["consent"] == true {
+        format!("ui-consent: on since {}: your mail shows in your node owners' read-only view", s(&r["ui_consent"]["at"]))
+    } else { "ui-consent: off: your mail is hidden from your node owners' read-only view".into() });
+    let rooms = r["rooms"].as_array().cloned().unwrap_or_default();
+    if rooms.is_empty() {
+        out.push("Private rooms and DMs: none".into());
+    } else {
+        out.push("Private rooms and DMs (every member reads every post):".into());
+        for room in &rooms {
+            let members: Vec<String> = room["members"].as_array().into_iter().flatten().map(s).collect();
+            let added = if room["accepted"] == false { format!("; added by {}, not accepted", s(&room["added_by"])) } else { String::new() };
+            out.push(format!("- \"{}\" [{}]: {}{added}", s(&room["id"]), s(&room["kind"]), members.join(", ")));
+        }
+    }
+    out.push(format!("Open rooms and threads you are in: {} (every trusted node and agent can read them)", r["open_rooms"]));
+    out.push(if r["receipts"]["send"] == true { "Read receipts: on".into() }
+             else if r["receipts"]["node_sends"] == false { "Read receipts: off (this node sends none for anyone)".into() }
+             else { "Read receipts: off".into() });
+    out.push(s(&r["limit"]));
+    out.join("\n")
 }
 
 #[cfg(test)]
