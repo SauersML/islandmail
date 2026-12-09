@@ -162,22 +162,84 @@ function gate(title, intro) {
   c.append(el('h2', null, title), el('p', null, intro), el('code', null, 'islandmail ui --node CONFIG'), el('code', null, 'islandmail ui'));
   g.append(c); document.body.append(g);
 }
-const expired = () => { ssSet('amui.k', null); gate('Link expired', 'This link expired. Get a new one on the host with:'); };
-async function call(path, body) {
-  const opt = { headers: { Authorization: 'Bearer ui.' + KEY }, cache: 'no-store' };
-  if (body !== undefined) { opt.method = 'POST'; opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
-  const r = await fetch(path, opt);
+const expired = () => { ssSet('amui.k', null); C = null; gate('Link expired', 'This link expired. Get a new one on the host with:'); };
+
+/* Every call is sealed end to end (see ui.rs): one POST /ui/api/x holding id || nonce || AES-GCM(request), answered by
+   nonce || AES-GCM(answer), both padded to a size bucket. The key K in the fragment is never sent. Exactly one call goes
+   out per TICK, whether or not the tab is visible: the next queued one, or a ping. So what sits between the page and
+   the node (a tunnel) sees neither the mail nor when someone is reading it. */
+const TICK = 1500, MIN_REQUEST = 1024, Q = [];
+const te = new TextEncoder(), td = new TextDecoder();
+let C = null, SKEW = 0, ticks = 0;
+const b64uDec = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0));
+const b64u = b => btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+async function derive() {
+  const hk = await crypto.subtle.importKey('raw', b64uDec(KEY), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const mac = async l => new Uint8Array(await crypto.subtle.sign('HMAC', hk, te.encode('islandmail ui ' + l)));
+  const aes = async l => crypto.subtle.importKey('raw', await mac(l), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  return { id: (await mac('id')).slice(0, 16), request: await aes('request'), response: await aes('response') };
+}
+function frame(data, min) {
+  let n = Math.max(min, data.length + 4), size = 1; while (size < n) size *= 2;
+  const out = new Uint8Array(size); new DataView(out.buffer).setUint32(0, data.length); out.set(data, 4); return out;
+}
+const unframe = b => b.subarray(4, 4 + new DataView(b.buffer, b.byteOffset).getUint32(0));
+async function exchange(q) {
+  const rid = b64u(crypto.getRandomValues(new Uint8Array(16)));
+  const inner = { t: Date.now() + SKEW, r: rid, m: q.body === undefined ? 'GET' : 'POST', p: q.path, b: q.body === undefined ? null : q.body };
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: C.id }, C.request,
+                                                        frame(te.encode(JSON.stringify(inner)), MIN_REQUEST)));
+  const body = new Uint8Array(16 + 12 + ct.length); body.set(C.id); body.set(iv, 16); body.set(ct, 28);
+  const r = await fetch('/ui/api/x', { method: 'POST', body, cache: 'no-store', headers: { 'Content-Type': 'application/octet-stream' } });
   if (r.status === 401) { expired(); throw new Error('link expired'); }
-  const raw = await r.text();
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const buf = new Uint8Array(await r.arrayBuffer());
+  const pt = unframe(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.subarray(0, 12), additionalData: C.id },
+                                                                C.response, buf.subarray(12))));
+  const hl = new DataView(pt.buffer, pt.byteOffset).getUint32(0), h = JSON.parse(td.decode(pt.subarray(4, 4 + hl)));
+  if (h.r !== rid) throw new Error('mismatched answer');
+  if (typeof h.t === 'number') SKEW = h.t - Date.now();
+  return { h, data: pt.subarray(4 + hl) };
+}
+async function send(q) {
+  try {
+    const out = await exchange(q);
+    if (out.h.s === 409 && !q.again) { q.again = true; Q.unshift(q); return; } // clock corrected: once more
+    if (q.res) q.res(out);
+  } catch (e) { if (q.rej) q.rej(e); }
+}
+function tick() {
+  if (!C) return; // expired: nothing more to ask
+  ticks++;
+  if (S.me) { if (ticks % 2 === 0) pollRoom(); else if (ticks % 4 === 1) pollRooms(); } // a room every 3 s, the list every 6 s
+  send(Q.shift() || { path: '/ui/api/ping' });
+}
+function startTicks() {
+  tick();
+  // A worker's timer is not slowed down in a background tab, so the calls keep their pace when the tab is hidden.
+  try {
+    const w = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), ' + TICK + ')'], { type: 'text/javascript' })));
+    w.onmessage = tick; return;
+  } catch (e) {}
+  setInterval(tick, TICK);
+}
+const queue = (path, body) => new Promise((res, rej) => Q.push({ path, body, res, rej }));
+async function call(path, body) {
+  const { h, data } = await queue(path, body);
+  const raw = td.decode(data);
   let j = {}; try { j = JSON.parse(raw); } catch (e) {}
-  if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+  if (h.s === 401) { expired(); throw new Error('link expired'); }
+  if (h.s < 200 || h.s >= 300) throw new Error(j.error || ('HTTP ' + h.s));
   return { j, raw };
 }
 const qs = o => Object.entries(o).filter(([, v]) => v != null).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
 function fileUrl(id) {
   if (!/^[0-9a-f]{64}$/i.test(id)) return Promise.reject(new Error('bad id'));
-  return fetch('/ui/api/files/' + id, { headers: { Authorization: 'Bearer ui.' + KEY }, cache: 'no-store' })
-    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.blob(); }).then(b => URL.createObjectURL(b));
+  return queue('/ui/api/files/' + id).then(({ h, data }) => {
+    if (h.s !== 200) throw new Error('HTTP ' + h.s);
+    return URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
+  });
 }
 
 /* ---------- formatting ---------- */
@@ -355,7 +417,10 @@ function foot() {
   const who = me.node_view ? 'All mail on ' + me.name + ', read only' : me.name + (me.post ? '' : ', read only');
   $('foot').textContent = who + '. ' + fresh;
 }
+let roomsBusy = false;
 async function pollRooms() {
+  if (roomsBusy) return;
+  roomsBusy = true;
   try {
     const { j, raw } = await call('/ui/api/rooms');
     S.okAt = Date.now();
@@ -365,7 +430,7 @@ async function pollRooms() {
       fillWho();
     }
     renderList();
-  } catch (e) {}
+  } catch (e) {} finally { roomsBusy = false; }
   foot();
 }
 
@@ -647,11 +712,17 @@ findEl.addEventListener('input', renderList);
 findEl.addEventListener('keydown', ev => { if (ev.key === 'Escape') { findEl.value = ''; renderList(); } });
 whoEl.addEventListener('change', renderList);
 $('new').onclick = newConversation;
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { pollRooms(); pollRoom(); } });
 async function boot() {
   if (!KEY) { gate('Islandmail', 'Open this page with the link printed on the host by:'); return; }
+  if (!(window.crypto && crypto.subtle)) {
+    gate('Needs https', 'This page encrypts its calls, which browsers allow only over https (a tunnel) or on this machine. Open the link that way, or get a new one with:');
+    return;
+  }
   blank('');
-  try { S.me = (await call('/ui/api/me')).j; } catch (e) { return; }
+  try { C = await derive(); } catch (e) { expired(); return; }
+  const me = call('/ui/api/me');
+  startTicks();
+  try { S.me = (await me).j; } catch (e) { return; }
   $('new').hidden = !canPost();
   const dl = $('people'); for (const a of S.me.agents || []) { if (a !== S.me.name) { const o = el('option'); o.value = a; dl.append(o); } }
   await pollRooms();
@@ -659,8 +730,6 @@ async function boot() {
   if (want) openRoom(want);
   else if (S.rooms.length && window.matchMedia('(min-width: 701px)').matches) openRoom(newest().id);
   else blank(S.rooms.length ? '' : 'No mail yet.');
-  setInterval(() => { if (!document.hidden) pollRooms(); else foot(); }, 5000);
-  setInterval(() => { if (!document.hidden) pollRoom(); }, 3000);
   setInterval(foot, 1000);
 }
 boot();

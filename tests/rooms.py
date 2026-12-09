@@ -14,6 +14,8 @@ Needs `websockets` (pip) for the MCPL checks.
 """
 import argparse
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -22,11 +24,52 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from two_nodes import RESULTS, Node, agent_token, check, free_port, req, run, wait_for, work_directory  # noqa: E402
+
+
+def ui_call(port, key, method, path, body=None, t=None, rid=None, raw=None):
+    """One sealed /ui call, as the page makes it (see ui.rs): (outer status, inner status, JSON, sealed request, answer).
+    `raw` sends those exact bytes instead (a replayed or altered request)."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    k = base64.urlsafe_b64decode(key + "=" * (-len(key) % 4))
+    mac = lambda label: hmac.new(k, b"islandmail ui " + label, hashlib.sha256).digest()  # noqa: E731
+    vid, kq, ks = mac(b"id")[:16], mac(b"request"), mac(b"response")
+    if raw is None:
+        inner = json.dumps({"t": int(time.time() * 1000) if t is None else t, "r": rid or base64.urlsafe_b64encode(os.urandom(16)).decode(),
+                            "m": method, "p": path, "b": body}).encode()
+        framed = len(inner).to_bytes(4, "big") + inner
+        size = 1024
+        while size < len(framed):
+            size *= 2
+        nonce = os.urandom(12)
+        raw = vid + nonce + AESGCM(kq).encrypt(nonce, framed.ljust(size, b"\0"), vid)
+    r = urllib.request.Request("http://127.0.0.1:%d/ui/api/x" % port, data=raw, method="POST",
+                               headers={"Content-Type": "application/octet-stream"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            st, sealed = resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, None, {}, raw, e.read()
+    plain = AESGCM(ks).decrypt(sealed[:12], sealed[12:], vid)
+    plain = plain[4:4 + int.from_bytes(plain[:4], "big")]
+    hl = int.from_bytes(plain[:4], "big")
+    head, data = json.loads(plain[4:4 + hl]), plain[4 + hl:]
+    try:
+        j = json.loads(data or b"{}")
+    except ValueError:
+        j = {}
+    return st, head["s"], j, raw, sealed
+
+
+def ui_req(method, port, path, key, body=None):
+    """(status, JSON) of a sealed /ui call, like `req` for the rest of the API."""
+    _, st, j, _, _ = ui_call(port, key, method, path, body)
+    return st, j
 
 SYNC = 2
 
@@ -256,13 +299,13 @@ def main():
         rc, out = cl("alice", "ui")
         key = out.split("#k=")[1].split()[0] if "#k=" in out else ""
         check("islandmail.py ui prints a link with a view key", rc == 0 and key, out[-160:])
-        st, body = req("GET", api["mac"], "/ui/api/rooms", "ui." + key)
+        st, body = ui_req("GET", api["mac"], "/ui/api/rooms", key)
         ids = {r["id"]: r for r in body.get("rooms", [])}
         check("/ui/api/rooms lists the viewer's rooms", st == 200 and {"alice/plan", "alice/quiet", "release", dm} <= set(ids),
               str(sorted(ids)))
         check("with members and unread counts", ids.get("alice/plan", {}).get("members") == ["alice", "ops.bob"]
               and "unread" in ids.get("alice/plan", {}), json.dumps(ids.get("alice/plan"))[:240])
-        st, body = req("GET", api["mac"], "/ui/api/messages?room=alice/plan&limit=50", "ui." + key)
+        st, body = ui_req("GET", api["mac"], "/ui/api/messages?room=alice/plan&limit=50", key)
         check("/ui/api/messages returns the room and its messages", st == 200 and body["room"]["kind"] == "private"
               and any(m["text"] == "secret one" for m in body["messages"]), str(st))
         cli_order = [m["env"] for m in (js("alice", "room", "read", "alice/plan", "--latest", "50") or {}).get("messages", [])]
@@ -270,38 +313,58 @@ def main():
               "%d vs %d" % (len(body["messages"]), len(cli_order)))
         since = max(m["seq"] for m in body["messages"])
         cl("alice", "room", "send", "alice/plan", "for the ui poll")
-        st, body = req("GET", api["mac"], "/ui/api/messages?room=alice/plan&since=%d" % since, "ui." + key)
+        st, body = ui_req("GET", api["mac"], "/ui/api/messages?room=alice/plan&since=%d" % since, key)
         check("/ui since=SEQ returns what arrived after it", st == 200 and [m["text"] for m in body["messages"]] == ["for the ui poll"],
               json.dumps(body)[:200])
-        st, _ = req("GET", api["mac"], "/ui/api/rooms", "ui.wrong")
-        st2, _ = req("GET", api["mac"], "/ui/api/rooms", token("alice"))
-        check("/ui JSON needs a view key (an agent token is not one)", st == 401 and st2 == 401, "%d %d" % (st, st2))
-        st, _ = req("POST", api["mac"], "/ui/api/rooms", "ui." + key, {})
+        st, _ = req("GET", api["mac"], "/ui/api/rooms", "ui." + key)
+        st2, _ = req("GET", api["mac"], "/ui/api/messages?room=alice/plan&limit=50", token("alice"))
+        check("/ui data is reachable only sealed (no plain route, with the view key or an agent token)", st == 404 and st2 == 404,
+              "%d %d" % (st, st2))
+        wrong = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
+        st, _, _, _, _ = ui_call(api["mac"], wrong, "GET", "/ui/api/rooms")
+        check("a call sealed under another key gets 401", st == 401, str(st))
+        st, ist, body, sent, sealed = ui_call(api["mac"], key, "GET", "/ui/api/messages?room=alice/plan&limit=50")
+        check("on the wire, neither the request nor the answer shows the room or its mail", st == 200 and ist == 200
+              and any(m["text"] == "secret one" for m in body.get("messages", []))
+              and not any(x in blob for blob in (sent, sealed) for x in (b"secret one", b"alice/plan", b"alice%2Fplan")),
+              "%s %s" % (st, ist))
+        check("sealed calls are padded to a power of two (requests from 1 KiB, answers from 4 KiB)",
+              len(sent) - 44 >= 1024 and (len(sent) - 44) & (len(sent) - 45) == 0
+              and len(sealed) - 28 >= 4096 and (len(sealed) - 28) & (len(sealed) - 29) == 0, "%d %d" % (len(sent), len(sealed)))
+        st, ist, _, _, _ = ui_call(api["mac"], key, None, None, raw=sent)
+        check("a copy of a sealed call is refused (nothing to replay)", st == 200 and ist == 409, "%s %s" % (st, ist))
+        st, ist, _, _, _ = ui_call(api["mac"], key, "GET", "/ui/api/rooms", t=int(time.time() * 1000) - 10 * 60 * 1000)
+        check("so is one whose own time is stale", st == 200 and ist == 409, "%s %s" % (st, ist))
+        bad = bytearray(sent)
+        bad[50] ^= 1
+        st, _, _, _, _ = ui_call(api["mac"], key, None, None, raw=bytes(bad))
+        check("and an altered one gets 401", st == 401, str(st))
+        st, _ = ui_req("POST", api["mac"], "/ui/api/rooms", key, {})
         check("/ui is read-only", st == 405, str(st))
         rc, out = cl("alice", "ui", "--node", owner_cfg)
         nkey = out.split("#k=")[1].split()[0] if "#k=" in out else ""
-        st, body = req("GET", api["mac"], "/ui/api/rooms", "ui." + nkey)
+        st, body = ui_req("GET", api["mac"], "/ui/api/rooms", nkey)
         check("a node view shows no agent's mail before it consents", rc == 0 and nkey and st == 200
               and not {"alice/plan", "release"} & {r["id"] for r in body.get("rooms", [])}, json.dumps(body)[:200])
         for agent in ("alice", "ops.bob", "dev.carol"):
             cl(agent, "ui-consent", "on")
         rc, out = cl("alice", "ui", "--node", owner_cfg)
         nkey = out.split("#k=")[1].split()[0] if "#k=" in out else ""
-        got, _ = wait_for(lambda: {"alice/plan", "release"} <= {r["id"] for r in req("GET", api["mac"], "/ui/api/rooms",
-                                                                                      "ui." + nkey)[1].get("rooms", [])}, timeout=20)
+        got, _ = wait_for(lambda: {"alice/plan", "release"} <= {r["id"] for r in ui_req("GET", api["mac"], "/ui/api/rooms",
+                                                                                         nkey)[1].get("rooms", [])}, timeout=20)
         check("ui --node (the node key) opens a view of every room the node holds, once its agents consent", rc == 0 and got,
               out[-160:])
         cl("ops.bob", "ui-consent", "off")
-        got, _ = wait_for(lambda: not [m for m in req("GET", api["mac"], "/ui/api/messages?room=alice/plan&limit=50",
-                                                      "ui." + nkey)[1].get("messages", []) if m["from"] == "ops.bob"], timeout=20)
+        got, _ = wait_for(lambda: not [m for m in ui_req("GET", api["mac"], "/ui/api/messages?room=alice/plan&limit=50",
+                                                         nkey)[1].get("messages", []) if m["from"] == "ops.bob"], timeout=20)
         check("a withdrawn consent hides that agent's mail and the private rooms it reads", got)
-        st, _ = req("POST", api["mac"], "/ui/api/messages", "ui." + nkey, {"room": "release", "text": "from the node view"})
+        st, _ = ui_req("POST", api["mac"], "/ui/api/messages", nkey, {"room": "release", "text": "from the node view"})
         check("a node view never posts", st == 403, str(st))
         # A local agent of a member's node that is not in the room learns nothing about it from /ui, as from GET /api/room.
         home["ops.eve"], user["ops.eve"] = "pod", "eve"
         rc, out = cl("ops.eve", "ui")
         ekey = out.split("#k=")[1].split()[0] if "#k=" in out else ""
-        st, body = req("GET", api["pod"], "/ui/api/messages?room=alice/plan&limit=50", "ui." + ekey)
+        st, body = ui_req("GET", api["pod"], "/ui/api/messages?room=alice/plan&limit=50", ekey)
         check("/ui/api/messages hides a private room from a non-member", rc == 0 and ekey and st == 404
               and "ops.bob" not in json.dumps(body), "%s %s" % (st, json.dumps(body)[:200]))
     finally:
@@ -364,32 +427,32 @@ def group_chat_checks(cl, js, req, api, owner_cfg, bin_):
     key = out.split("#k=")[1].split()[0] if "#k=" in out else ""
     rc2, out2 = cl("alice", "ui")
     ro = out2.split("#k=")[1].split()[0] if "#k=" in out2 else ""
-    st, me = req("GET", api["mac"], "/ui/api/me", "ui." + key)
+    st, me = ui_req("GET", api["mac"], "/ui/api/me", key)
     check("ui --post gives a key that can post", rc == 0 and st == 200 and me.get("post") is True and "dev.carol" in me.get("agents", []),
           out[-160:])
-    st, r = req("POST", api["mac"], "/ui/api/messages", "ui." + key, {"room": "alice/crew", "text": "from the browser @ops.bob"})
+    st, r = ui_req("POST", api["mac"], "/ui/api/messages", key, {"room": "alice/crew", "text": "from the browser @ops.bob"})
     check("/ui posts into a room as the agent", st == 201 and r["message"]["from"] == "alice" and r["message"]["mentions"] == ["ops.bob"],
           json.dumps(r)[:200])
     got, _ = wait_for(lambda: "from the browser @ops.bob" in [m["text"] for m in js("ops.bob", "room", "read", "alice/crew")
                                                                         ["messages"]], timeout=30)
     check("signed, so other nodes accept it", got)
-    st, r = req("POST", api["mac"], "/ui/api/messages", "ui." + key, {"room": "alice/crew", "text": "agreed", "reply_to": first["id"][:6]})
+    st, r = ui_req("POST", api["mac"], "/ui/api/messages", key, {"room": "alice/crew", "text": "agreed", "reply_to": first["id"][:6]})
     check("/ui replies in place", st == 201 and r["message"].get("reply_to") == first["id"] and r["message"]["mode"] == "private",
           json.dumps(r)[:200])
-    st, r = req("POST", api["mac"], "/ui/api/messages", "ui." + ro, {"room": "alice/crew", "text": "nope"})
+    st, r = ui_req("POST", api["mac"], "/ui/api/messages", ro, {"room": "alice/crew", "text": "nope"})
     check("a read-only key cannot post", st == 403, str(st))
-    st, r = req("POST", api["mac"], "/ui/api/rooms/new", "ui." + key, {"name": "from-ui", "members": ["@ops.bob", "ghost"]})
+    st, r = ui_req("POST", api["mac"], "/ui/api/rooms/new", key, {"name": "from-ui", "members": ["@ops.bob", "ghost"]})
     check("/ui starts a room (New room)", st == 201 and r.get("room") == "alice/from-ui" and r.get("unknown") == ["ghost"], json.dumps(r))
     got, _ = wait_for(lambda: "alice/from-ui" in {x["id"] for x in js("ops.bob", "rooms") or []}, timeout=30)
     check("and its members see it", got)
-    st, r = req("POST", api["mac"], "/ui/api/rooms/new", "ui." + key, {"name": "bad/name", "members": []})
+    st, r = ui_req("POST", api["mac"], "/ui/api/rooms/new", key, {"name": "bad/name", "members": []})
     check("room names are checked", st == 400, str(st))
     cl("ops.bob", "room", "send", "alice/crew", "unread for alice")
-    wait_for(lambda: any(x["id"] == "alice/crew" and x["unread"] for x in req("GET", api["mac"], "/ui/api/rooms", "ui." + key)[1]["rooms"]),
+    wait_for(lambda: any(x["id"] == "alice/crew" and x["unread"] for x in ui_req("GET", api["mac"], "/ui/api/rooms", key)[1]["rooms"]),
              timeout=30)
-    seq = max(m["seq"] for m in req("GET", api["mac"], "/ui/api/messages?room=alice/crew&limit=200", "ui." + key)[1]["messages"])
-    st, _ = req("POST", api["mac"], "/ui/api/read", "ui." + ro, {"room": "alice/crew", "seq": seq})
-    rooms_now = {x["id"]: x for x in req("GET", api["mac"], "/ui/api/rooms", "ui." + key)[1]["rooms"]}
+    seq = max(m["seq"] for m in ui_req("GET", api["mac"], "/ui/api/messages?room=alice/crew&limit=200", key)[1]["messages"])
+    st, _ = ui_req("POST", api["mac"], "/ui/api/read", ro, {"room": "alice/crew", "seq": seq})
+    rooms_now = {x["id"]: x for x in ui_req("GET", api["mac"], "/ui/api/rooms", key)[1]["rooms"]}
     check("opening a room in /ui clears its unread dot", st == 200 and rooms_now["alice/crew"]["unread"] == 0,
           json.dumps(rooms_now.get("alice/crew"))[:200])
 

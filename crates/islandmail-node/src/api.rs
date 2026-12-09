@@ -70,12 +70,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/readers", get(readers))
         .route("/api/ui-sessions", axum::routing::post(ui_session))
         .route("/ui", get(crate::ui::page))
-        .route("/ui/api/me", get(crate::ui::me))
-        .route("/ui/api/rooms", get(crate::ui::rooms))
-        .route("/ui/api/messages", get(crate::ui::messages).post(crate::ui::post))
-        .route("/ui/api/rooms/new", axum::routing::post(crate::ui::new_room))
-        .route("/ui/api/read", axum::routing::post(crate::ui::mark_read))
-        .route("/ui/api/files/{id}", get(crate::ui::file))
+        .route("/ui/api/x", axum::routing::post(crate::ui::exchange_full))
         .route("/api/names", get(names))
         .route("/api/stream", get(stream))
         .route(
@@ -88,16 +83,14 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// The read-only /ui alone, for `ui_listen` (a tunnel may forward to it): the page and its GET data routes, no /api.
-/// Its requests come with whatever Host the tunnel sends, so there is no Host check: every data route needs a view key.
+/// The read-only /ui alone, for `ui_listen` (a tunnel may forward to it): the page and its sealed read calls, no /api.
+/// Its requests come with whatever Host the tunnel sends, so there is no Host check: every call is sealed under a view
+/// key (see `ui`), and the read-only data routes are the only ones it reaches.
 pub fn ui_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(crate::ui::page))
         .route("/ui", get(crate::ui::page))
-        .route("/ui/api/me", get(crate::ui::me))
-        .route("/ui/api/rooms", get(crate::ui::rooms))
-        .route("/ui/api/messages", get(crate::ui::messages))
-        .route("/ui/api/files/{id}", get(crate::ui::file))
+        .route("/ui/api/x", axum::routing::post(crate::ui::exchange_read))
         .fallback(|| async { ApiError::new(404, "no such endpoint") })
         .with_state(state)
 }
@@ -827,19 +820,67 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(serve(l, ui_router(state), 8, std::future::pending()));
-        let view = format!("ui.{key}");
-        for path in ["/", "/ui", "/ui/api/me", "/ui/api/rooms"] {
-            assert_eq!(status(addr, "GET", path, &view).await, 200, "{path}");
+        for path in ["/", "/ui"] {
+            assert_eq!(status(addr, "GET", path, "").await, 200, "{path}");
         }
-        assert_eq!(status(addr, "GET", "/ui/api/rooms", "ui.wrong").await, 401);
-        for path in ["/api/node", "/api/me", "/api/messages", "/api/agents", "/api/ui-sessions", "/api/stream", "/mcpl", "/ui/api/read",
-                     "/ui/api/rooms/new"] {
+        // The data routes are reachable only sealed, through /ui/api/x: not directly, with the key or without.
+        let view = format!("ui.{key}");
+        for path in ["/ui/api/me", "/ui/api/rooms", "/ui/api/messages", "/ui/api/files/00", "/ui/api/ping", "/api/node", "/api/me",
+                     "/api/messages", "/api/agents", "/api/ui-sessions", "/api/stream", "/mcpl", "/ui/api/read", "/ui/api/rooms/new"] {
             assert_eq!(status(addr, "GET", path, &view).await, 404, "GET {path}");
             assert_eq!(status(addr, "POST", path, &view).await, 404, "POST {path}");
         }
-        for path in ["/ui", "/ui/api/me", "/ui/api/rooms", "/ui/api/messages"] {
-            assert_eq!(status(addr, "POST", path, &view).await, 405, "POST {path}");
+        use crate::ui::client::{open_answer, seal_request};
+        let now = || islandmail_core::now_millis();
+        let rid = || islandmail_core::b64u(&islandmail_core::random_bytes::<16>());
+        let me = seal_request(&key, now(), &rid(), "GET", "/ui/api/me", None);
+        let (st, sealed) = raw(addr, &me).await;
+        assert_eq!(st, 200);
+        assert!(sealed.len() >= 12 + 4096 + 16 && (sealed.len() - 28).is_power_of_two(), "padded: {}", sealed.len());
+        assert!(!String::from_utf8_lossy(&sealed).contains("node_view"), "the answer is sealed");
+        let (head, data) = open_answer(&key, &sealed).expect("opens under the view key");
+        let me_json: Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!((head["s"].as_u64(), me_json["node_view"].as_bool(), me_json["post"].as_bool()), (Some(200), Some(true), Some(false)));
+        // A copy of a request is refused, sealed, however soon it comes again; so is one whose own time is stale.
+        let (st, again) = raw(addr, &me).await;
+        assert_eq!((st, open_answer(&key, &again).unwrap().0["s"].as_u64()), (200, Some(409)));
+        let stale = seal_request(&key, now() - 180_000, &rid(), "GET", "/ui/api/me", None);
+        let (_, a) = raw(addr, &stale).await;
+        let head = open_answer(&key, &a).unwrap().0;
+        assert_eq!(head["s"].as_u64(), Some(409));
+        assert!((head["t"].as_i64().unwrap() - now()).abs() < 5000, "the node's time, for the page's clock");
+        let (st, _) = raw(addr, &seal_request(&key, now(), &rid(), "GET", "/ui/api/rooms", None)).await;
+        assert_eq!(st, 200);
+        // A tampered request, an unknown view, a short or unpadded body: one and the same 401, nothing sealed.
+        let mut bad = seal_request(&key, now(), &rid(), "GET", "/ui/api/me", None);
+        bad[40] ^= 1;
+        let other = islandmail_core::b64u(&[9u8; 32]);
+        for body in [bad, seal_request(&other, now(), &rid(), "GET", "/ui/api/me", None), vec![0u8; 64], me[..16].to_vec()] {
+            assert_eq!(raw(addr, &body).await.0, 401);
         }
+        // ui_listen reaches the read-only routes only, whatever the key may do.
+        for (m, path, b) in [("POST", "/ui/api/read", json!({"room": "r", "seq": 1})), ("POST", "/ui/api/rooms/new", json!({"name": "x"})),
+                             ("POST", "/ui/api/messages", json!({"room": "r", "text": "hi"})), ("GET", "/api/node", json!(null)),
+                             ("GET", "/ui", json!(null))] {
+            let (_, a) = raw(addr, &seal_request(&key, now(), &rid(), m, path, Some(b))).await;
+            let s = open_answer(&key, &a).unwrap().0["s"].as_u64().unwrap();
+            assert!(s == 404 || s == 405, "{m} {path}: {s}");
+        }
+    }
+
+    /// POST /ui/api/x with `body`: the status and the answer's bytes.
+    async fn raw(addr: std::net::SocketAddr, body: &[u8]) -> (u16, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!("POST /ui/api/x HTTP/1.1\r\nHost: ui.example\r\nContent-Type: application/octet-stream\r\n\
+                            Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        c.write_all(head.as_bytes()).await.unwrap();
+        c.write_all(body).await.unwrap();
+        let mut out = Vec::new();
+        c.read_to_end(&mut out).await.unwrap();
+        let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let status = String::from_utf8_lossy(&out[..split]).split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        (status, out[split + 4..].to_vec())
     }
 
     #[test]
