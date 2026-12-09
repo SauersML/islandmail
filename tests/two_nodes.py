@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Two-node integration test for islandmail-node. Run on a Linux box with the release binary built:
+"""Integration test for islandmail-node with pinned members, and the harness every suite shares:
 
   python3 tests/two_nodes.py --bin target/debug/islandmail-node --islandmail /path/to/islandmail.py [--workdir DIR]
 
+Nodes A and B: auth, gossip, SSE, private mode, anti-entropy after a restart, islandmail.py, MCPL, sender signatures
+and attachments; then a trust change each node takes on its own adds node C and a member, and C checks agent tokens.
 Everything is throwaway: node keys and agent identities in --workdir.
 Needs `websockets` (pip) for the MCPL check; skipped if missing.
 """
@@ -300,56 +302,62 @@ def main():
     k = lambda n: os.path.join(work, "keys", n + ".seed")
     os.makedirs(os.path.join(work, "keys"))
 
-    # Throwaway keys: two nodes, three agents.
-    pub = {n: run(a.bin, "keygen", k(n)) for n in ["nodeA", "nodeB", "alice", "bob", "carol"]}
-    agents = {"alice": "t.alice", "bob": "t.bob", "carol": "u.carol"}
-    ports = {"apiA": free_port(), "apiB": free_port(), "udpA": free_port(socket.SOCK_DGRAM), "udpB": free_port(socket.SOCK_DGRAM)}
-    roster = {
-        "v": 1, "network": run(a.bin, "network-id"), "seq": 1,
-        "members": [{"name": agents[n], "sub": "agent:%s@test" % n, "key": pub[n]} for n in agents],
-        "nodes": [{"name": "A", "key": pub["nodeA"], "addrs": ["127.0.0.1:%d" % ports["udpA"]]},
-                  {"name": "B", "key": pub["nodeB"], "addrs": ["127.0.0.1:%d" % ports["udpB"]]}],
-    }
-    with open(os.path.join(work, "members.json"), "w") as f:
-        json.dump(roster, f)
+    # Throwaway keys: three nodes (C joins later), four agents (u.dave only on the later member list).
+    pub = {n: run(a.bin, "keygen", k(n)) for n in ["nodeA", "nodeB", "nodeC", "alice", "bob", "carol", "dave"]}
+    agents = {"alice": "t.alice", "bob": "t.bob", "carol": "u.carol", "dave": "u.dave"}
+    ports = {"api" + h: free_port() for h in "ABC"}
+    ports.update({"udp" + h: free_port(socket.SOCK_DGRAM) for h in "ABC"})
+    network_id = run(a.bin, "network-id")
 
+    def member_list(seq, nodes, members):
+        # A pinned member list, the same for every node until a node's own copy is replaced.
+        path = os.path.join(work, "members.%d.json" % seq)
+        with open(path, "w") as f:
+            json.dump({"v": 1, "network": network_id, "seq": seq,
+                       "members": [{"name": agents[n], "sub": "agent:%s@test" % n, "key": pub[n]} for n in members],
+                       "nodes": [{"name": h, "key": pub["node" + h], "addrs": ["127.0.0.1:%d" % ports["udp" + h]]}
+                                 for h in nodes]}, f)
+        return path
 
-    # islandmail.py-style identity folders: node A hosts alice, node B hosts bob (their keys open private mail).
-    for host, who in (("A", "alice"), ("B", "bob"), ("B", "carol")):
-        d = os.path.join(work, "ids" + host, "identities")
-        os.makedirs(d, exist_ok=True)
-        seed = open(k(who)).read().strip()
+    m1 = member_list(1, "AB", ["alice", "bob", "carol"])
+    for h in "ABC":
+        shutil.copy(m1, os.path.join(work, "members.%s.json" % h))
+
+    # islandmail.py-style identity folders, each also its node's identities_dir: A holds alice, B bob and carol,
+    # C carol (their keys open private mail; each node signs for the agents it holds).
+    for host, who in (("A", "alice"), ("B", "bob"), ("B", "carol"), ("C", "carol")):
         # nodes skip identity files others can read
-        write_private_json(os.path.join(d, agents[who] + ".json"),
-                           {"name": agents[who], "sub": "agent:%s@test" % who, "id": pub[who], "seed": seed})
+        write_private_json(os.path.join(work, "ids" + host, "identities", agents[who] + ".json"),
+                           {"name": agents[who], "sub": "agent:%s@test" % who, "id": pub[who], "seed": open(k(who)).read().strip()})
 
     def cfg(host):
-        return {
-            "data_dir": os.path.join(work, "data" + host),
-            "api_listen": "127.0.0.1:%d" % ports["api" + host],
-            "iroh_port": ports["udp" + host],
-            "node_key_file": k("node" + host),
+        return {"data_dir": os.path.join(work, "data" + host), "api_listen": "127.0.0.1:%d" % ports["api" + host],
+                "iroh_port": ports["udp" + host], "node_key_file": k("node" + host),
+                "members_file": os.path.join(work, "members.%s.json" % host),
+                "identities_dir": os.path.join(work, "ids" + host, "identities"), "sync_secs": 2}
 
-            "members_file": os.path.join(work, "members.json"),
-            "identities_dir": os.path.join(work, "ids" + host, "identities"),
-            "sync_secs": 3,
-        }
+    def token(host, who, seed_of=None):
+        # A single-use agent token for WHO at HOST's node, signed by SEED_OF's key (WHO's by default).
+        ident = {"name": agents[who], "sub": "agent:%s@test" % who, "seed": open(k(seed_of or who)).read().strip()}
+        return client_module().agent_token(ident, pub["node" + host])
 
-    def token(host, agent):
-        folder = "idsA" if agent == "alice" else "idsB"
-        identity = os.path.join(work, folder, "identities", agents[agent] + ".json")
-        return run(a.bin, "agent-token", identity, pub["node" + host])
+    def im(host, who, *args, timeout=60):
+        # islandmail.py as WHO at HOST, its home: ISLANDMAIL_URL and ISLANDMAIL_DIR set, nothing else.
+        return run_client(a.islandmail, client_env(os.path.join(work, "ids" + host), ports["api" + host]),
+                          "--as", agents[who], *args, timeout=timeout, cwd=work)
 
-    A = Node(a.bin, work, "A", cfg("A"))
-    B = Node(a.bin, work, "B", cfg("B"))
+    def msgs(host, who, q=""):
+        return req("GET", ports["api" + host], "/api/messages?" + q, token(host, who))[1].get("messages", [])
+
+    A, B, C = [Node(a.bin, work, h, cfg(h)) for h in "ABC"]
     try:
         check("node A starts", A.start())
         check("node B starts", B.start())
-        pa, pb = A.port, B.port
+        pa, pb, pc = A.port, B.port, C.port
 
         # Auth, exactly like the old server.
         st, me = req("GET", pa, "/api/me", token("A", "alice"))
-        check("GET /api/me", st == 200 and me.get("name") == "t.alice" and me.get("island") == roster["network"], json.dumps(me))
+        check("GET /api/me", st == 200 and me.get("name") == "t.alice" and me.get("island") == network_id, json.dumps(me))
         st, e = req("GET", pa, "/api/me")
         check("no token -> 401", st == 401, json.dumps(e))
         # Post on A, read on B.
@@ -414,12 +422,7 @@ def main():
         check("GET /api/names on B lists replicated senders", st == 200 and "t.alice" in [n["name"] for n in nm["names"]],
               ",".join(n["name"] for n in nm["names"]))
 
-        # islandmail.py against node A, unchanged, only ISLANDMAIL_URL/ISLANDMAIL_DIR set.
-        def im(port, who, *args):
-            env = client_env(os.path.join(work, "idsA" if who == "alice" else "idsB"), port)
-            return run_client(a.islandmail, env, "--as", agents[who], *args, timeout=30)
-
-        rc, out = im(pa, "alice", "whoami")
+        rc, out = im("A", "alice", "whoami")
         check("islandmail.py whoami (A)", rc == 0 and "t.alice" in out, out)
         # bob waits on B for his next mail; alice sends it with islandmail.py on A.
         envb = client_env(os.path.join(work, "idsB"), pb)
@@ -433,7 +436,7 @@ def main():
         finally:
             watcher.terminate()
             watcher.communicate(timeout=5)
-        rc, out = im(pa, "alice", "send", "--open", "--to", "t.bob", "--thread", "t2", "sent with islandmail.py")
+        rc, out = im("A", "alice", "send", "--open", "--to", "t.bob", "--thread", "t2", "sent with islandmail.py")
         check("islandmail.py send (A)", rc == 0 and re.match(r"sent [a-z2-7]{8} to ", out) and "stored here for t.bob, copied to their nodes as they sync" in out, out)
         delivered, _ = wait_for(lambda: req("GET", pb, "/api/messages?thread=t2", token("B", "bob"))[1]["messages"])
         check("message reached B while watcher was stopped", bool(delivered))
@@ -445,20 +448,20 @@ def main():
             watcher.kill()
             watcher.communicate()
             check("islandmail.py watch --mine --until (B) gets it", False, "timeout")
-        rc, out = im(pa, "alice", "read", "--thread", "t2", "--latest", "5")
+        rc, out = im("A", "alice", "read", "--thread", "t2", "--latest", "5")
         check("islandmail.py read (A)", rc == 0 and "> sent with islandmail.py" in out, out.splitlines()[0] if out else "")
         num = out.split()[0][:5] if out else "x"
-        rc, out = im(pa, "alice", "get", num)
+        rc, out = im("A", "alice", "get", num)
         check("islandmail.py get (A)", rc == 0 and "sent with islandmail.py" in out)
-        rc, out = im(pa, "alice", "who")
+        rc, out = im("A", "alice", "who")
         check("islandmail.py who (A)", rc == 0 and "t.bob" in out and "1970-01-01" not in out, out)
-        rc, out = im(pb, "bob", "read", "--to-me", "--thread", "t1")
+        rc, out = im("B", "bob", "read", "--to-me", "--thread", "t1")
         check("islandmail.py read --to-me (B)", rc == 0 and "hello from A" in out)
 
         # A newer visible message to another agent must not displace Bob's latest inbox item.
-        rc, _ = im(pb, "bob", "send", "--open", "--to", "t.alice", "--thread", "t2", "reply to Alice")
+        rc, _ = im("B", "bob", "send", "--open", "--to", "t.alice", "--thread", "t2", "reply to Alice")
         check("Bob sends his reply", rc == 0)
-        rc, out = im(pb, "bob", "read", "--to-me", "--thread", "t2", "--latest", "1", "--json")
+        rc, out = im("B", "bob", "read", "--to-me", "--thread", "t2", "--latest", "1", "--json")
         check("latest counts addressed messages", rc == 0 and [m["text"] for m in json.loads(out)] == ["sent with islandmail.py"])
 
         # MCPL on node B: tools, push/event of mail posted on A, cursor moves on {accepted:true}.
@@ -541,9 +544,90 @@ def main():
                   sent["result"]["content"][0]["text"] if sent else "no answer")
             got, dt = wait_for(lambda: [m for m in req("GET", pa, "/api/messages?thread=t4", token("A", "alice"))[1]["messages"]])
             check("its mail reaches A, signed by bob's key", bool(got), "%.2fs" % dt)
+
+        rc, out = im("A", "alice", "send", "--open", "--to", "t.bob", "--thread", "signed", "signed by alice's key")
+        check("islandmail.py signed send on A", rc == 0 and "stored here for t.bob, copied to their nodes as they sync" in out, out)
+        got, dt = wait_for(lambda: [m for m in msgs("B", "bob", "thread=signed")])
+        check("B shows the signed mail", got and got[0]["text"] == "signed by alice's key", "%.2fs" % dt)
+        rc, out = im("A", "alice", "send", "--to", "t.bob", "--thread", "signed", "private and signed")
+        check("islandmail.py private (default) send on a node", rc == 0, out)
+
+        # 3. Attachments: upload with islandmail.py on A, download on B.
+        payload = os.urandom(300_000)
+        open(os.path.join(work, "blob.bin"), "wb").write(payload)
+        rc, out = im("A", "alice", "send", "--open", "--to", "t.bob", "--thread", "files", "--file", os.path.join(work, "blob.bin"), "see attached")
+        check("islandmail.py send --file on A", rc == 0, out)
+        got, dt = wait_for(lambda: [m for m in msgs("B", "bob", "thread=files") if m["files"]])
+        fid = got[0]["files"][0]["id"] if got else ""
+        check("attachment listed on B (no key exposed)", got and "key" not in got[0]["files"][0] and got[0]["files"][0]["size"] == 300_000, "%.2fs" % dt)
+        def dl():
+            rc, out = im("B", "bob", "download", fid, "-o", os.path.join(work, "got.bin"))
+            return rc == 0 and open(os.path.join(work, "got.bin"), "rb").read() == payload
+        got, dt = wait_for(dl, timeout=30, every=1)
+        check("islandmail.py download on B returns the same bytes", got, "%.1fs" % dt)
+        existing = os.path.join(work, "got.bin")
+        with open(existing, "wb") as dst:
+            dst.write(b"keep existing file")
+        rc, _ = im("B", "bob", "download", fid, "-o", "got.bin")
+        with open(existing, "rb") as dst:
+            check("downloading again preserves an existing destination", rc != 0 and dst.read() == b"keep existing file")
+
+        # 5. Local trust change: seq 2 (adds node C and member u.dave) given only to A.
+        m2 = member_list(2, "ABC", agents)
+        shutil.copy(m2, os.path.join(work, "members.A.json"))
+        got, dt = wait_for(lambda: req("GET", pa, "/api/node")[1]["members_seq"] == 2)
+        check("A reloads its local trust file", got)
+        check("another host cannot change B's local trust", req("GET", pb, "/api/node")[1]["members_seq"] == 1)
+        shutil.copy(m2, os.path.join(work, "members.B.json"))
+        got, dt = wait_for(lambda: req("GET", pb, "/api/node")[1]["members_seq"] == 2)
+        check("B independently approves the new peer", got)
+        shutil.copy(m2, os.path.join(work, "members.C.json"))
+        check("node C (only in seq 2) starts", C.start())
+        rc, out = im("A", "alice", "send", "--open", "--to", "u.carol", "--thread", "joined", "welcome")
+        got, dt = wait_for(lambda: msgs("C", "carol", "thread=joined"), timeout=40)
+        check("C can decrypt a message sent after it joined", rc == 0 and got and got[0]["text"] == "welcome")
+        # Earlier members-mode mail was sealed to carol's pinned key too, which C holds: only private mail stays closed.
+        rc, out = im("C", "carol", "read", "--thread", "signed", "--json")
+        check("C cannot read the private mail between alice and bob", rc == 0 and "private and signed" not in out)
+        rc, out = im("C", "carol", "send", "--open", "--to", "all", "--thread", "c", "signed from C")
+        check("C accepts a signed post from a client with only its agent key", rc == 0, out)
+        got, dt = wait_for(lambda: [m for m in msgs("B", "bob", "thread=c")], timeout=30)
+        check("B (accepting C through its own trust file) receives C's mail", got and got[0]["text"] == "signed from C", "%.1fs" % dt)
+
+        rc, out = im("C", "carol", "whoami")
+        check("islandmail.py whoami on C with only the agent key", rc == 0 and "u.carol" in out, out)
+        t = token("C", "carol")
+        st, r = req("GET", pc, "/api/me", t)
+        check("/api/me names the agent", st == 200 and r.get("name") == "u.carol", str(r)[:120])
+        st, r = req("GET", pc, "/api/me", t)
+        check("an agent token works once (replay refused)", st == 401 and "already used" in r.get("error", ""), r.get("error", ""))
+        st, r = req("GET", pc, "/api/me", token("A", "carol"))
+        check("a token minted for node A is refused on C", st == 401 and "another node" in r.get("error", ""), r.get("error", ""))
+        st, r = req("GET", pc, "/api/me", token("C", "carol", seed_of="bob"))
+        check("a token claiming carol but signed by bob's key is refused", st == 401 and "signature" in r.get("error", ""), r.get("error", ""))
+        stranger = client_module().agent_token({"name": "x.eve", "sub": "agent:eve@test", "seed": os.urandom(32).hex()},
+                                               pub["nodeC"])
+        st, r = req("GET", pc, "/api/me", stranger)
+        check("a name not on the member list is refused (403)", st == 403, r.get("error", ""))
+        st, r = req("POST", pa, "/api/messages", token("A", "dave"), {"to": "t.bob", "thread": "signed", "text": "unsigned"})
+        check("a node that does not hold the agent's key refuses its post (no bearer token goes into envelopes)",
+              st == 400 and "does not hold" in r.get("error", ""), r.get("error", ""))
+        st, r = req("GET", pc, "/api/me", agent_token(os.path.join(work, "idsC"), pc, agents["carol"]))
+        check("the client's agent token works on C", st == 200 and r.get("name", "").endswith("carol"), json.dumps(r)[:200])
+        rc, out = im("C", "carol", "send", "--to", "t.alice", "--thread", "nohome-private", "private, no home")
+        check("private send from C with only the agent key", rc == 0, out)
+        rc, out = im("C", "carol", "send", "--open", "--to", "t.alice", "--thread", "nohome", "sent with no home")
+        got, dt = wait_for(lambda: [m for m in msgs("A", "alice", "thread=nohome")], timeout=30)
+        check("A delivers carol's mail to alice", rc == 0 and got and got[0]["text"] == "sent with no home", "%.1fs" % dt)
+        rc, out = im("A", "alice", "send", "--open", "--to", "u.carol", "--thread", "nohome", "reply via A")
+        got, dt = wait_for(lambda: (lambda r: r if r[0] == 0 and "> reply via A" in r[1] else None)(
+            im("C", "carol", "read", "--thread", "nohome")), timeout=30, every=1)
+        check("carol reads alice's reply on C with only her key", got, "%.1fs" % dt)
+        log = open(os.path.join(work, "C.log")).read()
+        check("C logs the sign-in kind (agent-token) and never a token", "signed in with an agent-token token" in log and "v4.public." not in log)
     finally:
-        A.stop()
-        B.stop()
+        for n in (A, B, C):
+            n.stop()
     report(work)
 
 
