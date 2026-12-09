@@ -310,10 +310,10 @@ pub fn init(db: &rusqlite::Connection) -> anyhow::Result<()> {
 }
 
 /// The domain of what the host owner signs with the node key to ask for one step (`islandmail_core::statement` over
-/// action, node key, ts, arg): action is invite, join, accept, invites or revoke.
+/// action, node key, ts, arg): action is invite, join, accept, invites, revoke or vouch.
 pub const OPERATOR: &str = "islandmail-operator";
 
-fn operator(node: &Node, body: &Value, action: &str, arg: &str) -> Result<(), ApiError> {
+pub(crate) fn operator(node: &Node, body: &Value, action: &str, arg: &str) -> Result<(), ApiError> {
     let (me, ts) = (node.seed.public(), arg_str(body, "ts"));
     let ok = islandmail_core::parse_ts(ts).is_some_and(|t| (t - now_millis()).abs() <= SKEW_MS)
         && node.members.read().unwrap().signed_by(&me, &b64u_decode(arg_str(body, "sig")).unwrap_or_default(),

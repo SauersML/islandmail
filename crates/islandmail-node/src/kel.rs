@@ -420,6 +420,47 @@ impl Node {
         Ok(())
     }
 
+    /// POST /api/kel/vouches (the operator of a witness node): vouch for a recovery, under the witness policy, then take
+    /// the vouch and the recovery (gossiped on). A vouch is the operator's word that the agent lost both its keys; the
+    /// recovery takes effect 72 h after it was made unless a receipted rotation predates that.
+    pub fn kel_vouch(&self, raw: &[u8]) -> Result<Value> {
+        let Object::Event(e) = Object::decode(raw)? else { bail!("expected a recovery event") };
+        ensure!(matches!(e.payload, Payload::Recovery { .. }), "expected a recovery event, not a {}",
+                if e.kind() == kel::KIND_ROTATION { "rotation" } else { "inception" });
+        ensure!(e.net == self.network_id()?, "a key event of another network");
+        let me = self.me();
+        let view = self.kel_view();
+        let s = view.states.values().find(|s| s.aid == e.aid)
+            .ok_or_else(|| anyhow!("no key event log {} speaks for a name here", kel::fmt_aid(&e.aid)))?;
+        ensure!(s.status != Status::Dead, "{}'s log is dead (two recoveries were vouched at one sn)", s.name);
+        ensure!(e.sn == s.sn + 1 && e.prev == s.digest, "the recovery does not follow {}'s current event (sn {})", s.name, s.sn);
+        ensure!(s.witnesses.contains(&me), "this node is not one of {}'s witnesses", s.name);
+        let now = islandmail_core::now_millis();
+        ensure!((e.ts as i64 - now).abs() <= islandmail_core::cert::CERTIFY_SKEW_MS,
+                "the recovery's time is more than 5 minutes from this node's clock (made too long ago? make it again)");
+        let mut log = self.store.kel_log(&e.aid)?;
+        let mine = |kind: u8| log.receipts.iter().filter(|r| r.witness == me && r.sn == e.sn && r.kind == kind)
+            .map(|r| r.digest).collect::<Vec<_>>();
+        let (vouched, receipted) = (mine(kel::VOUCH), mine(kel::RECEIPT));
+        if let Some(d) = vouched.iter().find(|d| **d != e.digest()) {
+            bail!("this node vouched another recovery at sn {} ({}); a second would kill the log", e.sn, &b64u(d)[..12]);
+        }
+        if !receipted.is_empty() {
+            ensure!(log.revealed_after(s).len() >= 2,
+                    "this node receipted a rotation at sn {}; it vouches there only with proof that the rotation key                      signed twice (a stolen rotation key)", e.sn);
+        }
+        log.add(Object::Event(e.clone()));
+        ensure!(log.recoveries_after(s).iter().any(|r| r.digest() == e.digest()),
+                "not a valid recovery of {}: its K signature, a key the log never used, a suite no lower, eff 72 h on, and                  witnesses that allow recovery (2 or more)", s.name);
+        let name = s.name.clone();
+        let v = Receipt::sign(&self.seed, kel::VOUCH, &e, now.max(0) as u64);
+        self.take_kel(&v.encode(), true)?;
+        self.take_kel(raw, true)?;
+        tracing::info!("{name}: vouched for its recovery to {} (sn {})", e.key().to_text(), e.sn);
+        Ok(json!({ "name": name, "vouched": b64u(&e.digest()), "eff": match e.payload {
+            Payload::Recovery { eff, .. } => islandmail_core::ts_from_millis(eff as i64), _ => unreachable!() } }))
+    }
+
     /// After a change: receipts this node owes as a witness, revocations it owes as a home node, retired held keys.
     pub fn kel_duties(&self) {
         let view = self.kel_view();
@@ -641,6 +682,8 @@ pub fn describe(o: &Object) -> Value {
 ///   key of `seed` (K), revealing the key `reveal` (its R signature is added by sign-rotation), co-signed by
 ///   `prior_seed` (P) when given;
 /// - sign-rotation {event, seed}: adds the R signature by the revealed key's seed;
+/// - recover {head, seed, next, witnesses?}: a recovery after `head` to the key of `seed` (K), effective 72 h on; it
+///   counts once the witnesses' operators vouch for it (`islandmail.py identity vouch`);
 /// - kill {event, seed, cutoff?}: a kill of the key `event` set (cutoff in unix ms, default now);
 /// - show {object}: an object described.
 pub fn command(input: &str) -> Result<Value> {
@@ -686,6 +729,16 @@ pub fn command(input: &str) -> Result<Value> {
             e.check_signatures()?;
             json!({ "event": b64u(&e.encode()), "digest": b64u(&e.digest()) })
         }
+        "recover" => {
+            let head = event_of(&v, "head")?;
+            let k = keypair("seed")?;
+            let mut e = Event { net: head.net, aid: head.aid, sn: head.sn + 1, prev: head.digest(), ts: now,
+                                payload: Payload::Recovery { key: k.spec(), next: digest_of(&v, "next")?,
+                                                             witnesses: witnesses_of(&v)?, eff: now + kel::RECOVERY_WAIT_MS },
+                                sigs: vec![] };
+            e.sign(kel::ROLE_KEY, &k);
+            json!({ "event": b64u(&e.encode()), "digest": b64u(&e.digest()) })
+        }
         "kill" => {
             let e = event_of(&v, "event")?;
             let cutoff = v["cutoff"].as_u64().unwrap_or(now).min(now);
@@ -693,7 +746,7 @@ pub fn command(input: &str) -> Result<Value> {
             json!({ "kill": b64u(&k.encode()) })
         }
         "show" => describe(&Object::decode(&islandmail_core::b64u_decode(arg(&v, "object")?).ok_or_else(|| anyhow!("not base64url"))?)?),
-        op => bail!("unknown op {op:?} (key, incept, rotate, sign-rotation, kill, show)"),
+        op => bail!("unknown op {op:?} (key, incept, rotate, sign-rotation, recover, kill, show)"),
     })
 }
 
@@ -836,6 +889,85 @@ mod tests {
         let s = node.kel_view().of("a.alice").unwrap().clone();
         assert_eq!((s.sn, s.status), (0, Status::Frozen));
         assert!(node.verify(&agent_token(&alice, &me)).is_err(), "frozen: no key signs");
+    }
+
+    #[test]
+    fn witnesses_vouch_a_recovery_of_a_frozen_log_and_it_takes_effect_after_72_hours() {
+        let (node, alice, node_b, _list, _rx) = setup();
+        let me = node.seed.public();
+        let w = Witnesses::new(vec![me, node_b.public()]).unwrap();
+        let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, w.clone());
+        node.take_kel(&icp.encode(), true).unwrap();
+        // The agent rotates (this node receipts it); a thief with the rotation key signs a second: frozen.
+        let rot = rotate(&icp, Some(&alice), &r1, &k1, &r2, w.clone(), now());
+        node.take_kel(&rot.encode(), true).unwrap();
+        let fork = rotate(&icp, None, &r1, &Seed::generate(), &r2, w.clone(), now());
+        node.take_kel(&fork.encode(), true).unwrap();
+        node.take_kel(&Receipt::sign(&node_b, kel::RECEIPT, &rot, now()).encode(), true).unwrap();
+        assert_eq!(node.kel_view().of("a.alice").unwrap().status, Status::Frozen);
+        let (k2, r3) = (Seed::generate(), Seed::generate());
+        let recover = |ts: u64| {
+            let mut e = Event { net: icp.net, aid: icp.aid, sn: 1, prev: icp.digest(), ts,
+                                payload: Payload::Recovery { key: KeyPair::ed25519(k2.clone()).spec(),
+                                                             next: commitment(&KeyPair::ed25519(r3.clone()).spec()),
+                                                             witnesses: w.clone(), eff: ts + kel::RECOVERY_WAIT_MS },
+                                sigs: vec![] };
+            e.sign(ROLE_KEY, &KeyPair::ed25519(k2.clone()));
+            e
+        };
+        // Made too long ago for this node's clock: refused.
+        assert!(node.kel_vouch(&recover(now() - 600_000).encode()).is_err());
+        // This node receipted a rotation at sn 1, but the rotation key signed twice: it vouches.
+        let rec = recover(now());
+        let out = node.kel_vouch(&rec.encode()).unwrap();
+        assert_eq!(out["name"], "a.alice");
+        assert!(node.store.kel_event(&icp.aid, &rec.digest()).unwrap().is_some(), "the recovery is kept with the vouch");
+        assert!(node.kel_vouch(&rec.encode()).is_ok(), "asking again changes nothing");
+        // A second, different recovery at the same sn: refused (two vouched would kill the log).
+        assert!(node.kel_vouch(&recover(now() + 1).encode()).is_err());
+        // With node_b's vouch (tv 2) it is pending until eff, then the new key is the log's.
+        node.take_kel(&Receipt::sign(&node_b, kel::VOUCH, &rec, now()).encode(), true).unwrap();
+        let s = node.kel_view().of("a.alice").unwrap().clone();
+        let Payload::Recovery { eff, .. } = rec.payload else { unreachable!() };
+        assert_eq!((s.sn, s.status, s.pending_recovery), (0, Status::Frozen, Some(eff)));
+        let later = node.store.kel_log(&icp.aid).unwrap().resolve(&icp.aid, eff).unwrap();
+        assert_eq!((later.sn, later.status, later.key.id()), (1, Status::Live, k2.public()));
+    }
+
+    #[test]
+    fn a_node_vouches_only_as_a_witness_and_not_against_a_rotation_it_receipted() {
+        let (node, alice, node_b, _list, _rx) = setup();
+        let me = node.seed.public();
+        let third = Seed::generate();
+        let w = Witnesses::new(vec![me, node_b.public(), third.public()]).unwrap();
+        let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, w.clone());
+        node.take_kel(&icp.encode(), true).unwrap();
+        let k2 = Seed::generate();
+        let mut rec = Event { net: icp.net, aid: icp.aid, sn: 1, prev: icp.digest(), ts: now(),
+                              payload: Payload::Recovery { key: KeyPair::ed25519(k2.clone()).spec(), next: [1; 32],
+                                                           witnesses: w.clone(), eff: now() + kel::RECOVERY_WAIT_MS },
+                              sigs: vec![] };
+        rec.sign(ROLE_KEY, &KeyPair::ed25519(k2.clone()));
+        // A rotation this node receipted, with no second use of the rotation key: no vouch against it.
+        let rot = rotate(&icp, Some(&alice), &r1, &k1, &r2, w.clone(), now());
+        node.take_kel(&rot.encode(), true).unwrap();
+        let err = node.kel_vouch(&rec.encode()).unwrap_err();
+        assert!(format!("{err:#}").contains("receipted a rotation"), "{err:#}");
+        // A log that does not name this node.
+        let (other, alice2, other_b, _l, _r) = setup();
+        let w2 = Witnesses::new(vec![other_b.public(), third.public()]).unwrap();
+        let icp2 = incept(&other, "a.alice", "agent:alice@t", &alice2, &Seed::generate(), w2.clone());
+        other.take_kel(&icp2.encode(), true).unwrap();
+        let k3 = Seed::generate();
+        let mut rec2 = Event { net: icp2.net, aid: icp2.aid, sn: 1, prev: icp2.digest(), ts: now(),
+                               payload: Payload::Recovery { key: KeyPair::ed25519(k3.clone()).spec(), next: [1; 32],
+                                                            witnesses: w2, eff: now() + kel::RECOVERY_WAIT_MS },
+                               sigs: vec![] };
+        rec2.sign(ROLE_KEY, &KeyPair::ed25519(k3));
+        let err = other.kel_vouch(&rec2.encode()).unwrap_err();
+        assert!(format!("{err:#}").contains("not one of"), "{err:#}");
     }
 
     #[test]

@@ -856,6 +856,12 @@ impl Log {
         self.candidates(s).1
     }
 
+    /// The rotations at `s.sn + 1` that reveal the committed key with its signature (two prove the rotation key was
+    /// used twice: rule 3.i).
+    pub fn revealed_after(&self, s: &State) -> Vec<&Event> {
+        self.candidates(s).0
+    }
+
     /// The valid recoveries at `s.sn + 1` (what an operator may vouch for), whatever their vouches.
     pub fn recoveries_after(&self, s: &State) -> Vec<&Event> {
         self.candidates(s).2

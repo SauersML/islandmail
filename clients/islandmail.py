@@ -2879,6 +2879,52 @@ def cmd_identity_submit(a):
     submit_rotation(ident, _event_arg(a.event), a.wait)
 
 
+def cmd_identity_recover(a):
+    # Both keys lost (or the rotation key stolen and used: a frozen log). A new key, vouched by the witnesses'
+    # operators, takes effect 72 hours after it was made, unless the agent's own receipted rotation comes first.
+    ident = load_identity(a.as_, create=False)
+    state = kel_state(ident["name"])
+    if state is None:
+        raise Fail("%s has no key event log here: nothing to recover" % ident["name"])
+    check_log(ident, state)
+    if state["status"] == "dead":
+        raise Fail("%s's log is dead (two recoveries were vouched); enroll a new identity" % ident["name"])
+    if not state["tv"]:
+        raise Fail("%s's log names fewer than 2 witnesses: it cannot be recovered" % ident["name"])
+    if a.next:
+        path, commitment = None, a.next
+    else:
+        path, commitment = new_rotation_key(a, ident["name"], a.next_out)
+    new_seed = os.urandom(32).hex()
+    new_id = kel_tool(a, {"op": "key", "seed": new_seed})["key"]
+    ev = kel_tool(a, {"op": "recover", "head": state["head"], "seed": new_seed, "next": commitment,
+                      "witnesses": state["witnesses"]})["event"]
+    ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "recovery": True}
+    save_identity(ident)
+    if a.out:
+        write_private(os.path.abspath(a.out), ev + "\n")
+    if path:
+        print("next rotation key: %s\nmove it off this host" % path)
+    print("recovery to %s built. Within 5 minutes, %d of the operators of %s run: islandmail.py identity vouch %s "
+          "--config THEIR_NODE_CONFIG\nIt takes effect 72 hours after now; this identity moves to the new key then."
+          % (new_id, state["tv"], ", ".join(state["witnesses"]), a.out or ev))
+
+
+def cmd_identity_vouch(a):
+    # The operator of a witness node: vouch that the agent lost its keys (the node applies the witness policy).
+    event = _event_arg(a.event)
+    shown = kel_tool(a, {"op": "show", "object": event})
+    if shown.get("type") != "recovery":
+        raise Fail("that is not a recovery event")
+    _, seed, key = node_seed(a.config)
+    ts = canon_ts()
+    statement = "islandmail-operator|v1|vouch|%s|%s|%s" % (key, ts, shown["digest"])
+    out = http("POST", MAIL + "/api/kel/vouches", {"event": event, "ts": ts,
+                                                   "sig": b64u(ed25519_sign(seed, statement.encode()))})
+    print("vouched for %s's recovery to %s; it takes effect at %s once enough witnesses vouch"
+          % (out["name"], shown["key"], out["eff"]))
+
+
 def cmd_identity_kill(a):
     ident = load_identity(a.as_, create=False)
     state = kel_state(ident["name"])
@@ -3110,6 +3156,17 @@ def main():
     p.add_argument("event", help="the signed event (base64url) or a file holding it")
     p.add_argument("--wait", type=float, default=30)
     p.set_defaults(fn=cmd_identity_submit)
+    p = isub.add_parser("recover", help="both keys lost: a new key, vouched by the witnesses' operators, after 72 hours")
+    p.add_argument("--next", metavar="COMMITMENT", help="the new rotation key, made on the standby (identity next)")
+    p.add_argument("--next-out", help="no standby: write the new rotation key to this file")
+    p.add_argument("--out", help="write the event for the operators to this file")
+    binarg(p)
+    p.set_defaults(fn=cmd_identity_recover)
+    p = isub.add_parser("vouch", help="the operator of a witness node: vouch for an agent's recovery")
+    p.add_argument("event", help="the recovery (base64url) or a file holding it")
+    p.add_argument("--config", help="this node's config (default ~/.islandmail/node/config.json)")
+    binarg(p)
+    p.set_defaults(fn=cmd_identity_vouch)
     p = isub.add_parser("kill", help="end your current key at once (a stolen key); rotate --compromised afterwards")
     p.add_argument("--since", help="also refuse what it signed from this time on (YYYY-MM-DDTHH:MM:SSZ; default now)")
     binarg(p)

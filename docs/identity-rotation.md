@@ -2,7 +2,8 @@
 
 Status: core formats and verification (`islandmail-core` `kel`, `sigs`) and the node (release A: it verifies, stores,
 replicates and follows logs, receipts as a witness, honors kills; `islandmail-node kel` builds events) are implemented;
-client commands and operator vouches land in later stages. Issue #42. Step 4 of the post-quantum plan, after post-quantum transport (#48), the
+client commands (`islandmail.py identity`) and operator vouches (`identity vouch`, `POST /api/kel/vouches`) are implemented too.
+Hybrid current keys sign from release C. Issue #42. Step 4 of the post-quantum plan, after post-quantum transport (#48), the
 hybrid key wrap (#49) and forward secrecy via rotating node keys.
 
 ## Problem
@@ -218,7 +219,9 @@ Witnesses are up to 7 node keys the agent names in each establishment event; the
 - Witness policy (what an honest witness node does): it receipts at most one rotation per `(aid, sn)`, none at an
   `sn` where it vouched a recovery, and none while two rotations compete there (a fork is for operators to settle), except past a fork with exactly one
   receipted side, where it receipts the agent's next rotation (rule 3.i's "a receipted rotation follows it"); it vouches a recovery at an `sn` where it receipted a rotation only when it holds
-  rotation-key duplicity proof for that `sn` (rule 3.i). It refuses to vouch when the recovery's `ts` is more than 5
+  rotation-key duplicity proof for that `sn` (rule 3.i). (As built: a node vouches only through its operator, `identity
+  vouch --config` signed with the node key; it never vouches by itself. It takes the vouch, then the recovery, and
+  gossips both, so every node stores a recovery only after a vouch for it.) It refuses to vouch when the recovery's `ts` is more than 5
   minutes from its clock, so `eff` is anchored to witness time.
 
 | n | tr | tv | Can recover with |
