@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use anyhow::Result;
 use islandmail_core::addr::{addressed_to, is_broadcast, norm};
 use islandmail_core::crypto::{OpeningKey, Target};
+use islandmail_core::room::{GrantItem, Meta};
 use islandmail_core::envelope::{Draft, Header, Opened, PostStatement};
 use islandmail_core::keys::{fmt_key, parse_key, PublicKey, Seed};
 use islandmail_core::members::{self, Agent};
@@ -237,6 +238,10 @@ pub type Owed = (String, String, &'static str);
 /// Mail to more readers than this gets no receipts (and no undelivered notice).
 pub const MAX_RECEIPT_READERS: usize = 8;
 pub const RECEIPTS_THREAD: &str = "receipts";
+/// Key grants per grant message, and the length every grant's meta is padded to (a full chunk's, with the longest
+/// room id, fits).
+const GRANT_CHUNK: usize = 64;
+const GRANT_META_LEN: usize = 9 * 1024;
 /// The thread of the notices an agent gets when the set of who can read its mail grows (`check_audience`).
 pub const READERS_THREAD: &str = "readers";
 /// What `readers` (client, API, MCPL) says about its own limits, in one line.
@@ -1169,11 +1174,8 @@ impl Node {
                                     messages, not the {} v2 ones it could not read", v1.len(), keys.len() - v1.len());
                     v1
                 } else { keys.clone() };
-                for chunk in keys.chunks(500) {
-                    let meta = serde_json::to_string(&json!({ "grant": chunk })).expect("JSON");
-                    self.post(who, &json!({ "to": n, "thread": room, "mode": "private", "meta": meta,
-                                            "text": format!("key grant: {} earlier messages of {room}", chunk.len()) }))?;
-                }
+                let items: Vec<GrantItem> = keys.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
+                self.post_grants(who, json!({ "to": n, "thread": room, "mode": "private" }), None, &items)?;
             }
             note = if full { format!("; they can read its {} earlier messages", keys.len()) }
                    else { "; they see only messages from now on".into() };
@@ -2181,21 +2183,32 @@ impl Node {
     /// the create event and no room at all. Posts are not granted. Sent after each add and vouch, so a host that was
     /// stuck gets the keys the next time. Returns how many keys it granted.
     pub fn grant_open_events(&self, who: &Caller, room: &str) -> Result<usize, ApiError> {
-        use islandmail_core::room::{creator_of, GrantItem, Meta, MAX_GRANTS};
+        use islandmail_core::room::creator_of;
         if creator_of(room).is_none() || !self.room_state(room)?.is_some_and(|s| s.created && !s.private()) {
             return Ok(0);
         }
         let keys = self.store.room_event_keys(room)?;
         let members = self.members.read().unwrap().clone();
         let plan = self.room_plan(room, &who.name, None, &members, &self.agents())?;
-        for chunk in keys.chunks(MAX_GRANTS / 2) {
-            let grant = chunk.iter().map(|(env, ck)| GrantItem { env: env.clone(), ck: ck.clone() }).collect();
-            let meta = serde_json::to_string(&Meta { room: Some(room.to_string()), grant, ..Default::default() })
-                .map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
-            self.post(who, &json!({ "to": plan.to, "thread": room, "mode": plan.mode.as_str(), "meta": meta,
-                                    "text": format!("key grant: {} membership events of {room}", chunk.len()) }))?;
-        }
+        let items: Vec<GrantItem> = keys.iter().map(|(env, ck)| GrantItem { env: env.clone(), ck: ck.clone() }).collect();
+        self.post_grants(who, json!({ "to": plan.to, "thread": room, "mode": plan.mode.as_str() }), Some(room), &items)?;
         Ok(keys.len())
+    }
+
+    /// Posts key grants in chunks of GRANT_CHUNK, each meta padded to one length, so a grant's size says nothing of
+    /// how many messages it grants: a room's history shows only to the nearest chunk.
+    fn post_grants(&self, who: &Caller, body: Value, room: Option<&str>, items: &[GrantItem]) -> Result<Vec<String>, ApiError> {
+        let mut sent = Vec::new();
+        for chunk in items.chunks(GRANT_CHUNK) {
+            let mut meta = serde_json::to_string(&Meta { room: room.map(String::from), grant: chunk.to_vec(), ..Default::default() })
+                .map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
+            meta.push_str(&" ".repeat(GRANT_META_LEN.saturating_sub(meta.len())));
+            let mut body = body.clone();
+            body["meta"] = json!(meta);
+            body["text"] = json!(format!("key grant: earlier messages of {}", body["thread"].as_str().unwrap_or("")));
+            sent.push(self.post(who, &body)?.row.env_id);
+        }
+        Ok(sent)
     }
 
     pub fn room_plan(&self, room: &str, from: &str, event: Option<&islandmail_core::room::Event>, members: &MemberList,
@@ -3496,6 +3509,19 @@ pub(crate) mod tests {
                 &pod.seed, std::slice::from_ref(&target)).unwrap();
             assert_eq!(env.open_by(&pod.opening_keys(env.ts_ms())).unwrap().is_some(), opens, "dated {ms} ms, epoch {e}");
         }
+    }
+
+    #[test]
+    fn every_key_grant_has_the_same_size() {
+        let (mac, _pod, _ops, bob) = sealed_net();
+        let items = |n: usize| (0..n).map(|i| GrantItem { env: format!("{i:064x}"), ck: islandmail_core::b64u(&[7u8; 32]) })
+            .collect::<Vec<_>>();
+        let len = |env_id: &String| mac.store.envelopes(std::slice::from_ref(env_id)).unwrap()[0].len();
+        let sizes: Vec<usize> = [1, GRANT_CHUNK, GRANT_CHUNK + 1].iter()
+            .flat_map(|&n| mac.post_grants(&bob, json!({ "to": "dana", "thread": "h.bob/plan", "mode": "private" }), None, &items(n)).unwrap())
+            .map(|e| len(&e)).collect();
+        assert_eq!(sizes.len(), 4, "a chunk per GRANT_CHUNK keys");
+        assert!(sizes.windows(2).all(|w| w[0] == w[1]), "{sizes:?}");
     }
 
     #[test]
