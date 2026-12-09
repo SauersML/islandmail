@@ -217,9 +217,9 @@ def run_client(script, env, *args, timeout=60, **kw):
 class Network:
     """Throwaway nodes on loopback, one per host in NAMES (host -> the agent names it holds). Host H has keys/H.seed,
     data-H, the client folder client-H and trust-H.json listing TRUSTS[H] (every host by default). UDP gives a host a
-    port of the caller's (a peer that never answers); BINS a host another build."""
+    port of the caller's (a peer that never answers); BINS a host another build; CFG a host more config."""
 
-    def __init__(self, bin_, work, names, sync_secs, islandmail=None, trusts=None, udp=None, bins=None):
+    def __init__(self, bin_, work, names, sync_secs, islandmail=None, trusts=None, udp=None, bins=None, cfg=None):
         os.makedirs(os.path.join(work, "keys"))
         bins = {h: (bins or {}).get(h, bin_) for h in names}
         self.work, self.names, self.islandmail = work, names, islandmail
@@ -231,7 +231,8 @@ class Network:
         self.nodes = {h: Node(bins[h], work, h, {
             "data_dir": os.path.join(work, "data-" + h), "identities_dir": os.path.join(self.dir(h), "identities"),
             "api_listen": "127.0.0.1:%d" % self.api[h], "iroh_port": self.udp[h], "node_key_file": self.seed[h],
-            "members_file": self.trust(h, (trusts or {}).get(h, names)), "sync_secs": sync_secs}) for h in names}
+            "members_file": self.trust(h, (trusts or {}).get(h, names)), "sync_secs": sync_secs,
+            **(cfg or {}).get(h, {})}) for h in names}
 
     def trust(self, h, trusted, seq=1):
         # (Re)writes H's trust file in one step, as a node may read it at any time.
@@ -245,6 +246,27 @@ class Network:
 
     def dir(self, h):
         return os.path.join(self.work, "client-" + h)
+
+    def start(self, *hosts):
+        # Starts HOSTS (every node by default), one check each.
+        return all([check("node %s starts" % h, self.nodes[h].start()) for h in hosts or self.nodes])
+
+    def ident(self, h, name):
+        return os.path.join(self.dir(h), "identities", name + ".json")
+
+    def agent(self, h, name, like=None):
+        # NAME's identity file at host H, owner-only as the client writes it: a new key, or the one NAME has at host
+        # LIKE (a second home). Returns the identity.
+        if like is None:
+            return client_module().new_identity(name, self.ident(h, name))
+        with open(self.ident(like, name)) as f:
+            ident = json.load(f)
+        write_private_json(self.ident(h, name), ident)
+        return ident
+
+    def token(self, h, name=None):
+        # A single-use agent token for NAME's identity at host H (its only one when None), for H's node.
+        return agent_token(self.dir(h), self.api[h], name)
 
     def env(self, h, **extra):
         return client_env(self.dir(h), self.api[h], **extra)

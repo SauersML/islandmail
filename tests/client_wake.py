@@ -66,7 +66,7 @@ def main():
 
     cursor = lambda name: os.path.join(client_dir, "watch-%s-alice-%s.last" % (hashlib.sha256(pub.encode()).hexdigest(), name))
     try:
-        check("node starts", node.start())
+        net.start()
         check("two agents", cl("alice", "whoami")[0] == 0 and cl("s.peer", "whoami")[0] == 0)
         # Each new agent's node tells it once who can read its mail (thread readers); let that land before waking tests.
         check("each agent gets its readers summary", wait_for(lambda: all("now that you are here" in cl(n, "read", "--thread", "readers", "--peek")[1]

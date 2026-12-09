@@ -26,7 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from two_nodes import Network, agent_token, check, report, req, suite_args, wait_for
+from two_nodes import Network, check, report, req, suite_args, wait_for
 
 
 def ui_call(port, key, method, path, body=None, t=None, rid=None, raw=None):
@@ -94,7 +94,7 @@ def main():
             return None
 
     def token(agent):
-        return agent_token(net.dir(home[agent]), api[home[agent]], agent)
+        return net.token(home[agent], agent)
 
     def texts(agent, room):
         r = js(agent, "room", "read", room, "--latest", "200")
@@ -105,8 +105,7 @@ def main():
 
 
     try:
-        for h in net.nodes:
-            check("%s node starts" % h, net.nodes[h].start())
+        net.start()
         for agent in home:
             rc, out = cl(agent, "whoami")
             check("%s gets its key and certificate" % agent, rc == 0, out[-160:])

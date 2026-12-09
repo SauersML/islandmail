@@ -7,57 +7,31 @@ Node A holds t.alice, node B holds t.bob. Alice's private mail to bob gets a del
 read receipt when bob reads it; `islandmail sent` shows both. With B down, A tells alice after undelivered_minutes (1).
 """
 import hashlib
-import json
 import os
-import socket
 import time
 
-from two_nodes import Node, check, client_env, free_port, report, req, run, run_client, suite_args, wait_for, write_private_json
+from two_nodes import Network, check, report, req, suite_args, wait_for
 
 
 def main():
     a, work = suite_args("islandmail")
-    k = lambda n: os.path.join(work, "keys", n + ".seed")
-    os.makedirs(os.path.join(work, "keys"))
-    pub = {n: run(a.bin, "keygen", k(n)) for n in ["nodeA", "nodeB", "nodeC", "alice", "bob", "carol"]}
-    ports = {"api" + h: free_port() for h in "ABC"}
-    ports.update({"udp" + h: free_port(socket.SOCK_DGRAM) for h in "ABC"})
-    roster = {
-        "v": 1, "network": run(a.bin, "network-id"), "seq": 1, "members": [],
-        "nodes": [{"name": "A", "key": pub["nodeA"], "addrs": ["127.0.0.1:%d" % ports["udpA"]], "names": ["t.alice", "t.free"]},
-                  {"name": "B", "key": pub["nodeB"], "addrs": ["127.0.0.1:%d" % ports["udpB"]], "names": ["t.bob"]},
-                  # C sends no receipts (config "receipts": false): to its peers it is like a node on an older build.
-                  {"name": "C", "key": pub["nodeC"], "addrs": ["127.0.0.1:%d" % ports["udpC"]], "names": ["t.carol"]}],
-    }
-    with open(os.path.join(work, "members.json"), "w") as f:
-        json.dump(roster, f)
-    names = {"alice": "t.alice", "bob": "t.bob", "carol": "t.carol"}
-    for host, who in (("A", "alice"), ("B", "bob"), ("C", "carol")):
-        d = os.path.join(work, "ids" + host, "identities")
-        os.makedirs(d, exist_ok=True)
-        write_private_json(os.path.join(d, names[who] + ".json"),
-                           {"name": names[who], "sub": "agent:" + names[who], "id": pub[who], "seed": open(k(who)).read().strip()})
-
-    def cfg(host):
-        return {"data_dir": os.path.join(work, "data" + host), "api_listen": "127.0.0.1:%d" % ports["api" + host],
-                "iroh_port": ports["udp" + host], "node_key_file": k("node" + host),
-                "members_file": os.path.join(work, "members.json"),
-                "identities_dir": os.path.join(work, "ids" + host, "identities"), "sync_secs": 2, "undelivered_minutes": 1}
+    # C sends no receipts (config "receipts": false): to its peers it is like a node on an older build.
+    net = Network(a.bin, work, {"A": ["t.alice", "t.free"], "B": ["t.bob"], "C": ["t.carol"]}, 2, a.islandmail,
+                  cfg={h: {"undelivered_minutes": 1, **({"receipts": False} if h == "C" else {})} for h in "ABC"})
+    home = {"alice": "A", "bob": "B", "carol": "C"}
+    for who, h in home.items():
+        net.agent(h, "t." + who)
 
     def token(host, who):
-        ident = os.path.join(work, "ids" + {"alice": "A", "bob": "B", "carol": "C"}[who], "identities", names[who] + ".json")
-        return run(a.bin, "agent-token", ident, pub["node" + host])
+        return net.token(host, "t." + who)
 
-    def im(port, who, *args, folder=None):
-        env = client_env(folder or os.path.join(work, "idsA" if who == "alice" else "idsB"), port)
-        return run_client(a.islandmail, env, "--as", names.get(who, who), *args)
+    def im(h, who, *args, folder=None):
+        return net.client(h, "--as", "t." + who if who in home else who, *args, ISLANDMAIL_DIR=folder or net.dir(h))
 
-    A = Node(a.bin, work, "A", cfg("A"))
-    B = Node(a.bin, work, "B", cfg("B"))
-    C = Node(a.bin, work, "C", dict(cfg("C"), receipts=False))
+    A, B, C = (net.nodes[h] for h in "ABC")
+    pa, pb = A.port, B.port
     try:
-        check("nodes start", A.start() and B.start() and C.start())
-        pa, pb = A.port, B.port
+        net.start()
         # Each node learns the other's certificate and that it sends receipts (sync every 2 s).
         known, dt = wait_for(lambda: req("POST", pa, "/api/messages", token("A", "alice"),
                                          {"to": "t.bob", "thread": "warmup", "text": "hi"})[0] == 201, timeout=30, every=1)
@@ -79,32 +53,32 @@ def main():
         got, dt = wait_for(lambda: (receipts() or [{}])[0].get("delivered"), timeout=30, every=0.5)
         check("delivered receipt from B reaches A", got, "%.1fs" % dt)
         check("not read yet", not receipts()[0]["read"])
-        rc, out = im(pa, "alice", "sent", "--unread-after", "0")
+        rc, out = im("A", "alice", "sent", "--unread-after", "0")
         check("sent --unread-after 0 lists it as unread by bob", rc == 0 and mid in out and "unread by t.bob" in out, out)
 
         req("GET", pb, "/api/messages?to_me=1", token("B", "bob"))
         time.sleep(4)
         check("a plain listing (a poller, no seen=1) is not a read", not receipts()[0]["read"])
         # read --peek (a cron forwarding notices): no read receipt, and watch's place stays where it was.
-        cursor = os.path.join(work, "idsB", "watch-%s-t.bob-main.last" % hashlib.sha256(pub["nodeB"].encode()).hexdigest())
+        cursor = os.path.join(net.dir("B"), "watch-%s-t.bob-main.last" % hashlib.sha256(net.pub["B"].encode()).hexdigest())
         with open(cursor, "w") as f:
             f.write("1")
-        rc, out = im(pb, "bob", "read", "--to-me", "--peek", "--json")
+        rc, out = im("B", "bob", "read", "--to-me", "--peek", "--json")
         check("read --peek lists the mail", rc == 0 and mid in out, out[:300])
         time.sleep(4)
         check("read --peek sends no read receipt", not receipts()[0]["read"])
         check("read --peek leaves watch's place", open(cursor).read() == "1")
-        rc, out = im(pb, "bob", "read", "--to-me", "--json")
+        rc, out = im("B", "bob", "read", "--to-me", "--json")
         check("a plain read moves it (the same cursor file)", rc == 0 and open(cursor).read().strip() not in ("", "1"), open(cursor).read())
         st, _ = req("GET", pb, "/api/messages/" + mid, token("B", "bob"))
         check("bob gets it on B", st == 200)
         got, dt = wait_for(lambda: receipts()[0].get("read"), timeout=30, every=0.5)
         check("read receipt from B reaches A", got, "%.1fs" % dt)
-        rc, out = im(pa, "alice", "get", mid)
+        rc, out = im("A", "alice", "get", mid)
         check("islandmail get shows delivered and read", rc == 0 and "receipts: t.bob via B delivered " in out and ", read " in out, out)
-        rc, out = im(pa, "alice", "sent")
+        rc, out = im("A", "alice", "sent")
         check("islandmail sent lists it with its receipts", rc == 0 and mid in out and "read" in out, out)
-        rc, out = im(pa, "alice", "sent", "--unread-after", "0")
+        rc, out = im("A", "alice", "sent", "--unread-after", "0")
         check("read mail drops out of sent --unread-after", rc == 0 and mid not in out, out)
 
         # Receipts are bookkeeping: no reader is shown them as mail.
@@ -126,7 +100,7 @@ def main():
         got, dt = wait_for(notice, timeout=120, every=2)
         check("undelivered notice to alice from her own node", got and got[0]["from"] == "islandmail" and "t.bob (node B)" in got[0]["text"],
               (got[0]["text"] if got else "none") + " after %.0fs" % dt)
-        rc, out = im(pa, "alice", "read", "--to-me", "--thread", "undelivered")
+        rc, out = im("A", "alice", "read", "--to-me", "--thread", "undelivered")
         check("islandmail read --to-me shows the notice", rc == 0 and lost in out, out)
         check("only alice sees it", not [m for m in req("GET", pa, "/api/messages?thread=undelivered", token("A", "alice"))[1]["messages"]
                                           if m["to"] != "t.alice"])
@@ -134,9 +108,9 @@ def main():
         check("carol has the mail on C", got)
         ms = req("GET", pa, "/api/messages?to_me=1&thread=undelivered", token("A", "alice"))[1]["messages"]
         check("no undelivered notice for carol, whose node sends no receipts", not [m for m in ms if nor in m["text"]], ms)
-        rc, out = im(pa, "alice", "get", nor)
+        rc, out = im("A", "alice", "get", nor)
         check("get shows carol's node sends none", rc == 0 and "t.carol: no receipts from its node" in out, out)
-        rc, out = im(pa, "alice", "sent", "--unread-after", "0")
+        rc, out = im("A", "alice", "sent", "--unread-after", "0")
         check("and sent --unread-after leaves it out", rc == 0 and nor not in out, out)
         check("node B restarts", B.start())
         got, dt = wait_for(lambda: [x for x in req("GET", pa, "/api/messages/" + lost, token("A", "alice"))[1]["message"]["receipts"]
@@ -146,7 +120,7 @@ def main():
                                                  if m["thread"] == "undelivered"])
 
         # Receipts off for one agent: bob's node sends none for him until he turns them on again.
-        rc, out = im(pb, "bob", "receipts", "off")
+        rc, out = im("B", "bob", "receipts", "off")
         check("receipts off", rc == 0 and "sends no read receipts for you" in out, out)
         st, r = req("POST", pa, "/api/messages", token("A", "alice"), {"to": "t.bob", "thread": "r3", "text": "no receipts"})
         quiet = r["message"]["id"]
@@ -155,38 +129,36 @@ def main():
         time.sleep(8)
         rs = req("GET", pa, "/api/messages/" + quiet, token("A", "alice"))[1]["message"]["receipts"]
         check("delivered still, but no read receipt while off", rs and rs[0]["delivered"] and not rs[0]["read"], rs)
-        rc, out = im(pb, "bob", "receipts", "on")
-        rc2, out2 = im(pb, "bob", "receipts", "status")
+        rc, out = im("B", "bob", "receipts", "on")
+        rc2, out2 = im("B", "bob", "receipts", "status")
         check("receipts on again", rc == 0 and rc2 == 0 and "sends your read receipts" in out2, out2)
 
         # Another local user of host A (a key in a folder the node does not read) cannot certify a free name.
         stranger = os.path.join(work, "stranger")
-        rc, out = im(pa, "t.free", "whoami", folder=stranger)
+        rc, out = im("A", "t.free", "whoami", folder=stranger)
         check("a key the node does not hold is refused", rc != 0 and "403" in out and "holds no identity file" in out, out)
         check("and its key file is dropped", not os.path.exists(os.path.join(stranger, "identities", "t.free.json")))
         agents = req("GET", pa, "/api/agents", token("A", "alice"))[1]["agents"]
         check("no certificate for t.free", not [x for x in agents if x["name"] == "t.free"], agents)
-        rc, out = im(pa, "t.free", "whoami", folder=os.path.join(work, "idsA"))
+        rc, out = im("A", "t.free", "whoami")
         check("the same name in the node's identities_dir is certified at once", rc == 0 and "t.free" in out, out)
 
         # Consent to the node view: off until the agent says so, revocable.
-        rc, out = im(pa, "alice", "ui-consent", "status")
+        rc, out = im("A", "alice", "ui-consent", "status")
         check("consent is off by default", rc == 0 and "does not consent" in out, out)
-        rc, out = im(pa, "alice", "ui-consent", "on")
+        rc, out = im("A", "alice", "ui-consent", "on")
         check("ui-consent on", rc == 0 and "consents" in out, out)
-        rc, out = im(pa, "alice", "ui-consent", "status", "--all")
+        rc, out = im("A", "alice", "ui-consent", "status", "--all")
         check("status shows it", rc == 0 and "consents since" in out, out)
         got, dt = wait_for(lambda: [c for c in req("GET", pb, "/api/ui-consent", token("B", "bob"))[1]["consents"]
                                     if c["name"] == "t.alice" and c["consent"]], timeout=30, every=1)
         check("B learns alice's consent (members-mode mail)", got, "%.1fs" % dt)
-        rc, out = im(pa, "alice", "ui-consent", "off")
+        rc, out = im("A", "alice", "ui-consent", "off")
         check("ui-consent off", rc == 0 and "withdrew" in out, out)
-        rc, out = im(pa, "alice", "ui-consent", "status")
+        rc, out = im("A", "alice", "ui-consent", "status")
         check("withdrawn", rc == 0 and "does not consent" in out, out)
     finally:
-        A.stop()
-        B.stop()
-        C.stop()
+        net.stop()
     report(work)
 
 
