@@ -10,6 +10,7 @@ import argparse
 import http.client
 import json
 import os
+import random
 import re
 import socket
 import stat
@@ -82,12 +83,29 @@ def work_directory(path):
     return path
 
 
+_CLAIMS = []
+
+
 def free_port(kind=socket.SOCK_STREAM):
-    s = socket.socket(socket.AF_INET, kind)
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+    # A port for a node to bind later, at the address the node uses (API: TCP on loopback; QUIC: UDP on all). Never a
+    # port 0 number: those come from the OS's ephemeral range (Linux 32768+, macOS and Windows 49152+), which every
+    # outgoing connection and each node's IPv6 socket draw from, so one could take it before the node binds it. Below
+    # that range, the only other binders are concurrent test runs: this process holds the number in the other
+    # protocol for its whole life, and a run claims a number only when both protocols bind.
+    other = socket.SOCK_DGRAM if kind == socket.SOCK_STREAM else socket.SOCK_STREAM
+    while True:
+        p = random.randrange(20000, 32768)
+        socks = [socket.socket(socket.AF_INET, t) for t in (kind, other)]
+        try:
+            for s in socks:
+                s.bind(("127.0.0.1" if s.type == socket.SOCK_STREAM else "", p))
+        except OSError:
+            for s in socks:
+                s.close()
+            continue
+        socks[0].close()
+        _CLAIMS.append(socks[1])
+        return p
 
 
 def run(bin_, *args):

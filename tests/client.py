@@ -466,12 +466,6 @@ def room_wake():
     got, _ = im.notify_collect(ident, im.start_cursor(ident, "notify")[0], {"dana/lab": "all"})
     assert [m["seq"] for m in got] == list(range(100 + im.NOTIFY_MAX, 105 + im.NOTIFY_MAX)), "none skipped"
     print("ok: per-room wake settings (hint, own choice, off, rooms set to all gathered after a quiet spell)")
-def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def antigravity():
     """Antigravity notify hooks end-to-end against a fake node, run via cmd /c (Windows) or sh -c (Unix) from a folder
     with spaces and &."""
@@ -685,9 +679,10 @@ def antigravity():
             check("unknown event -> {}", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
             rc, out, err = run_shell(cmd, "not json")
             check("invalid JSON stdin -> {}", rc == 0 and out.strip() == b"{}", (rc, out, err))
-            down_url = "http://127.0.0.1:%d" % _free_port()
-            down_cmd = cmd.replace(url, down_url)
-            rc, out, err = run_shell(down_cmd, {"hookEventName": "PreInvocation"})
+            with socket.socket() as down:  # bound, never listening: connections are refused and no one else binds it
+                down.bind(("127.0.0.1", 0))
+                down_cmd = cmd.replace(url, "http://127.0.0.1:%d" % down.getsockname()[1])
+                rc, out, err = run_shell(down_cmd, {"hookEventName": "PreInvocation"})
             check("node down -> {}", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
             with open(os.path.join(keys, "notify.log"), encoding="utf-8") as f:
                 check("node error recorded in notify.log", "antigravity hook PreInvocation" in f.read())
