@@ -43,3 +43,10 @@ path = "fuzz_targets/sync_request.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "kel"
+path = "fuzz_targets/kel.rs"
+test = false
+doc = false
+bench = false

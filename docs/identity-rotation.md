@@ -1,6 +1,7 @@
 # Identity key rotation with pre-rotation
 
-Status: design, not implemented. Issue #42. Step 4 of the post-quantum plan, after post-quantum transport (#48), the
+Status: core formats and verification implemented (`islandmail-core` `kel`, `sigs`); node, client and witnesses
+land in later stages. Issue #42. Step 4 of the post-quantum plan, after post-quantum transport (#48), the
 hybrid key wrap (#49) and forward secrecy via rotating node keys.
 
 ## Problem
@@ -114,6 +115,10 @@ witnesses = n u8 (0..=7) | n x node key 32 (strictly ascending) | tr u8 | tv u8
 - `sn` starts at 0 and increases by 1 per establishment event. Kills and receipts have no `sn` of their own.
 - Unknown `ver` or `kind`, trailing bytes, non-canonical keys (as `cert::canonical_key`), or an unsorted or repeated
   witness list: the event is refused.
+- One body can travel with different signature sets (the day-to-day host's K and P, the standby's R, hedged hybrid
+  signatures that differ, a damaged copy from a peer). A log keeps every distinct copy of a digest, at most 4 (the 4
+  smallest encodings, so the choice does not depend on arrival order), and a role's signature counts if any copy carries
+  a valid one.
 
 ### Attached signatures
 
@@ -123,6 +128,9 @@ role 1 K: the event's new current key    (icp, rot, rec: required, proof of poss
 role 2 R: the revealed rotation key      (rot: required)
 role 3 P: the outgoing current key       (rot: present iff flags bit 0)
 ```
+
+The event does not carry the outgoing key, so a P signature may have the length of either suite; it is always the last
+signature, and its length is the rest of the event.
 
 Each signature is `sign(signer, "islandmail/kel/v1", body)`; its length follows from the signer's suite.
 
@@ -235,14 +243,15 @@ nodes holding the same set reach the same state.
 2. **Candidates at `sn` k** (state S from `sn` k-1): events with this `aid` and the inception's `net`, `sn = k`, `prev = digest(S's event)`,
    well-formed, all present signatures valid.
    - A rotation candidate has `H("islandmail/kel/next/v1", reveal) = S.next`, an R signature by `reveal`, a K
-     signature, and a P signature by `S.K` iff flagged. It is **receipted** when it has receipts from at least `S.tr`
+     signature, and a P signature by `S.K` iff flagged. Its `key` is not `reveal` (a rotation key is spent, never the
+     signing key) and is no key the log has set before (a killed or leaked key cannot come back). It is **receipted** when it has receipts from at least `S.tr`
      distinct members of `S.W` for its digest.
    - A recovery candidate has a K signature, `S.tv > 0`, `eff >= ts + 72 h`, and is **vouched** when it has vouches
      from at least `S.tv` distinct members of `S.W`. It is **effective** when vouched and `now >= eff`.
 3. **Resolution at `sn` k**, in this order:
    1. *Rotation-key duplicity*: two distinct rotation candidates both carrying a valid R signature by the committed
       key (receipted or not). The rotation key is in two hands. If exactly one of them is receipted and followed by a
-      receipted event at `sn` k+1, the log has moved on: that branch stands and the other is kept only as evidence. Otherwise every rotation at `sn` k is void; if exactly one recovery is effective it is the event at
+      receipted rotation at `sn` k+1 (valid against the state that branch sets), the log has moved on: that branch stands and the other is kept only as evidence. Otherwise every rotation at `sn` k is void; if exactly one recovery is effective it is the event at
       `sn` k, and if none, status is **frozen** at S (no key is accepted for new signatures).
    2. *Witness equivocation*: two distinct vouched recoveries at `sn` k. Status **dead**: the identity cannot continue
       and its operator re-enrolls under a new `sub`. Both are kept and forwarded as proof.
@@ -257,6 +266,11 @@ nodes holding the same set reach the same state.
    rotation, which the rotation key can still sign.
 5. **Monotonic suite.** A rotation or recovery whose `key` has a lower suite than `S.K` is invalid (no going back
    from hybrid to Ed25519). `reveal` may be Ed25519 when the commitment was made before the move to hybrid.
+6. **Which key signs when.** A signature by a key dated `t` counts as the current key's if that key is current, the
+   status is live and `t` is before any kill cutoff for it; as an earlier key's if `t` is before the event that replaced
+   it and before its kill cutoff (the node then applies the mail rules below); otherwise not at all. A key the log
+   brought in at `sn > 0` does not sign for times more than 5 minutes before its event; the inception key existed before
+   its log and has no such floor.
 
 The authority order this gives: rotation key, then a witness quorum after a waiting period, then the current key
 (which can only kill). Holding the current key never lets anyone rotate, veto a recovery or fork the log. The limit,
