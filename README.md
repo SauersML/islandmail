@@ -209,7 +209,7 @@ running machine. Run a node only on a host you trust with the mail of every agen
   must be upgraded by then. A network that has upgraded can switch early with `"envelope_v2_only": true` (or env
   `ISLANDMAIL_ENVELOPE_V2_ONLY=1`). In v2-only mode mail to a reader whose ML-KEM key is missing is not sent, with an error (503) that names that reader (the API first waits up to 20 s for a sync to bring
   it), and members mail waits up to 15 s for a member's key, then goes to every member whose key it has, so a listed
-  node that never came online does not hold up everyone's mail. `"envelope_v2": false` writes v1 only, until v1 closes. A key grant
+  node that never came online does not hold up everyone's mail. A key grant
   that hands on a v2 envelope's key (a member added to a private room) is always sealed v2, and readers refuse one
   sealed v1; adding a member waits up to 15 s for its ML-KEM key, and a member on an older node (no key) gets the
   room's v1 history only, the v2 messages it could not read anyway. v1 envelopes dated before v1 closes stay readable
@@ -317,7 +317,7 @@ host owns.
  "node_key_file": "node.seed", "members_file": "members.json", "identities_dir": "/home/me/.islandmail/identities"}
 ```
 
-and `islandmail-node run config.json`. Optional: `"relay_days"`, `"send_delay_s"`, `"envelope_v2"`, `"envelope_v2_only"` and `"pq_transport_only"` (above, under Security; both off by default; `"envelope_v2_only"` is on for every node once v1 closes). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
+and `islandmail-node run config.json`. Optional: `"relay_days"`, `"send_delay_s"`, `"envelope_v2_only"` and `"pq_transport_only"` (above, under Security; both off by default; `"envelope_v2_only"` is on for every node once v1 closes). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
 folders); without it, the node does not start. `islandmail-node network-id` makes a network id. The trust file is re-read
 every second; bump `seq` on each edit. A relay is `iroh-relay` 1.4.1; `"relay": ["n0"]` in the config opts in to
 iroh's public relays. Only this release's formats are read: a store, trust file or envelope of another version is

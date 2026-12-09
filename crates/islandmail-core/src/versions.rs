@@ -6,8 +6,6 @@
 pub const ENVELOPE: u32 = 2;
 /// Envelope versions this build opens.
 pub const ENVELOPES_READ: [u32; 2] = [1, 2];
-/// Whether a node writes envelope v2 when its config does not say (`envelope_v2`).
-pub const WRITE_V2: bool = true;
 /// When envelope v1 closes, for every node of this build at once: none writes v1 from then, and none accepts or
 /// forwards a v1 envelope dated then or later, so an envelope's version no longer tells anything about its audience.
 pub const V1_CLOSES: &str = "2027-01-15T00:00:00Z";
