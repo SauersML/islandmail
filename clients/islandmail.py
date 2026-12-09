@@ -691,12 +691,20 @@ def cmd_send(a):
     r = post(ident, a.to, a.thread or "general", text, upload(ident, a.file), mode)
     m = r["message"]
     print("sent %s to %s in thread \"%s\"%s" % (m["id"], m["to"], m["thread"], send_note(r.get("reaches"), m["to"])), flush=True)
+    sealed_note(r)
 
 
 def post(ident, to, thread, text, files, mode, reply_to=None):
     # The node signs with this agent's key (identities_dir); its answer holds the stored message and who it reaches.
     body = {"to": to, "thread": thread, "text": text, "files": [f["id"] for f in files], "mode": mode, "reply_to": reply_to}
     return api(ident, "POST", "/api/messages", body)
+
+
+def sealed_note(r):
+    # The node says when mail went out weaker than v2 with forward secrecy (a reader's key missing there).
+    note = (r.get("sealed") or {}).get("note")
+    if note:
+        print("note: %s" % note, file=sys.stderr, flush=True)
 
 
 def name_list(names):
@@ -757,6 +765,7 @@ def room_post(ident, room, text, paths=None, reply_to=None, quiet=False):
     m, who = r["message"], r.get("reaches")
     if not quiet:
         print("posted %s in %s%s" % (m["id"], room_label(ident, room), " for " + name_list(who) if who else ""), flush=True)
+    sealed_note(r)
     return m
 
 

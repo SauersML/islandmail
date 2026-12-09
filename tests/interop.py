@@ -98,7 +98,13 @@ def main():
         time.sleep(3 * SYNC)  # certificates and key records travel by sync
 
         # This build and the older one, both ways.
-        sent("a", "bob", "new to old")
+        # The first mail to the older node waits for its ML-KEM key to sync (none comes), then goes v1, and the
+        # sender is told so.
+        t0 = time.time()
+        rc, out = cl("a", "send", "--to", "bob", "new to old")
+        check("alice sends 'new to old' to bob at a, after the key wait", rc == 0, "%.1fs %s" % (time.time() - t0, out[-300:]))
+        check("alice is told it went v1 for want of node b's ML-KEM key",
+              "note: sealed v1 for every reader" in out and "node b" in out, out[-300:])
         arrives("b", "new to old")
         check("sealed v1 for the older node (no ML-KEM key from it)", version_at("a", "new to old") == 1,
               version_at("a", "new to old"))
@@ -112,7 +118,8 @@ def main():
               re.search(r"classical TLS key exchange .*older islandmail-node", log("a")), "")
 
         # This build on both ends: post-quantum envelopes and TLS.
-        sent("a", "carol", "new to new")
+        rc, out = cl("a", "send", "--to", "carol", "new to new")
+        check("alice sends 'new to new' to carol, no downgrade note", rc == 0 and "note:" not in out, out[-300:])
         arrives("c", "new to new")
         check("sealed v2 between nodes of this build", version_at("a", "new to new") == 2, version_at("a", "new to new"))
         sent("c", "alice", "strict to new")
