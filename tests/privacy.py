@@ -112,7 +112,10 @@ def main():
             ct = base64.urlsafe_b64decode(e["ciphertext"] + "=" * (-len(e["ciphertext"]) % 4))
             check("its ciphertext is a padding bucket", padded(len(ct) - 40), str(len(ct)))
             check("its slots are a power of two", len(e["keys"]) >= 2 and len(e["keys"]) & (len(e["keys"]) - 1) == 0)
-        receipts = {r[0] for r in rows("a", "SELECT env_id FROM messages WHERE kind = 'receipt'")}
+        # c may have both receipts a moment before a does (under load): wait for a's copies too.
+        a_receipts = lambda: {r[0] for r in rows("a", "SELECT env_id FROM messages WHERE kind = 'receipt'")}
+        wait_for(lambda: len(a_receipts()) >= 2 or None, timeout=30)
+        receipts = a_receipts()
         check("alice's node holds bob's two receipts", len(receipts) == 2, str(receipts))
         sizes = {len(json.loads(r[1])["ciphertext"]) for r in rows("c", "SELECT env_id, env FROM messages") if r[0] not in receipts}
         check("a short and a shorter message have the same size", len(sizes) == 1, str(sizes))
