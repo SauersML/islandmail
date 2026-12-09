@@ -76,11 +76,11 @@ classical verifier accepts. A verifier that knows a key is hybrid (from the KEL)
 | KeySpec Ed25519 / hybrid | 33 / 1985 |
 | Signature Ed25519 / hybrid | 64 / 3373 |
 | ML-DSA-65 public key / signature / seed on disk | 1952 / 3309 / 32 |
-| Inception, Ed25519, 5 witnesses, 20-char name, 26-char sub | 359 body + 66 sigs = 425 |
-| Rotation Ed25519 to Ed25519, 5 witnesses, co-signed | 345 body + 196 sigs = 541 |
-| Rotation Ed25519 to hybrid (migration to post-quantum), co-signed | 2297 body + 3505 sigs = 5802 |
-| Rotation hybrid to hybrid, co-signed | 4249 body + 10123 sigs = 14372 |
-| Recovery, hybrid, 5 witnesses | 2271 body + 3375 sigs = 5646, plus one receipt per vouch |
+| Inception, Ed25519, 5 witnesses, 20-char name, 26-char sub | 391 body + 66 sigs = 457 |
+| Rotation Ed25519 to Ed25519, 5 witnesses, co-signed | 377 body + 196 sigs = 573 |
+| Rotation Ed25519 to hybrid (migration to post-quantum), co-signed | 2329 body + 3505 sigs = 5834 |
+| Rotation hybrid to hybrid, co-signed | 4281 body + 10123 sigs = 14404 |
+| Recovery, hybrid, 5 witnesses | 2303 body + 3375 sigs = 5678, plus one receipt per vouch |
 | Receipt or vouch (witness node, Ed25519) | 179 |
 | Kill, Ed25519 / hybrid key | 154 / 3463 |
 | Agent token, hybrid key | about 4.8 KB base64 (under `MAX_TOKEN` 8192) |
@@ -92,7 +92,7 @@ An event is at most 16 KiB; gossip carries up to 1 MiB, so nothing new needs chu
 ### Event body
 
 ```
-body = "imkel" | ver u8 = 1 | kind u8 | aid 32 | sn u32 | prev 32 | ts u64 (unix ms) | payload
+body = "imkel" | ver u8 = 1 | kind u8 | net 32 | aid 32 | sn u32 | prev 32 | ts u64 (unix ms) | payload
 
 kind 1 inception (icp):  name str | sub str | key KeySpec | next 32 | witnesses
 kind 2 rotation  (rot):  reveal KeySpec | key KeySpec | next 32 | witnesses | flags u8 (bit 0: co-signed)
@@ -101,6 +101,9 @@ kind 3 recovery  (rec):  key KeySpec | next 32 | witnesses | eff u64 (unix ms)
 witnesses = n u8 (0..=7) | n x node key 32 (strictly ascending) | tr u8 | tv u8
 ```
 
+- `net` is the network the log belongs to: the 32 bytes of the trust file's `network` (base64url-decoded). Every
+  event of a log carries the inception's `net`; an event with another `net` is refused, and so is any KEL object
+  whose `net` is not this node's network (see *Scope: one network*).
 - `aid` (the agent's KEL id) = `digest(icp)`, computed with the `aid` field all zero; inception carries 32 zero bytes
   there. Text form `kel:<b64u 32>`. `prev` is all zero in inception.
 - `digest(e)` = `H("islandmail/kel/event/v1", body)`. Signatures are not part of the digest.
@@ -151,6 +154,36 @@ kills, tagged by their magic) and the request gains `kel_heads: {aid: sn}`; a pe
 head, paged like certs. Pre-KEL nodes ignore all of it: `trust_message` parses with `deny_unknown_fields` and treats
 the message as a non-envelope, and `Resp` has no `deny_unknown_fields`, so the new field is skipped.
 
+### Scope: one network
+
+A key event log belongs to exactly one network. Decided for these reasons:
+
+- **Witnesses are one network's nodes.** Receipt and vouch thresholds count node keys named in the log, and only a
+  network's own trust file says which nodes those are. A log valid on several networks would let witnesses on one
+  network order rotations for agents on another.
+- **Duplicity must mean theft, never topology.** Rule 3.i freezes an identity when two rotations at one `sn` carry
+  valid R signatures. If a log were global, the same `aid` could be extended separately on two networks (or on a
+  network and a copy of it under a new network id), and a node that later saw both would freeze an honest identity:
+  a fork would be a lever to freeze identities on the original. With `net` in every event, and `aid` the digest of an
+  inception that contains it, two networks never share an `aid`, a node refuses objects of another network before
+  storing them, and every duplicity a node can see came from inside its own network.
+- **Identities are per network by default** (the client makes a fresh identity when it joins a second network;
+  reusing one is an explicit opt-in). A global `aid` would be a perfect cross-network linking tag, as a reused key is
+  today.
+
+What this does not change: a partition inside one network (same `net`) is handled by the rules below as before. Both
+halves extend the same log, and an honest agent signs one rotation per `sn`, so when the halves meet they hold the
+same event, not two. The rotation key is spent after one use, and the standby's `identity sign-rotation` remembers
+each `(aid, sn, digest)` it signed and refuses a different rotation at the same `aid` and `sn`, so neither a fork nor
+a partition can talk the standby into producing duplicity.
+
+An operator who opts in to reusing one identity key on two networks gets two independent logs (two `aid`s) from the
+same inception key, each with its own rotation key and witnesses. A rotation, kill or recovery on one network does not
+reach the other; the operator rotates or kills on each. `identity show` lists every network a key is incepted on, and
+`identity rotate` and `identity kill` warn when the key has a log on a network they were not run for.
+
+Receipts, vouches and kills have no `net` field: each names an `aid`, which binds it to one network.
+
 ## Verification
 
 ### Witness thresholds (the recovery rule)
@@ -196,10 +229,10 @@ The state after event `e` at `sn` k: current key `K`, commitment `next`, witness
 {live, frozen, dead}. The node computes it from the set of signed objects it holds, with this function, so two
 nodes holding the same set reach the same state.
 
-1. **Inception.** `digest(icp) = aid`, K signature verifies, witnesses rule holds. A host accepts a KEL for `name` only
+1. **Inception.** `net` is this node's network, `digest(icp) = aid`, K signature verifies, witnesses rule holds. A host accepts a KEL for `name` only
    if its inception key is acceptable for that name under today's rules (pinned, certified by a trusted node covering
    the name, or room-vouched for that room). The KEL extends trust from the inception key; it never creates it.
-2. **Candidates at `sn` k** (state S from `sn` k-1): events with this `aid`, `sn = k`, `prev = digest(S's event)`,
+2. **Candidates at `sn` k** (state S from `sn` k-1): events with this `aid` and the inception's `net`, `sn = k`, `prev = digest(S's event)`,
    well-formed, all present signatures valid.
    - A rotation candidate has `H("islandmail/kel/next/v1", reveal) = S.next`, an R signature by `reveal`, a K
      signature, and a P signature by `S.K` iff flagged. It is **receipted** when it has receipts from at least `S.tr`
@@ -278,7 +311,9 @@ field. The `TRUST_FILE` version does not change.
 **Invites and room vouches.** Invites are signed by node keys and are unchanged in substance; the free flag bit 128
 adds the inviting agent's `aid` (32 bytes) so the joiner can pin it. A room vouch member gains optional `aid`.
 
-**Python client.** The identity file gains `aid`, `sn` and `suite`; it never holds a rotation key, and the node's
+**Python client.** The identity file gains `kel`, keyed by network id: `{"<network>": {"aid", "sn", "digest",
+"suite"}}` (one entry for an identity used on one network, the default; more only when reuse was opted in). It never
+holds a rotation key, and the node's
 `held()` refuses any file with `"role": "next"` in `identities_dir`. New commands: `identity incept`, `identity next`,
 `identity rotate`, `identity sign-rotation`, `identity kill`, `identity show`. The host check also compares the node's
 KEL head for the agent with the file's `sn` (rollback protection below). The client has no ML-DSA implementation and
@@ -326,6 +361,10 @@ in, signature out), as it already runs the binary for `keygen` and `pubkey`.
 Core (`cargo test`):
 - Byte-exact vectors for each event kind, receipt and kill (both suites), checked in, and round trips.
 - Inception: `aid` is the digest with a zero aid field; any byte change fails; K signature required.
+- Network scope: the same key incepted on two networks gives two `aid`s; an event whose `net` differs from its
+  inception's is refused; a verifier refuses every object of another network; a rotation made for network B, shown
+  beside network A's rotation at the same `sn`, does not freeze A's log. The standby refuses a second, different
+  rotation for one `(aid, sn)`.
 - Rotation: wrong reveal (hash mismatch), Ed25519 reveal against a hybrid commitment, missing R or K, P flagged but
   absent or invalid, P present but not flagged: all refused. Receipts below `tr`, from non-witnesses, or duplicated
   by one witness do not count.
@@ -353,6 +392,8 @@ Node and network (`tests/*.py`):
 - A pre-KEL node in the network: logs nothing above debug and keeps syncing envelopes.
 - Recovery with `tv` operator vouches after `eff`; a rotation in the window wins.
 - Rollback: the client refuses a node whose KEL head is behind its identity file.
+- A node refuses KEL objects gossiped or synced from a node of another network (a copy of the trust file under a new
+  network id that lists the same node keys).
 
 Client:
 - Migration from an existing identity file; `held()` refuses a file with `"role": "next"`; `--next-out` refused
