@@ -3,6 +3,7 @@
 reconnects. Run: python3 tests/client.py"""
 import importlib.util
 import base64
+import hashlib
 import http.server
 import io
 import json
@@ -311,20 +312,18 @@ def readers():
 
 
 def room_wake():
-    # Per-room wake settings in the Claude Code adapter, against a fake node (no network): the room's wake hint,
-    # an agent's own choice, what "off" lets through, rooms set to all gathered once the room is quiet.
+    # Per-room wake settings in the Claude Code adapter, against a fake node (no network): only the agent's own choice
+    # counts (a topic's hint is shown, never followed), what "off" lets through, rooms set to all gathered once quiet.
     im = load()
     im.DIR = tempfile.mkdtemp()
     im.node_key = lambda: "ed25519:test"
     im.NOTIFY_QUIET, im.NOTIFY_QUIET_MAX = 1, 10
     ident = {"name": "alice"}
-    rooms = [{"id": "dana/lab", "kind": "private", "member": True, "topic": "Work talk [notify: all]"},
-             {"id": "dana/chat", "kind": "open", "member": True, "topic": "anything [Notify:OFF]"},
-             {"id": "dana/misc", "kind": "private", "member": True, "topic": "no hint here"},
-             {"id": "dm:alice+bob", "kind": "dm", "member": True, "topic": "[notify: off]"},
-             {"id": "eve/pull", "kind": "private", "member": True, "accepted": False, "topic": "[notify: all]"},
-             {"id": "eve/gone", "kind": "private", "member": False, "topic": "[notify: all]"}]
-    to_me, room_posts, down, newest = [], [], {"rooms": False}, {"seq": 0}
+    rooms = [{"id": "dana/lab", "kind": "private", "topic": "Work talk [notify: all]"},
+             {"id": "dana/chat", "kind": "open", "topic": "anything [Notify:OFF]"},
+             {"id": "dana/misc", "kind": "private", "topic": "no hint here"},
+             {"id": "dm:alice+bob", "kind": "dm", "topic": "[notify: off]"}]
+    to_me, room_posts, newest = [], [], {"seq": 0}
 
     def msg(seq, **k):
         m = {"id": "m%d" % seq, "seq": seq, "from": "bob", "to": "room:dana/chat", "room": "dana/chat",
@@ -335,10 +334,6 @@ def room_wake():
     def fake_api(ident, method, path, body=None, *a, **k):
         url = urllib.parse.urlparse(path)
         q = dict(urllib.parse.parse_qsl(url.query))
-        if url.path == "/api/rooms":
-            if down["rooms"]:
-                raise im.Fail("503 node busy")
-            return {"rooms": rooms}
         if url.path == "/api/me":
             return {"last_seq": max([newest["seq"]] + [m["seq"] for m in to_me + room_posts])}  # as a real node
         if url.path == "/api/messages":
@@ -349,31 +344,31 @@ def room_wake():
 
     im.api = fake_api
     im.room_id = lambda ident, name: name
+    im.room_info = lambda ident, room: next(dict(r) for r in rooms if r["id"] == room.lower())
     im.load_identity = lambda name, create=True: ident
 
     assert im.room_wake_hint("x [ notify : MENTIONS ] y") == "mentions" and im.room_wake_hint("notify: all") is None
-    assert im.notify_room_modes(ident) == {"dana/lab": "all", "dana/chat": "off"}, \
-        "a DM never takes a hint; nor does a room the agent was added to but hasn't accepted, or has left"
-    down["rooms"] = True
-    assert im.notify_room_modes(ident) == {}, "a node error drops only the hints"
-    down["rooms"] = False
+    assert im.notify_room_modes(ident) == {}, "a topic's [notify: ...] is untrusted: shown, never followed"
 
-    # the agent's own choice beats the hint; default clears it; a DM can't be set
-    a = type("A", (), {"as_": "alice", "room": "dana/lab", "mode": "mentions"})()
+    # a room set to all long ago and back: its old posts are not announced when it is set to all again
+    old_path, _ = im.room_cursor(ident, "dana/lab")
+    room_posts += [msg(s, room="dana/lab", to="room:dana/lab") for s in (1, 2, 3)]
+
+    # only the agent's own choice counts, under the room's own id; default clears it; a DM can't be set
+    a = type("A", (), {"as_": "alice", "room": "Dana/Lab", "mode": "all"})()
     out = io.StringIO()
     sys.stdout, real = out, sys.stdout
     try:
         im.cmd_notify_room(a)
-        assert im.notify_room_modes(ident)["dana/lab"] == "mentions"
+        assert im.notify_room_modes(ident) == {"dana/lab": "all"}, "the room's own id, whatever case was typed"
+        assert im.read_cursor(old_path) == 3, "setting all starts the room's cursor now"
+        a.room, a.mode = "dana/chat", "off"
+        im.cmd_notify_room(a)
+        a.room, a.mode = "dana/misc", "mentions"
+        im.cmd_notify_room(a)
         a.mode = "default"
         im.cmd_notify_room(a)
-        assert im.notify_room_modes(ident)["dana/lab"] == "all"
-        a.room, a.mode = "eve/pull", "all"
-        im.cmd_notify_room(a)
-        assert im.notify_room_modes(ident)["eve/pull"] == "all", "the agent's own choice still counts"
-        a.mode = "default"
-        im.cmd_notify_room(a)
-        assert "eve/pull" not in im.notify_room_modes(ident), "an unaccepted room's hint stays ignored"
+        assert im.notify_room_modes(ident) == {"dana/lab": "all", "dana/chat": "off"}
         a.room, a.mode = "dm:alice+bob", "off"
         try:
             im.cmd_notify_room(a)
@@ -637,6 +632,15 @@ def antigravity():
             # Clear the guard via a quiet Stop #2, then verify continuationActive=True and non-NO_TOOL_CALL reasons never continue.
             rc, out, err = run_shell(cmd, {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "conversationId": "conv-1"})
             check("quiet Stop #2 clears guard", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+            # A marker left by a continued turn that never reached its Stop does not hold for good.
+            guard = os.path.join(keys, "notify", "ag-stop-t.alice." + hashlib.sha256(b"conv-1").hexdigest()[:16])
+            im.write_private(guard, "1\n")
+            os.utime(guard, (time.time() - im.NOTIFY_CONTINUED - 60,) * 2)
+            post("after a lost turn", "jjjj0000")
+            rc, out, err = run_shell(cmd, {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "conversationId": "conv-1"})
+            check("a stale continue marker expires", json.loads(out.decode("ascii")).get("decision") == "continue", out)
+            rc, out, err = run_shell(cmd, {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "conversationId": "conv-1"})
+            check("and the fresh one it leaves holds the next Stop", json.loads(out.decode("ascii")) == {}, out)
 
             post("left for next turn", "ffff6666")
             for ev in ({"terminationReason": "NO_TOOL_CALL", "continuationActive": True},

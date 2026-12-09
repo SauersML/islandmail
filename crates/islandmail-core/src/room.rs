@@ -267,15 +267,15 @@ pub fn expand_room_call(direct: Vec<String>, members: &[String], sender: &str) -
     all
 }
 
-/// The names in a room post's mentions that only its whole-room call added ("room_mentions" in message JSON), so a
-/// harness can tell them from names written directly. Read from the signed text and mentions, not sent as a field
-/// of its own: a node without room calls reads a room-call post as an ordinary room post.
+/// The names in a room post's mentions not written in its text ("room_mentions" in message JSON): those an @room call
+/// added, and any a sender listed in raw room fields. A harness tells them from names written directly. Read from the
+/// signed text and mentions, compared case-insensitively; nothing extra goes on the wire.
 pub fn room_mentions(meta: &Meta, text: &str) -> Vec<String> {
-    if meta.room.is_none() || meta.mentions.is_empty() || !room_call(text) {
+    if meta.room.is_none() {
         return Vec::new();
     }
-    let direct = mentions_in(text);
-    meta.mentions.iter().filter(|n| !direct.contains(n)).cloned().collect()
+    let written = mentions_in(text);
+    meta.mentions.iter().filter(|n| !written.contains(&crate::addr::norm(n))).cloned().collect()
 }
 
 /// `@name` mentions in text, normalized, at most MAX_MENTIONS.
@@ -500,7 +500,9 @@ mod tests {
         assert_eq!((all.len(), all[0].as_str()), (MAX_MENTIONS, "x"), "the cap holds, direct names kept");
         let meta = Meta { room: Some("dana/x".into()), mentions: vec!["bob".into(), "carol".into()], ..Default::default() };
         assert_eq!(room_mentions(&meta, "hi @bob\n@room too"), vec!["carol"], "a name written directly is not a room mention");
-        assert!(room_mentions(&meta, "hi @bob and @carol, no @room").is_empty(), "no call, no room mentions");
+        assert!(room_mentions(&meta, "hi @bob and @carol, no @room").is_empty(), "names written in the text are direct");
+        let raw = Meta { room: Some("dana/x".into()), mentions: vec!["Bob".into(), "carol".into()], ..Default::default() };
+        assert_eq!(room_mentions(&raw, "hi @bob"), vec!["carol"], "case-insensitive; listed but not written is not direct");
         let plain = Meta { room: None, ..meta };
         assert!(room_mentions(&plain, "@room x").is_empty(), "outside a room there is no call");
     }
