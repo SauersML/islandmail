@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS alarms (env_id TEXT PRIMARY KEY, due INTEGER NOT NULL
 -- Receipts held for the sender's home `node`, which fetches them in sync (acked: it has them).
 CREATE TABLE IF NOT EXISTS receipts_out (of TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, node TEXT NOT NULL,
   at TEXT NOT NULL, since INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (of, agent, kind, node));
+CREATE INDEX IF NOT EXISTS receipts_out_node ON receipts_out (node, acked, since);
 CREATE TABLE IF NOT EXISTS ui_consent (name TEXT PRIMARY KEY, consent INTEGER NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 -- Readers notices: what each local agent's audience held when last checked (certificates, pins, trusted nodes,
@@ -1789,7 +1790,7 @@ impl Store {
             tx.execute("UPDATE receipts_out SET acked = 1 WHERE of = ? AND agent = ? AND kind = ? AND node = ?",
                        params![of, agent, kind, node])?;
         }
-        let rows = tx.prepare("SELECT of, agent, kind, at FROM receipts_out WHERE node = ? AND acked = 0 LIMIT ?")?
+        let rows = tx.prepare("SELECT of, agent, kind, at FROM receipts_out WHERE node = ? AND acked = 0 ORDER BY since LIMIT ?")?
             .query_map(params![node, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
         tx.commit()?;

@@ -1767,19 +1767,23 @@ impl Node {
     }
 
     /// Receipts `peer` held for this node's agents (`Store::fetch_receipts`): each counts when its agent is a reader
-    /// of the message and has `peer` for a home. Returns what to acknowledge.
+    /// of the message and has `peer` for a home. Returns what to acknowledge: those recorded, malformed ones, and any
+    /// still unplaced after a day (the message or certificate not here yet keeps the rest held for the next fetch).
     pub fn take_receipts(&self, peer: &str, got: &[crate::store::HeldReceipt]) -> Vec<crate::store::ReceiptKey> {
         let agents = self.agents();
-        for (of, agent, kind, at) in got {
+        got.iter().filter(|(of, agent, kind, at)| {
+            let Some(t) = islandmail_core::parse_ts(at).filter(|_| kind == "delivered" || kind == "read") else { return true };
             let reader = self.store.row_of(of).ok().flatten().is_some_and(|orig| self.receipt_readers(&orig).contains(&norm(agent)));
             let homed = members::named(&agents, agent).any(|a| a.homes.iter().any(|h| fmt_key(h) == peer));
-            if reader && homed && (kind == "delivered" || kind == "read") && islandmail_core::parse_ts(at).is_some() {
-                if let Err(e) = self.store.record_receipt(of, agent, peer, kind, at) {
-                    tracing::warn!("receipt {}: {e:#}", islandmail_core::short_id(of));
-                }
+            if !(reader && homed) {
+                return t < now_millis() - 86_400_000;
             }
-        }
-        got.iter().map(|(of, agent, kind, _)| (of.clone(), agent.clone(), kind.clone())).collect()
+            if let Err(e) = self.store.record_receipt(of, agent, peer, kind, at) {
+                tracing::warn!("receipt {}: {e:#}", islandmail_core::short_id(of));
+                return false;
+            }
+            true
+        }).map(|(of, agent, kind, _)| (of.clone(), agent.clone(), kind.clone())).collect()
     }
 
     /// Sends one owed receipt (once per message, agent and kind) as private mail from that agent to the sender,
@@ -4152,6 +4156,28 @@ pub(crate) mod tests {
         let ops_key = fmt_key(&ops.seed.public());
         assert!(pod.store.fetch_receipts(&ops_key, &[key], 100).unwrap().is_empty());
         assert_eq!(pod.store.fetch_receipts(&mac_key, &[], 100).unwrap().len(), 1, "still held for mac");
+    }
+
+    /// A fetched receipt is acknowledged (never offered again) once recorded, or when malformed, or when its message
+    /// or certificate is still missing a day on; until then it stays held for the next fetch. A node that fetches
+    /// is taken to read receipts, even one this node never reaches itself.
+    #[test]
+    fn fetched_receipts_are_acknowledged_only_once_placed() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let (mac_key, pod_key) = (fmt_key(&mac.seed.public()), fmt_key(&pod.seed.public()));
+        let network = pod.members.read().unwrap().network.clone();
+        let req = serde_json::to_vec(&(network, json!({"receipts": {"ack": []}}))).unwrap();
+        crate::net::answer(&pod, &mac.seed.public(), &req).unwrap();
+        assert!(pod.store.fetches_receipts().unwrap().contains(&mac_key), "learned from the fetch itself");
+
+        let p = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "placed"})).unwrap();
+        let r = |of: &str, at: String| (of.to_string(), "dana".to_string(), "delivered".to_string(), at);
+        let old = ts_from_millis(now_millis() - 2 * 86_400_000);
+        let got = [r(&p.row.env_id, now_ts()), r("not-here-yet", now_ts()), r("never-here", old), r(&p.row.env_id, "soon".into())];
+        let ack: Vec<String> = mac.take_receipts(&pod_key, &got).into_iter().map(|k| format!("{}/{}", k.0, k.2)).collect();
+        assert_eq!(ack.len(), 3, "{ack:?}");
+        assert!(!ack.iter().any(|k| k.starts_with("not-here-yet")), "kept held until its message arrives");
+        assert!(mac.receipts_json(&p.row)[0]["delivered"].is_string());
     }
 
     #[test]
