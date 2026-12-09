@@ -6,6 +6,7 @@ pub mod agent_token;
 pub mod cert;
 pub mod crypto;
 pub mod envelope;
+pub mod kel;
 pub mod kem;
 pub mod keys;
 pub mod members;
@@ -13,6 +14,7 @@ pub mod node_key;
 pub mod order;
 pub mod paseto;
 pub mod room;
+pub mod sigs;
 pub mod versions;
 
 pub use envelope::{Attest, Body, Envelope, Mode, Verified};
