@@ -6,18 +6,13 @@ Envelope sizes fall on the padding buckets.
 
   python3 tests/privacy.py --bin target/release/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
 """
-import argparse
 import base64
 import json
 import os
 import re
-import shutil
-import socket
 import subprocess
-import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from two_nodes import RESULTS, Node, check, free_port, run, wait_for, work_directory  # noqa: E402
+from two_nodes import Network, check, report, suite_args, wait_for
 
 BUCKETS = [1 << 10, 4 << 10, 16 << 10, 64 << 10]
 
@@ -38,39 +33,16 @@ def strip_random(v):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True)
-    ap.add_argument("--islandmail", required=True)
-    ap.add_argument("--workdir", default=None)
-    a = ap.parse_args()
-    bin_ = os.path.abspath(a.bin)
-    im = os.path.abspath(a.islandmail)
-    work = work_directory(a.workdir)
-    os.makedirs(os.path.join(work, "keys"))
+    a, work = suite_args("islandmail")
     hosts = {"a": "alice", "b": "bob", "c": "carol"}
-    seed = {h: os.path.join(work, "keys", h + ".seed") for h in hosts}
-    pub = {h: run(bin_, "keygen", seed[h]) for h in hosts}
-    udp = {h: free_port(socket.SOCK_DGRAM) for h in hosts}
-    api = {h: free_port() for h in hosts}
-    trust = {"v": 1, "network": run(bin_, "network-id"), "seq": 1, "members": [], "nodes": [
-        {"name": h, "key": pub[h], "addrs": ["127.0.0.1:%d" % udp[h]], "names": [hosts[h]]} for h in hosts]}
-    nodes = {}
-    for h in hosts:
-        path = os.path.join(work, "trust-%s.json" % h)
-        with open(path, "w") as f:
-            json.dump(trust, f)
-        nodes[h] = Node(bin_, work, h, {"data_dir": os.path.join(work, "data-" + h), "identities_dir": os.path.join(work, "client-" + h, "identities"),
-                  "api_listen": "127.0.0.1:%d" % api[h],
-                                        "iroh_port": udp[h], "node_key_file": seed[h], "members_file": path, "sync_secs": 2})
+    net = Network(a.bin, work, {h: [n] for h, n in hosts.items()}, 2, a.islandmail)
 
     def cl(h, *args):
-        env = dict(os.environ, ISLANDMAIL_DIR=os.path.join(work, "client-" + h), ISLANDMAIL_URL="http://127.0.0.1:%d" % api[h])
-        p = subprocess.run([sys.executable, im, *args], env=env, capture_output=True, text=True, timeout=120, cwd=work)
-        return p.returncode, (p.stdout + p.stderr).strip()
+        return net.client(h, *args, timeout=120)
 
     def rows(h, q="SELECT sender, recipient, thread, mode, text, env FROM messages"):
         # The store is encrypted at rest; the node reads it under its store key.
-        p = subprocess.run([bin_, "query", os.path.join(work, h + ".json"), q], capture_output=True, text=True, timeout=60)
+        p = subprocess.run([a.bin, "query", os.path.join(work, h + ".json"), q], capture_output=True, text=True, timeout=60)
         if p.returncode != 0:
             raise RuntimeError("query at %s: %s" % (h, p.stderr.strip()))
         return [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
@@ -81,7 +53,7 @@ def main():
 
     try:
         for h in hosts:
-            check("node %s starts" % h, nodes[h].start())
+            check("node %s starts" % h, net.nodes[h].start())
         for h in hosts:
             check("%s is certified at %s" % (hosts[h], h), cl(h, "whoami")[0] == 0)
         # Certificates replicate first, so alice's node knows bob's key.
@@ -124,13 +96,8 @@ def main():
         log = open(os.path.join(work, "c.log")).read() if os.path.exists(os.path.join(work, "c.log")) else ""
         check("c's log does not show the private thread", "merger" not in log)
     finally:
-        for n in nodes.values():
-            n.stop()
-    failed = [r for r in RESULTS if not r[1]]
-    print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
-    if not failed:
-        shutil.rmtree(work, ignore_errors=True)
-    sys.exit(1 if failed else 0)
+        net.stop()
+    report(work)
 
 
 if __name__ == "__main__":

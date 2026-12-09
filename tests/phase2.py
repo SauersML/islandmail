@@ -3,40 +3,29 @@
 
   python3 tests/phase2.py --bin target/debug/islandmail-node --repo . [--workdir DIR]
 """
-import argparse
 import importlib.util
 import json
 import os
 import shutil
 import socket
-import subprocess
-import sys
 import time
 import urllib.request
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from two_nodes import RESULTS, Node, agent_token, check, free_port, req, run, wait_for, work_directory, write_private_json  # noqa: E402
+from two_nodes import Node, agent_token, check, client_env, free_port, report, req, run, run_client, suite_args, wait_for, write_private_json
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True)
-    ap.add_argument("--repo", required=True)
-    ap.add_argument("--workdir", default=None)
-    a = ap.parse_args()
-    bin_ = os.path.abspath(a.bin)
-    repo = os.path.abspath(a.repo)
-    client = os.path.join(repo, "clients", "islandmail.py")
-    work = work_directory(a.workdir)
+    a, work = suite_args("repo")
+    client = os.path.join(a.repo, "clients", "islandmail.py")
     os.makedirs(os.path.join(work, "keys"))
     k = lambda n: os.path.join(work, "keys", n + ".seed")
     names = ["nodeA", "nodeB", "nodeC", "alice", "bob", "carol", "dave"]
-    pub = {n: run(bin_, "keygen", k(n)) for n in names}
+    pub = {n: run(a.bin, "keygen", k(n)) for n in names}
     agents = {"alice": "t.alice", "bob": "t.bob", "carol": "u.carol"}
     P = {x: free_port() for x in ("apiA", "apiB", "apiC")}
     P.update({x: free_port(socket.SOCK_DGRAM) for x in ("udpA", "udpB", "udpC")})
 
-    network_id = run(bin_, "network-id")
+    network_id = run(a.bin, "network-id")
 
     def member_list(seq, nodes, extra_members=()):
         lst = {
@@ -75,9 +64,7 @@ def main():
         # Each agent's key is held by the node it posts through (alice A, bob B, carol C), which signs for it.
         write_private_json(os.path.join(work, "held" + "ABC"["alice bob carol".split().index(n)], agents[n] + ".json"), ident)
     def im(port, who, *args, timeout=60):
-        env = dict(os.environ, ISLANDMAIL_URL="http://127.0.0.1:%d" % port, ISLANDMAIL_DIR=im_dir)
-        p = subprocess.run([sys.executable, client, "--as", agents[who], *args], capture_output=True, text=True, env=env, timeout=timeout, cwd=work)
-        return p.returncode, (p.stdout + p.stderr).strip()
+        return run_client(client, client_env(im_dir, port), "--as", agents[who], *args, timeout=timeout, cwd=work)
 
     # Agent tokens minted the way the client mints them (single-use, for one node's key).
     spec = importlib.util.spec_from_file_location("islandmail", client)
@@ -94,7 +81,7 @@ def main():
         t = atok(port, who)
         return req("GET", port, "/api/messages?" + q, t)[1].get("messages", [])
 
-    A, B, C = [Node(bin_, work, h, cfg(h)) for h in "ABC"]
+    A, B, C = [Node(a.bin, work, h, cfg(h)) for h in "ABC"]
     try:
         time.sleep(0.5)
         check("node A starts", A.start())
@@ -194,9 +181,7 @@ def main():
     finally:
         for n in (A, B, C):
             n.stop()
-    failed = [r for r in RESULTS if not r[1]]
-    print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
-    sys.exit(1 if failed else 0)
+    report(work)
 
 
 if __name__ == "__main__":

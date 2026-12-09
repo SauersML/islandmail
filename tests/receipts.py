@@ -6,33 +6,24 @@
 Node A holds t.alice, node B holds t.bob. Alice's private mail to bob gets a delivered receipt when it reaches B and a
 read receipt when bob reads it; `islandmail sent` shows both. With B down, A tells alice after undelivered_minutes (1).
 """
-import argparse
 import hashlib
 import json
 import os
 import socket
-import subprocess
-import sys
 import time
 
-from two_nodes import Node, check, free_port, req, run, wait_for, work_directory, write_private_json, RESULTS
+from two_nodes import Node, check, client_env, free_port, report, req, run, run_client, suite_args, wait_for, write_private_json
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True)
-    ap.add_argument("--islandmail", required=True)
-    ap.add_argument("--workdir", default=None)
-    a = ap.parse_args()
-    bin_ = os.path.abspath(a.bin)
-    work = work_directory(a.workdir)
+    a, work = suite_args("islandmail")
     k = lambda n: os.path.join(work, "keys", n + ".seed")
     os.makedirs(os.path.join(work, "keys"))
-    pub = {n: run(bin_, "keygen", k(n)) for n in ["nodeA", "nodeB", "nodeC", "alice", "bob", "carol"]}
+    pub = {n: run(a.bin, "keygen", k(n)) for n in ["nodeA", "nodeB", "nodeC", "alice", "bob", "carol"]}
     ports = {"api" + h: free_port() for h in "ABC"}
     ports.update({"udp" + h: free_port(socket.SOCK_DGRAM) for h in "ABC"})
     roster = {
-        "v": 1, "network": run(bin_, "network-id"), "seq": 1, "members": [],
+        "v": 1, "network": run(a.bin, "network-id"), "seq": 1, "members": [],
         "nodes": [{"name": "A", "key": pub["nodeA"], "addrs": ["127.0.0.1:%d" % ports["udpA"]], "names": ["t.alice", "t.free"]},
                   {"name": "B", "key": pub["nodeB"], "addrs": ["127.0.0.1:%d" % ports["udpB"]], "names": ["t.bob"]},
                   # C sends no receipts (config "receipts": false): to its peers it is like a node on an older build.
@@ -55,18 +46,15 @@ def main():
 
     def token(host, who):
         ident = os.path.join(work, "ids" + {"alice": "A", "bob": "B", "carol": "C"}[who], "identities", names[who] + ".json")
-        return run(bin_, "agent-token", ident, pub["node" + host])
+        return run(a.bin, "agent-token", ident, pub["node" + host])
 
     def im(port, who, *args, folder=None):
-        env = dict(os.environ, ISLANDMAIL_URL="http://127.0.0.1:%d" % port,
-                   ISLANDMAIL_DIR=folder or os.path.join(work, "idsA" if who == "alice" else "idsB"))
-        p = subprocess.run([sys.executable, a.islandmail, "--as", names.get(who, who), *args], capture_output=True, text=True,
-                           env=env, timeout=60)
-        return p.returncode, (p.stdout + p.stderr).strip()
+        env = client_env(folder or os.path.join(work, "idsA" if who == "alice" else "idsB"), port)
+        return run_client(a.islandmail, env, "--as", names.get(who, who), *args)
 
-    A = Node(bin_, work, "A", cfg("A"))
-    B = Node(bin_, work, "B", cfg("B"))
-    C = Node(bin_, work, "C", dict(cfg("C"), receipts=False))
+    A = Node(a.bin, work, "A", cfg("A"))
+    B = Node(a.bin, work, "B", cfg("B"))
+    C = Node(a.bin, work, "C", dict(cfg("C"), receipts=False))
     try:
         check("nodes start", A.start() and B.start() and C.start())
         pa, pb = A.port, B.port
@@ -199,9 +187,7 @@ def main():
         A.stop()
         B.stop()
         C.stop()
-    failed = [r for r in RESULTS if not r[1]]
-    print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
-    sys.exit(1 if failed else 0)
+    report(work)
 
 
 if __name__ == "__main__":

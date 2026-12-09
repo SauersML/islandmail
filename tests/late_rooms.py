@@ -13,63 +13,25 @@ trusted, so nothing east can open names the room; east logs "kept sealed: no key
 repairs it with no rejoin. Then bob, carol and dave each post and each reads the others; the room's posts from
 before a host was trusted are not granted.
 """
-import argparse
 import json
 import os
-import socket
-import subprocess
-import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from two_nodes import RESULTS, Node, check, free_port, run, wait_for, work_directory  # noqa: E402
+from two_nodes import Network, check, report, suite_args, wait_for
 
 SYNC = 2
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True)
-    ap.add_argument("--islandmail", required=True)
-    ap.add_argument("--workdir", default=None)
-    a = ap.parse_args()
-    bin_ = os.path.abspath(a.bin)
-    im = os.path.abspath(a.islandmail)
-    work = work_directory(a.workdir)
-    os.makedirs(os.path.join(work, "keys"))
-    k = lambda n: os.path.join(work, "keys", n + ".seed")
+    a, work = suite_args("islandmail")
     hosts = ("hub", "north", "south", "east")
-    names = {"hub": ["alice"], "north": ["n."], "south": ["s."], "east": ["e."]}
-    pub = {h: run(bin_, "keygen", k(h)) for h in hosts}
-    udp = {h: free_port(socket.SOCK_DGRAM) for h in hosts}
-    api = {h: free_port() for h in hosts}
-    network = run(bin_, "network-id")
-
-    def write_trust(h, trusted, seq):
-        trust = {"v": 1, "network": network, "seq": seq, "members": [],
-                 "nodes": [{"name": n, "key": pub[n], "addrs": ["127.0.0.1:%d" % udp[n]], "names": names[n]} for n in trusted]}
-        path = os.path.join(work, "trust-%s.json" % h)
-        with open(path + ".tmp", "w") as f:
-            json.dump(trust, f)
-        os.replace(path + ".tmp", path)
-
-    write_trust("hub", ("hub", "north"), 1)
-    for h in hosts[1:]:
-        write_trust(h, ("hub", h), 1)
-    nodes = {h: Node(bin_, work, h, {"data_dir": os.path.join(work, "data-" + h), "identities_dir": os.path.join(work, "client-" + h, "identities"),
-                  "api_listen": "127.0.0.1:%d" % api[h],
-                                     "iroh_port": udp[h], "node_key_file": k(h),
-                                     "members_file": os.path.join(work, "trust-%s.json" % h), "sync_secs": SYNC})
-             for h in hosts}
+    net = Network(a.bin, work, {"hub": ["alice"], "north": ["n."], "south": ["s."], "east": ["e."]}, SYNC, a.islandmail,
+                  trusts={"hub": ("hub", "north"), **{h: ("hub", h) for h in hosts[1:]}})
     home = {"alice": "hub", "n.bob": "north", "s.carol": "south", "e.dave": "east"}
     room = "alice/town"
 
     def cl(agent, *args, timeout=60):
-        h = home[agent]
-        env = dict(os.environ, ISLANDMAIL_DIR=os.path.join(work, "client-" + h), USER=agent.split(".")[-1],
-                   ISLANDMAIL_URL="http://127.0.0.1:%d" % api[h])
-        p = subprocess.run([sys.executable, im, "--as", agent, *args], env=env, capture_output=True, text=True, timeout=timeout)
-        return p.returncode, (p.stdout + p.stderr).strip()
+        return net.client(home[agent], "--as", agent, *args, timeout=timeout, USER=agent.split(".")[-1])
 
     def info(agent):
         rc, out = cl(agent, "room", "info", room, "--json")
@@ -98,7 +60,7 @@ def main():
 
     try:
         for h in hosts:
-            check("%s node starts" % h, nodes[h].start())
+            check("%s node starts" % h, net.nodes[h].start())
         for agent in home:
             rc, out = cl(agent, "whoami")
             check("%s gets its key and certificate" % agent, rc == 0, out[-160:])
@@ -116,7 +78,7 @@ def main():
         check("north has the room with bob in it", got, "%.1fs" % t)
 
         # South is trusted after the room was made: its add carries the room's membership events.
-        write_trust("hub", ("hub", "north", "south"), 2)
+        net.trust("hub", ("hub", "north", "south"), 2)
         got, t = wait_for(lambda: knows("alice", "s.carol"), timeout=60)
         check("the hub trusts south now and knows its agent", got, "%.1fs" % t)
         rc, out = cl("alice", "room", "add", room, "s.carol")
@@ -132,7 +94,7 @@ def main():
         # East: added before the hub trusts it, so no envelope east can open names the room (the stuck case).
         rc, out = cl("alice", "room", "add", room, "e.dave")
         check("alice adds e.dave before east is trusted", rc == 0, out[-200:])
-        write_trust("hub", ("hub", "north", "south", "east"), 3)
+        net.trust("hub", ("hub", "north", "south", "east"), 3)
         got, t = wait_for(lambda: knows("alice", "e.dave"), timeout=60)
         check("the hub trusts east now and knows its agent", got, "%.1fs" % t)
         got, t = wait_for(lambda: "kept sealed: no key" in log("east"), timeout=60)
@@ -165,11 +127,8 @@ def main():
         check("south and east do not get the room's posts from before they were trusted",
               "early post" not in texts("s.carol") and "early post" not in texts("e.dave"))
     finally:
-        for n in nodes.values():
-            n.stop()
-    failed = [r for r in RESULTS if not r[1]]
-    print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
-    sys.exit(1 if failed else 0)
+        net.stop()
+    report(work)
 
 
 if __name__ == "__main__":

@@ -10,18 +10,15 @@
 
   python3 tests/api_guard.py --bin target/release/islandmail-node [--workdir DIR]
 """
-import argparse
 import http.client
 import json
 import os
 import socket
 import subprocess
-import sys
 import threading
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from two_nodes import RESULTS, check, free_port, run, wait_for, work_directory  # noqa: E402
+from two_nodes import check, free_port, report, run, suite_args, wait_for
 
 IDLE = 300
 
@@ -75,16 +72,11 @@ def forwarder(target):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True)
-    ap.add_argument("--workdir", default=None)
-    a = ap.parse_args()
-    bin_ = os.path.abspath(a.bin)
-    work = work_directory(a.workdir)
+    a, work = suite_args()
     seed = os.path.join(work, "node.seed")
-    key = run(bin_, "keygen", seed)
+    key = run(a.bin, "keygen", seed)
     trust_path, cfg_path = os.path.join(work, "members.json"), os.path.join(work, "config.json")
-    trust = {"v": 1, "network": run(bin_, "network-id"), "seq": 1, "members": [],
+    trust = {"v": 1, "network": run(a.bin, "network-id"), "seq": 1, "members": [],
              "nodes": [{"name": "a", "key": key, "addrs": [], "names": ["alice"]}]}
     port = free_port()
 
@@ -105,7 +97,7 @@ def main():
         resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
 
     def start():
-        return subprocess.Popen([bin_, "run", cfg_path], stdout=open(log_path, "a"), stderr=subprocess.STDOUT,
+        return subprocess.Popen([a.bin, "run", cfg_path], stdout=open(log_path, "a"), stderr=subprocess.STDOUT,
                                 preexec_fn=limit if os.name != "nt" else None)
 
     if os.name != "nt":
@@ -208,9 +200,7 @@ def main():
             node.wait(10)
         except subprocess.TimeoutExpired:
             node.kill()
-    failed = [r for r in RESULTS if not r[1]]
-    print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
-    sys.exit(1 if failed else 0)
+    report(work)
 
 
 if __name__ == "__main__":
