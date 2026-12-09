@@ -345,7 +345,6 @@ def room_wake():
         raise AssertionError("unexpected node call " + path)
 
     im.api = fake_api
-    im.room_info = lambda ident, room: next(r for r in rooms if r["id"] == room)
     im.room_id = lambda ident, name: name
     im.load_identity = lambda name, create=True: ident
 
@@ -378,6 +377,12 @@ def room_wake():
             raise AssertionError("a DM took a room setting")
         except im.Fail:
             pass
+        a.room, a.mode = None, None
+        out.seek(0)
+        out.truncate(0)
+        im.cmd_notify_room(a)
+        listed = [l.split()[:2] for l in out.getvalue().splitlines()[:-1]]
+        assert listed == [["dana/chat", "off"], ["dana/lab", "all"]], out.getvalue()
     finally:
         sys.stdout = real
 
@@ -390,18 +395,14 @@ def room_wake():
     assert keeps(msg(4, room="dm:alice+bob", to="alice")), "a DM"
     assert keeps(msg(5, room="dana/misc", to="room:dana/misc")), "a room with no setting keeps what reaches alice"
 
-    # a looking read of a room set to all leaves its cursor; a collecting one moves it
+    # one notice: mail through the core claim, kept by setting, plus others' posts in rooms set to all, in seq order
     im.room_cursor(ident, "dana/lab")  # as the waiter does for a room set to all, before posts arrive
     room_posts += [msg(10, room="dana/lab", to="room:dana/lab"), msg(11, room="dana/lab", to="room:dana/lab", **{"from": "alice"})]
-    assert [m["id"] for m in im.room_chatter(ident, "dana/lab", write=False)] == ["m10"], "own posts never count"
-    assert [m["id"] for m in im.room_chatter(ident, "dana/lab", write=False)] == ["m10"], "looking leaves the cursor"
-
-    # one notice: mail through the core claim, kept by setting, plus chatter from rooms set to all, in seq order
     path, _ = im.start_cursor(ident, "notify")
     to_me += [msg(9, mentions=["alice", "carol"], room_mentions=["alice", "carol"]), msg(12, room="dm:alice+bob", to="alice")]
     got, more = im.notify_collect(ident, path, {"dana/chat": "off", "dana/lab": "all"})
     assert [m["id"] for m in got] == ["m10", "m12"] and not more, [m["id"] for m in got]
-    assert im.room_chatter(ident, "dana/lab", write=False) == [], "collected chatter is not announced again"
+    assert im.notify_collect(ident, path, {"dana/lab": "all"})[0] == [], "collected chatter is not announced again"
 
     # the waiter: a post in a room set to all wakes once the room has been quiet; the notice starts with the notice
     class Stream:
@@ -420,7 +421,7 @@ def room_wake():
             return False
 
     post = msg(13, room="dana/lab", to="room:dana/lab", text="new idea")
-    im.open_stream = lambda ident, after, timeout: Stream([b"data: " + json.dumps(post).encode() + b"\n"])
+    im.open_stream = lambda ident, after, timeout: Stream([b"data: " + json.dumps(post).encode() + b"\n"] * (after < 13))
     err = io.StringIO()
     sys.stderr, real = err, sys.stderr
     try:

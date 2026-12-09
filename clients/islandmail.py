@@ -562,9 +562,11 @@ def _addr(s):
     return s.strip().lower()
 
 
-def for_me(m, name):
+def for_me(m, name, direct=False):
     # Mail addressed to the name (or all), a DM to it, a room post that @mentions it, or a reply to its message.
-    return addressed_to(m["to"], name) or _addr(name) in [_addr(x) for x in m.get("mentions") or []] \
+    # DIRECT: names only an @room call added (room_mentions) do not count.
+    called = {_addr(x) for x in m.get("room_mentions") or []} if direct else set()
+    return addressed_to(m["to"], name) or _addr(name) in {_addr(x) for x in m.get("mentions") or []} - called \
         or _addr((m.get("quote") or {}).get("from") or "") == _addr(name)
 
 
@@ -1119,8 +1121,7 @@ _WAKE_HINT = re.compile(r"\[\s*notify\s*:\s*(all|mentions|off)\s*\]", re.IGNOREC
 
 
 def room_wake_hint(topic):
-    # A room's wake hint: "[notify: all|mentions|off]" in its topic, or None. Islandmail only shows it; whether and
-    # how to follow it is the harness's call (the Claude Code adapter below reads it).
+    # "[notify: all|mentions|off]" in a room's topic: a hint for harnesses, which decide whether to follow it.
     m = _WAKE_HINT.search(topic or "")
     return m.group(1).lower() if m else None
 
@@ -1133,7 +1134,7 @@ def show_room_header(ident, info):
         line += "\ntopic: " + _one_line(info["topic"])
         hint = room_wake_hint(info["topic"])
         if hint and info["kind"] != "dm":
-            line += "\nwake hint: %s (a harness may use it; Claude Code: notify room)" % hint
+            line += "\nwake hint: %s (notify room sets your own)" % hint
     if info["kind"] == "private":
         line += "\nnew members see " + ("the full history" if info.get("history") == "full" else "only later messages")
     if info.get("accepted") is False:
@@ -1678,97 +1679,66 @@ NOTIFY_MAX = 20
 NOTIFY_RECHECK = 15  # seconds between checks that a newer waiter has not taken over
 NOTIFY_EVENTS = ("SessionStart", "Stop", "UserPromptSubmit")
 
-# Per-room wake settings, a choice of this adapter (Islandmail itself only exposes a room's wake hint). A room's topic
-# may carry "[notify: all]", "[notify: mentions]" or "[notify: off]"; each agent may set its own choice per room with
-# `notify room ROOM all|mentions|off|default`, kept in notify.json under "rooms" (this adapter's own state).
-#   all       every post in the room wakes the agent; posts close together become one notice: the waiter waits
-#             until the room has been quiet NOTIFY_QUIET seconds (at most NOTIFY_QUIET_MAX). Direct mail wakes at once.
-#   mentions  the default: only what is for the agent anyway (an @mention, a reply to it, mail or a DM to it).
-#   off       room posts stay quiet unless they name the agent directly or reply to it; a whole-room call does not
-#             count as naming it. A DM never takes a room setting.
+# Per-room wake settings are this adapter's policy; Islandmail only exposes a room's "[notify: ...]" hint. A room is
+# set by the agent's own choice (notify.json "rooms"), else by the hint of a room it is in and has accepted; a DM never
+# takes a setting. all: every post wakes, gathered until the room is quiet. off: only mail that names the agent
+# directly (not an @room call), replies to it, or is addressed to it.
 NOTIFY_ROOM_MODES = ("all", "mentions", "off")
 NOTIFY_QUIET = 4
 NOTIFY_QUIET_MAX = 30
 
 
 def notify_room_choices(name):
-    # This agent's own per-room choices from notify.json: {room: mode}.
     try:
-        rooms = notify_state().get("rooms", {}).get(name, {})
+        rooms = notify_state().get("rooms", {}).get(name)
     except Fail:
         return {}
-    return {str(r): m for r, m in rooms.items() if m in NOTIFY_ROOM_MODES} if isinstance(rooms, dict) else {}
+    return {r: m for r, m in rooms.items() if m in NOTIFY_ROOM_MODES} if isinstance(rooms, dict) else {}
 
 
 def notify_room_modes(ident):
-    # {room: mode} for this agent: its own choice, else the room's wake hint; rooms with neither are absent
-    # (= mentions). DM rooms never take a setting. A hint counts only in a room the agent is in and has accepted
-    # (posted in, or made): a room someone added it to can't pull its chatter in by topic. If the node can't list
-    # rooms, only the agent's own choices count.
-    modes = {}
     try:
-        for r in api(ident, "GET", "/api/rooms", timeout=10).get("rooms") or []:
-            hint = room_wake_hint(r.get("topic"))
-            if hint and r.get("kind") != "dm" and r.get("member", True) and r.get("accepted") is not False:
-                modes[str(r.get("id"))] = hint
+        rooms = api(ident, "GET", "/api/rooms", timeout=10).get("rooms") or []
     except Fail:
-        pass
-    modes.update({r: m for r, m in notify_room_choices(ident["name"]).items() if not r.startswith("dm:")})
-    return modes
-
-
-def direct_for_me(m, name):
-    # Mail or a DM addressed to the name, a reply to its message, or an @mention written directly: names a whole-room
-    # call added (the node lists them in "room_mentions") don't count.
-    by_room = {_addr(x) for x in m.get("room_mentions") or []}
-    direct = [_addr(x) for x in m.get("mentions") or [] if _addr(x) not in by_room]
-    return addressed_to(m.get("to") or "", name) or _addr(name) in direct \
-        or _addr((m.get("quote") or {}).get("from") or "") == _addr(name)
+        rooms = []
+    modes = {r["id"]: room_wake_hint(r.get("topic")) for r in rooms
+             if r.get("member", True) and r.get("accepted") is not False}
+    modes.update(notify_room_choices(ident["name"]))
+    return {r: m for r, m in modes.items() if m and not r.startswith("dm:")}
 
 
 def notify_keeps(m, name, modes):
-    # Of the mail for this agent: whether its room's setting lets it through. A DM never takes a room setting.
-    room = m.get("room") or ""
-    if not room or room.startswith("dm:") or modes.get(room) != "off":
-        return True
-    return direct_for_me(m, name)
+    return modes.get(m.get("room")) != "off" or for_me(m, name, direct=True)
 
 
 def room_cursor(ident, room):
-    # This adapter's cursor for a room set to all: (path, seq), started at the node's newest message the first time.
-    # The waiter starts it before it listens, so the first post in a room newly set to all is not skipped.
     return start_cursor(ident, "notify-room-" + hashlib.sha256(room.encode()).hexdigest()[:16])
 
 
-def room_chatter(ident, room, write=True, limit=50):
-    # Posts by others in ROOM after this adapter's cursor for that room (a room set to all), from the next LIMIT
-    # messages; the cursor moves past those only, so what a notice has no room for stays for the next. write=False
-    # only looks.
+def room_chatter(ident, room, limit):
+    # Others' posts among the next LIMIT messages after the room's cursor, which moves past those only.
     path, _ = room_cursor(ident, room)
     with _CursorLock(path):
-        after = read_cursor(path)
-        q = urllib.parse.urlencode({"thread": room, "after": after, "limit": limit})
+        q = urllib.parse.urlencode({"thread": room, "after": read_cursor(path), "limit": limit})
         got = api(ident, "GET", "/api/messages?" + q, timeout=10).get("messages") or []
-        if write and got:
+        if got:
             write_private(path, str(max(m["seq"] for m in got)))
         return [m for m in got if m["from"] != ident["name"] and m.get("kind") != "event"]
 
 
 def notify_collect(ident, path, modes, seen=0):
-    # What one notice carries: this agent's mail (the core claim, kept by room setting) plus posts in rooms set to all.
+    # This agent's mail its room settings keep, then posts in rooms set to all while the notice has room.
     msgs, more = notify_claim(ident, path, seen)
     msgs = [m for m in msgs if notify_keeps(m, ident["name"], modes)]
-    have = {m["id"] for m in msgs}
     for room in sorted(r for r, mode in modes.items() if mode == "all"):
-        room_left = NOTIFY_MAX - len(msgs)
-        if room_left <= 0:
-            break  # the rest waits for the next notice: room cursors only move past what is shown
+        if len(msgs) >= NOTIFY_MAX:
+            break
         try:
-            msgs += [m for m in room_chatter(ident, room, limit=room_left) if m["id"] not in have]
+            have = {m["id"] for m in msgs}
+            msgs += [m for m in room_chatter(ident, room, NOTIFY_MAX - len(msgs)) if m["id"] not in have]
         except Fail as e:
             notify_log("%s: room %s: %s" % (ident["name"], room, e))
-    msgs.sort(key=lambda m: m["seq"])
-    return msgs, more
+    return sorted(msgs, key=lambda m: m["seq"]), more
 
 
 def notify_state_path():
@@ -2162,59 +2132,42 @@ def notify_wait(ident, session, deadline):
         except (OSError, IndexError):
             return True
 
-    def stop():
-        return superseded() or notify_is_off(name) or time.time() >= deadline
-
-    def settle(path, modes, rooms):
-        # Wait until the rooms set to all have had NOTIFY_QUIET quiet seconds (at most NOTIFY_QUIET_MAX), looking
-        # each second; mail for this agent that its settings let through ends the wait at once.
-        start = last_new = time.time()
-        count = None
-        while time.time() - last_new < NOTIFY_QUIET and time.time() - start < NOTIFY_QUIET_MAX:
-            if stop():
-                return False
-            time.sleep(1)
-            q = "/api/messages?to_me=1&after=%d&limit=50" % read_cursor(path)
-            if any(m["from"] != name and notify_keeps(m, name, modes)
-                   for m in api(ident, "GET", q, timeout=10).get("messages") or []):
-                return True
-            n = sum(len(room_chatter(ident, r, write=False)) for r in rooms)
-            if n != count:
-                count, last_new = n, time.time()
-        return True
-
-    delay, pos, seen, chatter = 1, 0, 0, False
+    delay, pos, seen, first, last = 1, 0, 0, 0, 0
     try:
         while time.time() < deadline and not superseded() and not notify_is_off(name):
             try:
                 path, _ = start_cursor(ident, "notify")
                 modes = notify_room_modes(ident)
-                rooms = sorted(r for r, mode in modes.items() if mode == "all")
+                rooms = [r for r, mode in modes.items() if mode == "all"]
                 for r in rooms:
-                    room_cursor(ident, r)  # before listening: a post that arrives now is after its cursor
-                if chatter and rooms:
-                    if not settle(path, modes, rooms):
-                        return 0
-                chatter = False
-                msgs, more = notify_collect(ident, path, modes, seen)
-                if msgs:
-                    sys.stderr.write(notify_text(ident, msgs, more) + "\n")
-                    return 2
+                    room_cursor(ident, r)
+                now = time.time()
+                if not first or now - last >= NOTIFY_QUIET or now - first >= NOTIFY_QUIET_MAX:
+                    msgs, more = notify_collect(ident, path, modes, seen)
+                    if msgs:
+                        sys.stderr.write(notify_text(ident, msgs, more) + "\n")
+                        return 2
+                    first = 0
                 pos = max(pos, read_cursor(path))
-                with open_stream(ident, pos, NOTIFY_RECHECK) as r:
+                with open_stream(ident, pos, NOTIFY_QUIET if first else NOTIFY_RECHECK) as r:
                     delay = 1
                     for m in stream_messages(r):
-                        if superseded() or notify_is_off(name) or time.time() >= deadline:
+                        now = time.time()
+                        if superseded() or notify_is_off(name) or now >= deadline:
                             return 0
+                        if first and (now - last >= NOTIFY_QUIET or now - first >= NOTIFY_QUIET_MAX):
+                            break
                         pos = max(pos, m["seq"])
                         if m["from"] == name:
                             continue
                         if for_me(m, name) and notify_keeps(m, name, modes):
-                            seen = m["seq"]
+                            seen, first = m["seq"], 0
                             break  # claimed at the top of the loop
                         if m.get("room") in rooms and m.get("kind") != "event":
-                            chatter = True
-                            break  # room chatter: gathered at the top of the loop once the room is quiet
+                            last = now
+                            if not first:
+                                first = now
+                                break  # listen again, now until the room is quiet
                     else:
                         time.sleep(1)  # the node ended the stream
                 continue
@@ -2234,46 +2187,24 @@ def notify_wait(ident, session, deadline):
 
 
 def cmd_notify_room(a):
-    # This agent's own wake setting for one room, or (no MODE) what applies now and why.
     ident = load_identity(a.as_)
-    room = room_id(ident, a.room)
-    if room.startswith("dm:"):
-        raise Fail("a DM always wakes you; room settings are for rooms")
-    info = room_info(ident, room)
     name = ident["name"]
+    room = a.room and room_id(ident, a.room)
+    if room and room.startswith("dm:"):
+        raise Fail("a DM always wakes you; room settings are for rooms")
     if a.mode:
         state = notify_state()
         mine = state.setdefault("rooms", {}).setdefault(name, {})
-        if a.mode == "default":
-            mine.pop(room, None)
-        else:
-            mine[room] = a.mode
+        mine.pop(room, None) if a.mode == "default" else mine.update({room: a.mode})
         write_private(notify_state_path(), json.dumps(state, indent=1))
         if a.mode == "all":
-            room_cursor(ident, room)  # from now on: earlier posts in the room are not announced
-    own, hint = notify_room_choices(name).get(room), room_wake_hint(info.get("topic"))
-    if own:
-        print("%s: %s for %s (your own choice; the room's hint: %s)" % (room, own, name, hint or "none"))
-    else:
-        print("%s: %s for %s (%s)" % (room, hint or "mentions", name, "the room's hint" if hint else "the default"))
-
-
-def cmd_notify_rooms(a):
-    # Every room this agent is in, with the wake setting that applies and where it comes from.
-    ident = load_identity(a.as_)
-    own = notify_room_choices(ident["name"])
-    for r in sorted(api(ident, "GET", "/api/rooms").get("rooms") or [], key=lambda r: str(r.get("id"))):
-        rid = str(r.get("id"))
-        if r.get("kind") == "dm" or not r.get("member", True):
-            continue
-        hint = room_wake_hint(r.get("topic"))
-        if hint and r.get("accepted") is False:
-            hint = None  # not followed until the agent accepts the room (posts in it)
-        if rid in own:
-            print("%-32s %-9s your own choice (hint: %s)" % (rid, own[rid], hint or "none"))
-        else:
-            print("%-32s %-9s %s" % (rid, hint or "mentions", "the room's hint" if hint else "default"))
-    print("DMs always wake you. Change one: notify room ROOM all|mentions|off|default")
+            room_cursor(ident, room)
+    own, modes = notify_room_choices(name), notify_room_modes(ident)
+    for r in [room] if room else sorted(modes):
+        print("%-32s %-9s %s" % (r, modes.get(r, "mentions"),
+                                 "your choice" if r in own else "the room's hint" if r in modes else "default"))
+    if not room:
+        print("other rooms: mentions; DMs always wake you. Change one: notify room ROOM all|mentions|off|default")
 
 
 def cmd_notify_hook(a):
@@ -2497,12 +2428,10 @@ def main():
     p.set_defaults(fn=cmd_notify_install)
     p = nsub.add_parser("off", help="opt out: remove the hooks and stay off")
     p.set_defaults(fn=cmd_notify_off)
-    p = nsub.add_parser("room", help="your wake setting for one room: all, mentions, off, or default (the room's hint)")
-    p.add_argument("room")
+    p = nsub.add_parser("room", help="your wake setting per room: all, mentions, off, or default (the room's hint)")
+    p.add_argument("room", nargs="?")
     p.add_argument("mode", nargs="?", choices=NOTIFY_ROOM_MODES + ("default",))
     p.set_defaults(fn=cmd_notify_room)
-    p = nsub.add_parser("rooms", help="every room's wake setting for you, and where it comes from")
-    p.set_defaults(fn=cmd_notify_rooms)
     p = nsub.add_parser("hook", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_notify_hook)
     a = ap.parse_args()
