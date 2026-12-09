@@ -17,7 +17,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from two_nodes import RESULTS, Node, agent_token, check, free_port, run, work_directory  # noqa: E402
+from two_nodes import RESULTS, Node, wait_for, agent_token, check, free_port, run, work_directory  # noqa: E402
 
 # Claude Code runs hooks with Git Bash on Windows; a bare "bash" there is WSL's (System32 comes before PATH).
 BASH = shutil.which("bash") or "bash"
@@ -97,6 +97,9 @@ def main():
     try:
         check("node starts", node.start())
         check("agents", all(cl(n, "whoami")[0] == 0 for n in ("alice", "bob", "s.peer")))
+        # Each new agent's node tells it once who can read its mail (thread readers); let that land before waking tests.
+        check("each agent gets its readers summary", wait_for(lambda: all("Who can read your mail as of now" in cl(n, "read", "--thread", "readers", "--peek")[1]
+                                                                          for n in ("alice", "bob", "s.peer")), timeout=30, every=1)[0])
         # identities_dir is a list: a resident key in the first folder, and keys the client writes into the second
         # after the node started (as alice, bob and s.peer just were), all post on the first try.
         res = dict(env, ISLANDMAIL_DIR=os.path.join(work, "residents"))

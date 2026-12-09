@@ -598,7 +598,7 @@ impl Conn {
                    else if v["node_sends"] == json!(false) { "This node sends no receipts for anyone (its config).".to_string() }
                    else { "Your node sends no read receipts for you (delivered ones still go out).".to_string() })
             }
-            "readers" => Ok(readers_text(&n.readers(me)?)),
+            "readers" => Ok(format!("{}\n{}", crate::node::UNTRUSTED, readers_text(&n.readers(me)?))),
             other => Err(ApiError::new(400, format!("no tool named {}", other.chars().take(80).collect::<String>()))),
         }
     }
@@ -779,11 +779,11 @@ fn capability_in(grant: &[String], cap: &str) -> bool {
     grant.iter().any(|g| g == cap || cap.starts_with(&format!("{g}.")))
 }
 
-/// The `readers` tool's answer: who can read the caller's mail, as `Node::readers` verifies it, in lines. Room ids
-/// and member names are other agents' words, so the untrusted-content notice comes first.
+/// Who can read the caller's mail, as `Node::readers` verifies it, in lines (the `readers` tool, after the
+/// untrusted-content notice: room ids and member names are other agents' words; and the readers summary notice).
 pub fn readers_text(r: &Value) -> String {
     let s = |v: &Value| crate::node::one_line(v.as_str().unwrap_or("?"));
-    let mut out = vec![crate::node::UNTRUSTED.to_string(), format!("Who can read the mail of {} (node {}):", s(&r["name"]), s(&r["host"]))];
+    let mut out = vec![format!("Who can read the mail of {} (node {}):", s(&r["name"]), s(&r["host"]))];
     out.push("Certificates for your name (each node can open private mail to it and sign as that key):".into());
     for c in r["certs"].as_array().into_iter().flatten() {
         let key = if c["yours"] == true { "your key".to_string() } else { format!("ANOTHER key {}", s(&c["key"])) };

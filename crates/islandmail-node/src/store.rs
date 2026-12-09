@@ -1637,16 +1637,13 @@ impl Store {
     /// A notice from this node to one of its agents: a local row (day "local") that is never offered to peers, shown
     /// as mail from "islandmail" to `to` only (private, audience `to_key`).
     /// The audience items of `agent` that are new since the last call (`Node::check_audience`); items gone since are
-    /// forgotten, so one that comes back is new again. An agent with no baseline yet gets one, silently, when
-    /// `baseline` is true (else nothing is recorded and nothing is new).
-    pub fn audience_news(&self, agent: &str, items: &[String], baseline: bool) -> Result<Vec<String>> {
+    /// forgotten, so one that comes back is new again. None: the agent's first look, now recorded as its baseline.
+    pub fn audience_news(&self, agent: &str, items: &[String]) -> Result<Option<Vec<String>>> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         let agent = norm(agent);
-        let since: Option<i64> = tx.query_row("SELECT since FROM audience_since WHERE agent = ?", [&agent], |r| r.get(0)).optional()?;
-        if since.is_none() && !baseline {
-            return Ok(vec![]);
-        }
+        let first = tx.execute("INSERT OR IGNORE INTO audience_since (agent, since) VALUES (?, ?)",
+                               params![agent, islandmail_core::now_millis()])? > 0;
         let mut new = Vec::new();
         for item in items {
             if tx.execute("INSERT OR IGNORE INTO audience (agent, item) VALUES (?, ?)", params![agent, item])? > 0 {
@@ -1655,12 +1652,8 @@ impl Store {
         }
         tx.execute("DELETE FROM audience WHERE agent = ? AND item NOT IN (SELECT value FROM json_each(?))",
                    params![agent, serde_json::to_string(items)?])?;
-        if since.is_none() {
-            tx.execute("INSERT INTO audience_since (agent, since) VALUES (?, ?)", params![agent, islandmail_core::now_millis()])?;
-            new.clear();
-        }
         tx.commit()?;
-        Ok(new)
+        Ok((!first).then_some(new))
     }
 
     /// The local id of the latest room membership event stored (0: none).

@@ -3,7 +3,8 @@
 
   python3 tests/readers.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
 
-t.alice has two homes, A and B (one key). Their first sync tells her nothing. Then bob adds her to a private room, and
+t.alice has two homes, A and B (one key). Each tells her who can read her mail in summaries only (she is new, the
+nodes are catching up), never a notice per item. Then bob adds her to a private room, and
 the trust file adds node C, which certifies another key under her name: each home tells her each of these once, a
 restart repeats none of them, and `readers` shows the other key.
 """
@@ -76,8 +77,12 @@ def main():
         two, dt = wait_for(lambda: len(readers(pa, alice_a, "A").get("certs", [])) == 2, timeout=40, every=1)
         check("A knows both of alice's homes (A and B, one key)", two, "%.1fs" % dt)
         time.sleep(12)  # past several audience checks (every 5 s)
-        check("the first sync is not news: no readers notice on A", notices(pa, alice_a, "A") == [], notices(pa, alice_a, "A"))
-        check("nor on B", notices(pb, alice_b, "B") == [], notices(pb, alice_b, "B"))
+        for host, port, path in (("A", pa, alice_a), ("B", pb, alice_b)):
+            texts = notices(port, path, host)
+            check("%s: the first sync comes as summaries (1 or 2), not a notice per item" % host, texts and len(texts) <= 2
+                  and all("Who can read your mail as of now" in t for t in texts)
+                  and texts[-1].count("your key, issued") == 2, texts)
+        summaries = {h: len(notices(p, path, h)) for h, p, path in (("A", pa, alice_a), ("B", pb, alice_b))}
         r = readers(pa, alice_a, "A")
         check("readers: both certificates are her key", all(c["yours"] for c in r["certs"])
               and {c["host"] for c in r["certs"]} == {"A", "B"}, r["certs"])
@@ -94,7 +99,7 @@ def main():
         check("A tells alice that bob added her to t.bob/plan", got and "t.bob added you to the private room" in got[0], got)
         got, _ = wait_for(lambda: [t for t in notices(pb, alice_b, "B") or [] if "t.bob/plan" in t], timeout=20, every=1)
         check("and so does B, her other home", got, got)
-        check("bob is not told about his own room", not notices(pb, bob_b, "B"), notices(pb, bob_b, "B"))
+        check("bob is not told about his own room", not [t for t in notices(pb, bob_b, "B") if "t.bob/plan" in t], notices(pb, bob_b, "B"))
         rc, out = im("A", "t.alice", "readers")
         check("readers lists the room with its members", rc == 0 and "t.bob/plan: " in out and "t.bob" in out, out)
 
@@ -110,7 +115,7 @@ def main():
             got, dt = wait_for(lambda: all(w(notices(port, path, host)) for w in want), timeout=60, every=1)
             texts = notices(port, path, host)
             check("%s tells alice: her host trusts C, and C certified another key under her name" % host,
-                  got and all(len(w(texts)) == 1 for w in want), texts)
+                  got and all(len(w(texts)) == 1 for w in want) and len(texts) == summaries[host] + 3, texts)
         r = readers(pa, alice_a, "A")
         check("readers on A shows C's other key", any(c["host"] == "C" and not c["yours"] for c in r["certs"]), r["certs"])
         rc, out = im("A", "t.alice", "readers")
