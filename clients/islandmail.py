@@ -346,13 +346,17 @@ def _load_identity(name, create=True):
 
 
 def _rotation_key_file(path):
-    # A rotation key ("role": "next") misplaced in the identities folder is not an identity (the node refuses it too).
+    # A rotation key misplaced in the identities folder is not an identity (the node refuses it too).
+    return _rotation_key(path) is not None
+
+
+def _rotation_key(path):
     try:
         with open(path, encoding="utf-8") as f:
             v = json.loads(f.read(16_385))
-        return isinstance(v, dict) and v.get("role") == "next"
     except (OSError, ValueError):
-        return False
+        return None
+    return v if isinstance(v, dict) and v.get("role") == "next" else None
 
 
 def new_identity(name, path=None, network=None):
@@ -2631,24 +2635,12 @@ def new_rotation_key(a, name, out):
 def rotation_keys(name=None):
     # Rotation key files in ~/.islandmail/next/: (path, contents).
     folder = os.path.join(DIR, "next")
-    out = []
-    for f in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-        try:
-            with open(os.path.join(folder, f), encoding="utf-8") as fh:
-                v = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        if isinstance(v, dict) and v.get("role") == "next" and (name is None or v.get("name") == name):
-            out.append((os.path.join(folder, f), v))
-    return out
+    paths = [os.path.join(folder, f) for f in sorted(os.listdir(folder))] if os.path.isdir(folder) else []
+    return [(p, v) for p, v in ((p, _rotation_key(p)) for p in paths) if v and (name is None or v.get("name") == name)]
 
 
 def network_of():
     return node_info()["network"]
-
-
-def kel_entry(ident, network=None):
-    return (ident.get("kel") or {}).get(network or network_of())
 
 
 def save_identity(ident):
@@ -2657,7 +2649,7 @@ def save_identity(ident):
 
 def check_log(ident, state):
     # The node must not be behind what this identity has seen on this network (a restored backup, another node).
-    mine = kel_entry(ident)
+    mine = (ident.get("kel") or {}).get(network_of())
     if state is None:
         if mine:
             raise Fail("the node at %s has no key event log for %s, but this identity has %s on its network: is "
@@ -2723,13 +2715,6 @@ def witness_keys(a, default):
             raise Fail("a witness is a node key (ed25519:...), not %r" % w)
         keys.append(w)
     return keys
-
-
-def wait_settled(ident, seconds):
-    deadline = time.time() + seconds
-    while not settle_rotation(ident) and time.time() < deadline:
-        time.sleep(1)
-    return not ident.get("pending")
 
 
 def cmd_identity_next(a):
@@ -2859,7 +2844,10 @@ def sign_rotation(a, event, key_file=None):
 
 def submit_rotation(ident, event, wait):
     kel_submit(event)
-    if ident and wait_settled(ident, wait):
+    deadline = time.time() + wait
+    while ident and not settle_rotation(ident) and time.time() < deadline:
+        time.sleep(1)
+    if ident and not ident.get("pending"):
         print("%s: rotated to %s" % (ident["name"], ident["id"]))
     elif ident:
         state = kel_state(ident["name"]) or {}
@@ -2914,11 +2902,6 @@ def cmd_identity_show(a):
     settle_rotation(ident)
     state = kel_state(ident["name"])
     local = [p for p, v in rotation_keys(ident["name"]) if v.get("seed")]
-    if a.json:
-        print(json.dumps({"identity": {k: ident.get(k) for k in ("name", "id", "kel")},
-                          "pending": (ident.get("pending") or {}).get("id"), "rotation_keys_here": local,
-                          "log": {k: v for k, v in (state or {}).items() if k not in ("objects", "head")} or None}, indent=1))
-        return
     if state is None:
         print("%s: no key event log on this network (identity incept starts one)" % ident["name"])
         return
@@ -3132,7 +3115,6 @@ def main():
     binarg(p)
     p.set_defaults(fn=cmd_identity_kill)
     p = isub.add_parser("show", help="your log as this node sees it")
-    p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_identity_show)
     note = sub.add_parser("notify", help="new mail wakes your agent in its harness: install (claude-code, antigravity), off")
     nsub = note.add_subparsers(dest="notify_cmd", required=True)
