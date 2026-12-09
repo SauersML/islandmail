@@ -1397,6 +1397,9 @@ impl Node {
     /// Takes a day anchor signed by a node on the trust file. Ok(true) when new here. A day it newly fixes retries
     /// refused envelopes (a revoked certificate's mail may now be shown to be in it).
     pub fn take_anchor(&self, a: &islandmail_core::anchor::Anchor, now_ms: i64) -> Result<bool> {
+        if self.store.has_anchor(&a.day, &a.node, Some(&a.hash))? {
+            return Ok(false);
+        }
         let network = self.members.read().unwrap().network.clone();
         let (node, _) = a.verify(&network, now_ms)?;
         anyhow::ensure!(self.members.read().unwrap().is_node(&node), "anchor from a node that is not trusted");
@@ -1429,7 +1432,7 @@ impl Node {
         for back in 1..=ANCHOR_DAYS {
             let day = day_of(now_ms - back * 86_400_000);
             let settled = day_end_ms(&day)? + SETTLE_MS;
-            if now_ms < settled || synced < settled || self.store.has_anchor(&day, &me)? {
+            if now_ms < settled || synced < settled || self.store.has_anchor(&day, &me, None)? {
                 continue;
             }
             let a = Anchor::sign(&self.anchor_key, &network, &day, &self.store.anchored_hash(&day)?, &ts_from_millis(now_ms));

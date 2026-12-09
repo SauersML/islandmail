@@ -826,9 +826,11 @@ impl Store {
         Ok(new)
     }
 
-    pub fn has_anchor(&self, day: &str, node: &str) -> Result<bool> {
+    /// Whether `node` anchored `day` here (with `hash`, when given).
+    pub fn has_anchor(&self, day: &str, node: &str, hash: Option<&str>) -> Result<bool> {
         let db = self.db.lock().unwrap();
-        Ok(db.query_row("SELECT EXISTS (SELECT 1 FROM anchors WHERE day = ? AND node = ?)", [day, node], |r| r.get(0))?)
+        Ok(db.query_row("SELECT EXISTS (SELECT 1 FROM anchors WHERE day = ?1 AND node = ?2 AND (?3 IS NULL OR hash = ?3))",
+                        params![day, node, hash], |r| r.get(0))?)
     }
 
     /// Every stored anchor for these days.
