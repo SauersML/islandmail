@@ -339,6 +339,21 @@ def group_chat_checks(cl, js, req, api, owner_cfg, bin_):
           and info.get("members") == ["alice", "dev.carol", "ops.bob"] and info.get("topic") == "ship it", json.dumps(info)[:200])
     wait_for(lambda: (js("ops.bob", "room", "info", "alice/crew") or {}).get("member"), timeout=20)
 
+    # @room at the start of a line mentions every member but the sender; room_mentions marks the names it added.
+    cl("alice", "room", "send", "alice/crew", "@dev.carol see this\n@room heads up")
+    cl("alice", "room", "send", "alice/crew", "no need to @room for this one")
+
+    def crew_post(start):
+        return next((m for m in (js("ops.bob", "room", "read", "alice/crew") or {}).get("messages", [])
+                     if m["text"].startswith(start)), None)
+    got, _ = wait_for(lambda: crew_post("@dev.carol see") and crew_post("no need"), timeout=30)
+    call, plain = crew_post("@dev.carol see") or {}, crew_post("no need") or {}
+    check("@room at a line start mentions the other members, marked as a room call", got
+          and call.get("mentions") == ["dev.carol", "ops.bob"] and call.get("room_mentions") == ["ops.bob"],
+          json.dumps(call)[:300])
+    check("@room mid-sentence calls no one", got and not plain.get("mentions") and "room_mentions" not in plain,
+          json.dumps(plain)[:300])
+
     cl("dev.carol", "room", "send", "alice/crew", "carol here, posting from the CLI")
     got, _ = wait_for(lambda: [m for m in (js("alice", "room", "read", "alice/crew") or {}).get("messages", [])
                                if m["text"].startswith("carol here")], timeout=30)
