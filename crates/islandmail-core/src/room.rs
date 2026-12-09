@@ -109,10 +109,6 @@ pub struct Meta {
     pub room: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<String>,
-    /// The names in `mentions` that a whole-room call ("@room" at the start of a line) added, so a harness can tell
-    /// them from names written directly. Always a subset of `mentions`; names written directly are left out.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub room_mentions: Vec<String>,
     /// Envelope id of the message this one answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
@@ -155,7 +151,6 @@ impl Meta {
             ensure!(valid_room_id(r), "invalid room id");
         }
         ensure!(m.mentions.len() <= MAX_MENTIONS && m.mentions.iter().all(|n| crate::cert::valid_name(n)), "invalid mentions");
-        ensure!(m.room_mentions.iter().all(|n| m.mentions.contains(n)), "room_mentions must be among the mentions");
         if let Some(r) = &m.reply_to {
             ensure!(crate::envelope::is_id(r), "reply_to must be an envelope id");
         }
@@ -256,11 +251,10 @@ pub fn room_call(text: &str) -> bool {
 }
 
 /// The mentions of a post with a whole-room call: the names written directly, then the room's current members but
-/// the sender, up to MAX_MENTIONS; and the names only the call added (its `room_mentions`). "room" is never a name.
-pub fn expand_room_call(direct: Vec<String>, members: &[String], sender: &str) -> (Vec<String>, Vec<String>) {
+/// the sender, up to MAX_MENTIONS. "room" is never a name.
+pub fn expand_room_call(direct: Vec<String>, members: &[String], sender: &str) -> Vec<String> {
     let sender = sender.to_lowercase();
     let mut all: Vec<String> = direct.into_iter().filter(|n| n != "room").collect();
-    let mut added = Vec::new();
     for n in members.iter().map(|n| n.to_lowercase()) {
         if all.len() >= MAX_MENTIONS {
             break;
@@ -268,10 +262,20 @@ pub fn expand_room_call(direct: Vec<String>, members: &[String], sender: &str) -
         if n == "room" || n == sender || all.contains(&n) || !crate::cert::valid_name(&n) {
             continue;
         }
-        all.push(n.clone());
-        added.push(n);
+        all.push(n);
     }
-    (all, added)
+    all
+}
+
+/// The names in a room post's mentions that only its whole-room call added ("room_mentions" in message JSON), so a
+/// harness can tell them from names written directly. Read from the signed text and mentions, not sent as a field
+/// of its own: a node without room calls reads a room-call post as an ordinary room post.
+pub fn room_mentions(meta: &Meta, text: &str) -> Vec<String> {
+    if meta.room.is_none() || meta.mentions.is_empty() || !room_call(text) {
+        return Vec::new();
+    }
+    let direct = mentions_in(text);
+    meta.mentions.iter().filter(|n| !direct.contains(n)).cloned().collect()
 }
 
 /// `@name` mentions in text, normalized, at most MAX_MENTIONS.
@@ -475,28 +479,30 @@ mod tests {
 
     #[test]
     fn room_calls() {
-        // The six example texts: a call only at the start of a line.
-        assert!(room_call("@room heads up"));
+        // The six example texts from #31: line start, later line, indented, mid-sentence, beside a real name, capitals.
+        assert!(room_call("@room meeting in five"));
         assert!(room_call("first line\n@room look at this"));
         assert!(room_call("  @room indented"));
-        assert!(!room_call("no @room on purpose"));
-        assert!(!room_call("write at-room, not @room"));
-        assert!(room_call("@Room caps"));
+        assert!(!room_call("no need to @room for this"));
+        assert!(room_call("@bob see this\n@room too"));
+        assert!(room_call("@ROOM caps"));
         // and its edges
+        assert!(!room_call("write at-room, not @room"), "only at the start of a line");
         assert!(room_call("@room."), "a full stop ends the word");
         assert!(!room_call("@roomy"), "a longer name is not a call");
         assert!(!room_call("@ro"), "short text");
         assert!(room_call("x\r\n\t@room tab"), "a tab before it");
         let members: Vec<String> = ["alice", "bob", "carol", "room"].iter().map(|s| s.to_string()).collect();
-        let (all, added) = expand_room_call(vec!["bob".into(), "room".into()], &members, "Alice");
+        let all = expand_room_call(vec!["bob".into(), "room".into()], &members, "Alice");
         assert_eq!(all, vec!["bob", "carol"], "direct names first; the sender and \"room\" are never added");
-        assert_eq!(added, vec!["carol"], "names written directly are not in room_mentions");
         let many: Vec<String> = (0..40).map(|i| format!("m{i}")).collect();
-        let (all, added) = expand_room_call(vec!["x".into()], &many, "alice");
-        assert_eq!(all.len(), MAX_MENTIONS);
-        assert_eq!(added.len(), MAX_MENTIONS - 1);
-        let bad = r#"{"room":"dana/x","mentions":["bob"],"room_mentions":["carol"]}"#;
-        assert!(Meta::parse(bad).is_err(), "room_mentions outside mentions are refused");
+        let all = expand_room_call(vec!["x".into()], &many, "alice");
+        assert_eq!((all.len(), all[0].as_str()), (MAX_MENTIONS, "x"), "the cap holds, direct names kept");
+        let meta = Meta { room: Some("dana/x".into()), mentions: vec!["bob".into(), "carol".into()], ..Default::default() };
+        assert_eq!(room_mentions(&meta, "hi @bob\n@room too"), vec!["carol"], "a name written directly is not a room mention");
+        assert!(room_mentions(&meta, "hi @bob and @carol, no @room").is_empty(), "no call, no room mentions");
+        let plain = Meta { room: None, ..meta };
+        assert!(room_mentions(&plain, "@room x").is_empty(), "outside a room there is no call");
     }
 
     #[test]

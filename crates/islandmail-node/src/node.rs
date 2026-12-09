@@ -1557,8 +1557,7 @@ pub fn names_with_keys(agents: &[Agent], keys: &[String]) -> Vec<String> {
 
 /// The room fields of a post the node signs itself: from `room` (true, or the room id), `reply_to` and `event`,
 /// with the text's @mentions. In a room, "@room" at the start of a line also mentions every current member but the
-/// sender (`members` of the room), listed in `room_mentions` too; "room" itself is never a name. Empty when there
-/// are none.
+/// sender (`members` of the room); "room" itself is never a name. Empty when there are none.
 fn build_meta(body: &Value, text: &str, thread: &str, sender: &str, members: impl FnOnce(&str) -> Vec<String>)
               -> Result<String, ApiError> {
     use islandmail_core::room;
@@ -1571,7 +1570,7 @@ fn build_meta(body: &Value, text: &str, thread: &str, sender: &str, members: imp
         Some(_) => return Err(ApiError::new(400, "room must be true or the room id")),
     }
     if let Some(r) = m.room.clone().filter(|_| room::room_call(text)) {
-        (m.mentions, m.room_mentions) = room::expand_room_call(std::mem::take(&mut m.mentions), &members(&r), sender);
+        m.mentions = room::expand_room_call(std::mem::take(&mut m.mentions), &members(&r), sender);
     }
     if let Some(r) = body.get("reply_to").and_then(|r| r.as_str()) {
         m.reply_to = Some(r.to_string());
@@ -2178,25 +2177,27 @@ pub(crate) mod tests {
 
     #[test]
     fn room_call_in_build_meta() {
-        // The six example texts: "@room" at the start of a line calls the room's members but the sender.
-        let members = || vec!["alice".to_string(), "bob".into(), "carol".into()];
+        // The six example texts from #31: "@room" at the start of a line calls the room's members but the sender.
+        let members = || vec!["alice".to_string(), "bob".into(), "carol".into(), "dave".into()];
         let body = json!({"room": true});
         let meta = |text: &str| {
             let raw = build_meta(&body, text, "dana/lab", "alice", |_| members()).unwrap();
             islandmail_core::room::Meta::parse(&raw).unwrap()
         };
-        for (text, called) in [("@room heads up", true), ("first line\n@room look at this", true),
-                               ("  @room indented", true), ("no @room on purpose", false),
-                               ("write at-room, not @room", false), ("@Room caps", true)] {
+        let all = vec!["bob", "carol", "dave"];
+        for (text, mentions, by_call) in [
+            ("@room meeting in five", all.clone(), all.clone()),                      // line start
+            ("first line\n@room look at this", all.clone(), all.clone()),             // later line
+            ("  @room indented", all.clone(), all.clone()),                           // indented
+            ("no need to @room for this", vec![], vec![]),                            // mid-sentence: no call
+            ("@dave see this\n@room too", vec!["dave", "bob", "carol"], vec!["bob", "carol"]), // beside a real name
+            ("@ROOM caps", all.clone(), all.clone()),                                 // capitals
+        ] {
             let m = meta(text);
             assert!(!m.mentions.iter().any(|n| n == "room"), "\"room\" is never a name: {text}");
-            let want: Vec<String> = if called { vec!["bob".into(), "carol".into()] } else { vec![] };
-            assert_eq!(m.room_mentions, want, "{text}");
-            assert_eq!(m.mentions, want, "{text}");
+            assert_eq!(m.mentions, mentions, "{text}");
+            assert_eq!(islandmail_core::room::room_mentions(&m, text), by_call, "{text}");
         }
-        let m = meta("hi @bob\n@room too");
-        assert_eq!(m.mentions, vec!["bob", "carol"]);
-        assert_eq!(m.room_mentions, vec!["carol"], "a name written directly is not a room mention");
         let raw = build_meta(&json!({}), "@room hello", "general", "alice", |_| members()).unwrap();
         assert!(raw.is_empty(), "outside a room there is no call: {raw}");
     }

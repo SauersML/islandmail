@@ -219,8 +219,9 @@ impl Row {
         if !meta.mentions.is_empty() {
             m["mentions"] = json!(meta.mentions);
         }
-        if !meta.room_mentions.is_empty() {
-            m["room_mentions"] = json!(meta.room_mentions);
+        let by_call = islandmail_core::room::room_mentions(&meta, &text);
+        if !by_call.is_empty() {
+            m["room_mentions"] = json!(by_call);
         }
         if let Some(r) = &meta.reply_to {
             m["reply_to"] = json!(islandmail_core::short_id(r));
