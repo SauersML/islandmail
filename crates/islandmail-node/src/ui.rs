@@ -1,19 +1,27 @@
-//! The room view at /ui. The page itself is public (it holds no data); its JSON calls carry a view key
-//! (`Bearer ui.KEY`) that an agent mints with its own agent token (`islandmail.py ui`). A key reads what that agent
-//! may read and moves its read cursors, for at most 12 hours. A posting key (`islandmail.py ui --post`) also posts,
-//! starts rooms and replies as the agent: the node signs with the agent key lent for that session. A node view key
-//! (`islandmail.py ui --node`, minted with the node's own key) reads every room this node holds, never posts, and
-//! gets message text with secret-shaped strings masked (`mask`).
+//! The room view at /ui. The page itself is public (it holds no data). An agent mints a view key with its own agent
+//! token (`islandmail.py ui`); a view reads what that agent may read and moves its read cursors, for at most 12 hours.
+//! A posting key (`islandmail.py ui --post`) also posts, starts rooms and replies as the agent: the node signs with the
+//! agent key lent for that session. A node view key (`islandmail.py ui --node`, minted with the node's own key) reads
+//! every room this node holds, never posts, and gets message text with secret-shaped strings masked (`mask`).
+//!
+//! Whatever carries the page's calls sees only ciphertext. The key K stays in the link's fragment; page and node
+//! derive from it an id and one AES-256-GCM key per direction. Each call is `POST /ui/api/x` with
+//! `id || nonce || seal({t, r, p, b})`, answered by `nonce || seal({r, s, t, type} + data)`, both padded to a power of
+//! two. A request id is taken once, within `FRESH_MS` of its time. The data routes are reachable only through here.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use axum::body::Body;
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use axum::body::{Body, Bytes};
 use axum::extract::{FromRequestParts, RawQuery, State};
 use axum::http::{header, request::Parts, HeaderValue};
 use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post as posted};
+use axum::Router;
 use islandmail_core::now_millis;
 use serde_json::json;
+use zeroize::Zeroizing;
 
 use crate::api::{blocking, json_resp, messages_json, params, parse_json, AppState};
 use crate::node::{ApiError, Caller};
@@ -22,10 +30,69 @@ use crate::store::{Query, MAX_TEXT};
 const PAGE: &str = include_str!("ui.html");
 const SESSION_MS: i64 = 12 * 3_600_000;
 const MAX_SESSIONS: usize = 256;
+const FRESH_MS: i64 = 120_000;
+const MAX_SEEN: usize = 4096;
+const MIN_ANSWER: usize = 4096;
+
+type Key = Zeroizing<[u8; 32]>;
+
+fn derive(k: &[u8]) -> ([u8; 16], Key, Key) {
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, k);
+    let mac = |label: &str| {
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(aws_lc_rs::hmac::sign(&key, format!("islandmail ui {label}").as_bytes()).as_ref());
+        out
+    };
+    (mac("id")[..16].try_into().unwrap(), mac("request"), mac("response"))
+}
+
+fn aead(key: &[u8; 32]) -> LessSafeKey {
+    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).expect("32-byte key"))
+}
+
+/// `data` behind its 4-byte length, zero-padded to a power of two of at least `min` bytes.
+fn frame(data: &[u8], min: usize) -> Vec<u8> {
+    let mut out = (data.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(data);
+    out.resize(out.len().max(min).next_power_of_two(), 0);
+    out
+}
+
+fn unframe(framed: &[u8]) -> Option<&[u8]> {
+    let n = u32::from_be_bytes(framed.get(..4)?.try_into().ok()?) as usize;
+    framed.get(4..4usize.checked_add(n)?)
+}
+
+fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8], min: usize) -> Vec<u8> {
+    let nonce = islandmail_core::random_bytes::<NONCE_LEN>();
+    let mut buf = frame(plain, min);
+    aead(key).seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf).expect("seal");
+    [&nonce[..], &buf].concat()
+}
+
+fn open(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+    let nonce = sealed.get(..NONCE_LEN)?.try_into().ok()?;
+    let mut buf = sealed[NONCE_LEN..].to_vec();
+    let plain = aead(key).open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf).ok()?;
+    unframe(plain).map(<[u8]>::to_vec)
+}
+
+#[derive(Clone)]
+struct Auth {
+    who: Caller,
+    post: bool,
+}
+
+struct View {
+    auth: Auth,
+    request: Key,
+    answer: Key,
+    seen: HashMap<String, i64>,
+}
 
 #[derive(Default)]
 pub struct Sessions {
-    open: Mutex<HashMap<String, (Caller, bool)>>,
+    open: Mutex<HashMap<[u8; 16], View>>,
 }
 
 impl Sessions {
@@ -33,29 +100,25 @@ impl Sessions {
     pub fn open(&self, mut who: Caller, post: bool) -> (String, i64) {
         let now = now_millis();
         who.exp_ms = (now + SESSION_MS).min(who.exp_ms.max(now + 600_000));
-        let key = islandmail_core::b64u(&islandmail_core::random_bytes::<24>());
+        let k = Zeroizing::new(islandmail_core::random_bytes::<32>());
+        let (id, request, answer) = derive(&k[..]);
         let mut open = self.open.lock().unwrap();
-        open.retain(|_, (c, _)| c.exp_ms > now);
+        open.retain(|_, v| v.auth.who.exp_ms > now);
         if open.len() >= MAX_SESSIONS {
-            if let Some(oldest) = open.iter().min_by_key(|(_, (c, _))| c.exp_ms).map(|(k, _)| k.clone()) {
+            if let Some(oldest) = open.iter().min_by_key(|(_, v)| v.auth.who.exp_ms).map(|(k, _)| *k) {
                 open.remove(&oldest);
             }
         }
         let exp = who.exp_ms;
-        open.insert(key.clone(), (who, post));
-        (key, exp)
-    }
-
-    fn get(&self, key: &str) -> Option<(Caller, bool)> {
-        let open = self.open.lock().unwrap();
-        open.get(key).filter(|(c, _)| c.exp_ms > now_millis()).cloned()
+        open.insert(id, View { auth: Auth { who, post }, request, answer, seen: HashMap::new() });
+        (islandmail_core::b64u(&k[..]), exp)
     }
 }
 
-/// The agent a view key belongs to, while it is still an active member here.
+/// The agent of the view a request came through, while it is still an active member here.
 pub struct Viewer(Caller);
 
-/// A view key that may also post.
+/// A view that may also post.
 pub struct Poster(Caller);
 
 impl FromRequestParts<AppState> for Poster {
@@ -63,9 +126,8 @@ impl FromRequestParts<AppState> for Poster {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let Viewer(who) = Viewer::from_request_parts(parts, state).await?;
-        let key = crate::api::bearer(&parts.headers).and_then(|t| t.strip_prefix("ui.").map(String::from)).unwrap_or_default();
-        match state.ui.get(&key) {
-            Some((_, true)) => Ok(Poster(who)),
+        match parts.extensions.get::<Auth>() {
+            Some(Auth { post: true, .. }) => Ok(Poster(who)),
             _ => Err(ApiError::new(403, "this link is read-only; for one that posts: islandmail.py ui --post")),
         }
     }
@@ -75,13 +137,79 @@ impl FromRequestParts<AppState> for Viewer {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let key = crate::api::bearer(&parts.headers).and_then(|t| t.strip_prefix("ui.").map(String::from))
-            .ok_or_else(|| ApiError::new(401, "open this page with the link from: islandmail.py ui"))?;
-        let (who, _) = state.ui.get(&key).ok_or_else(|| ApiError::new(401, "this view key expired; get a new link: islandmail.py ui"))?;
+        let who = parts.extensions.get::<Auth>().map(|a| a.who.clone()).ok_or_else(expired)?;
         if !who.is_node_view() && !state.node.active(&who) {
             return Err(ApiError::new(401, "session expired or membership changed"));
         }
         Ok(Viewer(who))
+    }
+}
+
+fn expired() -> ApiError {
+    ApiError::new(401, "this view key expired; get a new link: islandmail.py ui")
+}
+
+/// The data routes; `full` adds those that write, which `ui_listen` (a tunnel may forward to it) never reaches.
+fn data_routes(state: AppState, full: bool) -> Router {
+    let r = Router::new()
+        .route("/ui/api/ping", get(|| async { json_resp(json!({}), 200) }))
+        .route("/ui/api/me", get(me))
+        .route("/ui/api/rooms", get(rooms))
+        .route("/ui/api/files/{id}", get(file));
+    let r = if full {
+        r.route("/ui/api/messages", get(messages).post(post))
+            .route("/ui/api/rooms/new", posted(new_room))
+            .route("/ui/api/read", posted(mark_read))
+    } else {
+        r.route("/ui/api/messages", get(messages))
+    };
+    r.fallback(|| async { ApiError::new(404, "no such endpoint") }).with_state(state)
+}
+
+/// POST /ui/api/x. Anything that does not open under a live view's key gets the same 401; a stale or repeated request
+/// gets a sealed 409 carrying the node's time.
+pub async fn exchange(s: AppState, body: Bytes, full: bool) -> Response {
+    let now = now_millis();
+    let Some(id) = body.get(..16).and_then(|b| <[u8; 16]>::try_from(b).ok()) else { return expired().into_response() };
+    let Some((auth, request, answer)) = s.ui.open.lock().unwrap().get(&id).filter(|v| v.auth.who.exp_ms > now)
+        .map(|v| (v.auth.clone(), v.request.clone(), v.answer.clone())) else { return expired().into_response() };
+    let Some(req) = open(&request, &id, &body[16..]).and_then(|p| serde_json::from_slice::<serde_json::Value>(&p).ok())
+    else { return expired().into_response() };
+    let rid = req["r"].as_str().unwrap_or("").to_string();
+    let reply = |status: u16, kind: &str, data: &[u8]| {
+        let head = serde_json::to_vec(&json!({ "r": rid, "s": status, "t": now_millis(), "type": kind })).unwrap();
+        let plain = [&(head.len() as u32).to_be_bytes()[..], &head, data].concat();
+        let mut r = Response::new(Body::from(seal(&answer, &id, &plain, MIN_ANSWER)));
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        r
+    };
+    let t = req["t"].as_i64().unwrap_or(0);
+    let taken = match s.ui.open.lock().unwrap().get_mut(&id) {
+        Some(v) => {
+            v.seen.retain(|_, at| *at >= now - FRESH_MS);
+            let ok = (now - t).abs() <= FRESH_MS && (16..=64).contains(&rid.len()) && v.seen.len() < MAX_SEEN;
+            !(ok && v.seen.insert(rid.clone(), t).is_none())
+        }
+        None => return expired().into_response(),
+    };
+    if taken {
+        return reply(409, "application/json", br#"{"error":"stale or repeated request"}"#);
+    }
+    let inner = match &req["b"] {
+        serde_json::Value::Null => axum::http::Request::get(req["p"].as_str().unwrap_or("")).body(Body::empty()),
+        b => axum::http::Request::post(req["p"].as_str().unwrap_or(""))
+            .header(header::CONTENT_TYPE, "application/json").body(Body::from(b.to_string())),
+    };
+    let Ok(mut inner) = inner else { return reply(400, "application/json", br#"{"error":"bad path"}"#) };
+    inner.extensions_mut().insert(auth);
+    let Ok(res) = tower::ServiceExt::oneshot(data_routes(s.clone(), full), inner).await;
+    let status = res.status().as_u16();
+    let kind = res.headers().get("x-file-type").or_else(|| res.headers().get(header::CONTENT_TYPE))
+        .and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
+    match axum::body::to_bytes(res.into_body(), crate::node::MAX_FILE + (1 << 20)).await {
+        Ok(data) => reply(status, &kind, &data),
+        Err(_) => reply(500, "application/json", br#"{"error":"answer too large"}"#),
     }
 }
 
@@ -95,13 +223,12 @@ pub async fn page() -> Response {
     h.insert(header::HeaderName::from_static("x-frame-options"), HeaderValue::from_static("DENY"));
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
         "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-         img-src blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
+         img-src blob:; worker-src blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
     r
 }
 
-pub async fn me(State(s): State<AppState>, Viewer(who): Viewer, headers: axum::http::HeaderMap) -> Result<Response, ApiError> {
-    let key = crate::api::bearer(&headers).and_then(|t| t.strip_prefix("ui.").map(String::from)).unwrap_or_default();
-    let post = s.ui.get(&key).is_some_and(|(_, p)| p);
+async fn me(State(s): State<AppState>, Viewer(who): Viewer, parts: axum::http::Extensions) -> Result<Response, ApiError> {
+    let post = parts.get::<Auth>().is_some_and(|a| a.post);
     let agents: Vec<String> = s.node.agents().iter().map(|a| a.name.clone()).collect();
     let node = islandmail_core::keys::fmt_key(&s.node.seed.public());
     let name = if who.is_node_view() { s.node.host_name(&node) } else { who.name.clone() };
@@ -110,7 +237,7 @@ pub async fn me(State(s): State<AppState>, Viewer(who): Viewer, headers: axum::h
 }
 
 /// POST /ui/api/messages {room, text, reply_to?}: post in a room as the key's agent.
-pub async fn post(State(s): State<AppState>, Poster(who): Poster, body: axum::body::Bytes) -> Result<Response, ApiError> {
+async fn post(State(s): State<AppState>, Poster(who): Poster, body: axum::body::Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     let room = v["room"].as_str().ok_or_else(|| ApiError::new(400, "room is required"))?.to_string();
     let text = v["text"].as_str().unwrap_or("").to_string();
@@ -130,7 +257,7 @@ pub async fn post(State(s): State<AppState>, Poster(who): Poster, body: axum::bo
 }
 
 /// POST /ui/api/rooms/new {name, members: [..], topic?}: a private room NAME of the key's agent with those members.
-pub async fn new_room(State(s): State<AppState>, Poster(who): Poster, body: axum::body::Bytes) -> Result<Response, ApiError> {
+async fn new_room(State(s): State<AppState>, Poster(who): Poster, body: axum::body::Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     let name = v["name"].as_str().unwrap_or("").to_string();
     let members: Vec<String> = match &v["members"] {
@@ -144,7 +271,7 @@ pub async fn new_room(State(s): State<AppState>, Poster(who): Poster, body: axum
 }
 
 /// POST /ui/api/read {room, seq}: the viewer has seen the room up to `seq` (clears its unread count).
-pub async fn mark_read(State(s): State<AppState>, Viewer(who): Viewer, body: axum::body::Bytes) -> Result<Response, ApiError> {
+async fn mark_read(State(s): State<AppState>, Viewer(who): Viewer, body: axum::body::Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     let room = v["room"].as_str().ok_or_else(|| ApiError::new(400, "room is required"))?;
     let seq = v["seq"].as_i64().filter(|&i| i >= 0).ok_or_else(|| ApiError::new(400, "seq is required"))?;
@@ -155,7 +282,7 @@ pub async fn mark_read(State(s): State<AppState>, Viewer(who): Viewer, body: axu
     Ok(json_resp(json!({ "ok": true }), 200))
 }
 
-pub async fn rooms(State(s): State<AppState>, Viewer(who): Viewer) -> Result<Response, ApiError> {
+async fn rooms(State(s): State<AppState>, Viewer(who): Viewer) -> Result<Response, ApiError> {
     let node_view = who.is_node_view();
     let mut out = json!({ "rooms": blocking(&s.node, move |n| n.rooms(&who)).await? });
     if node_view {
@@ -183,7 +310,7 @@ fn names(path: Option<&std::path::Path>) -> serde_json::Value {
 /// GET /ui/api/messages?room=ID&limit=N[&before=SEQ][&after=SEQ]: one room in display order (`before`/`after` are the
 /// seq of a message in that order). `since=SEQ` instead returns what arrived after that seq, in arrival order, for
 /// the page to merge into its own copy of the display order.
-pub async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
+async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     let p = params(&raw);
     let room = p.get("room").ok_or_else(|| ApiError::new(400, "missing room"))?.clone();
     let num = |k: &str| p.get(k).and_then(|v| v.parse::<i64>().ok()).filter(|&v| v >= 0);
@@ -206,7 +333,7 @@ pub async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(r
     Ok(json_resp(out, 200))
 }
 
-pub async fn file(State(s): State<AppState>, Viewer(who): Viewer, axum::extract::Path(id): axum::extract::Path<String>)
+async fn file(State(s): State<AppState>, Viewer(who): Viewer, axum::extract::Path(id): axum::extract::Path<String>)
     -> Result<Response, ApiError> {
     if !islandmail_core::envelope::is_id(&id) {
         return Err(ApiError::new(404, "no such file"));
@@ -294,8 +421,49 @@ pub fn mask(text: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) mod client {
+    use super::*;
+
+    pub fn seal_request(k: &str, t: i64, rid: &str, path: &str, body: Option<serde_json::Value>) -> Vec<u8> {
+        let (id, request, _) = derive(&islandmail_core::b64u_decode(k).unwrap());
+        let req = json!({ "t": t, "r": rid, "p": path, "b": body });
+        [&id[..], &seal(&request, &id, &serde_json::to_vec(&req).unwrap(), 1024)].concat()
+    }
+
+    pub fn open_answer(k: &str, sealed: &[u8]) -> Option<(serde_json::Value, Vec<u8>)> {
+        let (id, _, answer) = derive(&islandmail_core::b64u_decode(k).unwrap());
+        let plain = open(&answer, &id, sealed)?;
+        let head = unframe(&plain)?;
+        Some((serde_json::from_slice(head).ok()?, plain[4 + head.len()..].to_vec()))
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::mask;
+    use super::{derive, frame, mask, open, seal, unframe, MIN_ANSWER};
+
+    #[test]
+    fn sealed_frames_pad_to_a_power_of_two_and_open_only_under_their_key_and_id() {
+        assert_eq!(frame(b"", 1024).len(), 1024);
+        assert_eq!(frame(&[7u8; 1021], 1024).len(), 2048);
+        assert_eq!(unframe(&frame(b"hello", 64)), Some(&b"hello"[..]));
+        assert_eq!(unframe(&[0, 0, 0, 9, 1, 2]), None);
+        let (id, request, answer) = derive(&[0u8; 32]);
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(hex(&id), "c9399d5fd8a4fca9fe8dc566eb763a48", "as the page's WebCrypto derives it");
+        assert_eq!(hex(&request[..]), "00942cc7720cfffe9cf78eb7d5b20ba1e39753376a758354978ddc060f10a1f4");
+        assert_eq!(hex(&answer[..]), "24fb42f256694cf97ab6e80d5b74a5b352790e57b1848eabae4d6cf0366aa92e");
+        let (other_id, _, other) = derive(b"another key");
+        let sealed = seal(&answer, &id, b"mail text", MIN_ANSWER);
+        assert_eq!(sealed.len(), 12 + MIN_ANSWER + 16);
+        assert!(!sealed.windows(9).any(|w| w == b"mail text"));
+        assert_eq!(open(&answer, &id, &sealed).as_deref(), Some(&b"mail text"[..]));
+        let mut bad = sealed.clone();
+        bad[40] ^= 1;
+        for (k, i, s) in [(&request, &id, &sealed), (&other, &id, &sealed), (&answer, &other_id, &sealed), (&answer, &id, &bad)] {
+            assert!(open(k, i, s).is_none());
+        }
+    }
 
     #[test]
     fn masks_secret_shaped_strings_only() {

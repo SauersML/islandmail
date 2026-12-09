@@ -1829,6 +1829,7 @@ name = "islandmail-node"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "axum",
  "blake3",
  "bytes",
@@ -1847,6 +1848,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "unicode-normalization",
