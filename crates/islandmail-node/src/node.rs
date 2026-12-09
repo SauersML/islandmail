@@ -1319,6 +1319,15 @@ impl Node {
         Ok(n)
     }
 
+    /// What sync serves peers (`store::Served`): with relay_days, envelopes past it only if this node wrote them.
+    pub fn served(&self) -> crate::store::Served {
+        let cutoff_ms = match self.opts.relay_days {
+            0 => 0,
+            d => now_millis() - d as i64 * 86_400_000,
+        };
+        crate::store::Served { me: fmt_key(&self.seed.public()), cutoff_ms }
+    }
+
     /// Drops envelopes this node cannot open once they are `relay_days` old (written and received that long ago),
     /// keeping their ids so no peer sends them again. Until then they wait here for a host that missed them.
     pub fn prune_relayed(&self) -> Result<usize> {

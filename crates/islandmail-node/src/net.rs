@@ -350,14 +350,14 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
     let mut r = Resp::default();
     match req {
         Req::Days => r.days = node.store.day_hashes()?,
-        Req::Ids { day, after } => r.ids = node.store.ids_for_day(&day, &after, IDS_PER_GET)?,
+        Req::Ids { day, after } => r.ids = node.store.served_ids_for_day(&day, &after, IDS_PER_GET, &node.served())?,
         Req::Get { ids } => {
             let ids: Vec<String> = ids.into_iter().take(IDS_PER_GET).collect();
             let (envelopes, taken) = get_within(node, &ids, GET_BUDGET)?;
             r.envelopes = envelopes;
             r.taken = Some(taken);
         }
-        Req::Blob { id } => r.blob = node.store.get_blob(&id)?.map(|b| islandmail_core::b64u(&b)),
+        Req::Blob { id } => r.blob = node.store.served_blob(&id, &node.served())?.map(|b| islandmail_core::b64u(&b)),
         Req::Certs => {
             r.receipts = !node.opts.no_receipts; // a node with receipts off counts as one that sends none
             r.encryption_key = node.current_encryption_key();
@@ -378,8 +378,9 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
 fn get_within(node: &Node, ids: &[String], budget: usize) -> Result<(Vec<String>, usize)> {
     let mut out = Vec::new();
     let mut bytes = 0usize;
+    let served = node.served();
     for (i, id) in ids.iter().enumerate() {
-        if let Some(e) = node.store.envelopes(std::slice::from_ref(id))?.pop() {
+        if let Some(e) = node.store.served_envelopes(std::slice::from_ref(id), &served)?.pop() {
             if !out.is_empty() && bytes + e.len() > budget {
                 return Ok((out, i));
             }
