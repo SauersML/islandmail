@@ -116,9 +116,10 @@ witnesses = n u8 (0..=7) | n x node key 32 (strictly ascending) | tr u8 | tv u8
 - Unknown `ver` or `kind`, trailing bytes, non-canonical keys (as `cert::canonical_key`), or an unsorted or repeated
   witness list: the event is refused.
 - One body can travel with different signature sets (the day-to-day host's K and P, the standby's R, hedged hybrid
-  signatures that differ, a damaged copy from a peer). A log keeps every distinct copy of a digest, at most 4 (the 4
-  smallest encodings, so the choice does not depend on arrival order), and a role's signature counts if any copy carries
-  a valid one.
+  signatures that differ, a damaged copy from a peer). A log keeps from each copy only the signatures that verify (P
+  once the event it follows is known), and a copy only when it adds one; a role's signature counts if any copy carries
+  it. (The design first kept the 4 smallest encodings of a digest; a peer without any key could then send copies with
+  a forged P signature that sort first and push the real one out.)
 
 ### Attached signatures
 

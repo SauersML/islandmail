@@ -422,17 +422,70 @@ fn copies_of_one_event_merge_their_signatures() {
         }
         assert_eq!(l.resolve(&a.head.aid, T0 + 2).unwrap().sn, 1);
     }
-    // At most MAX_COPIES copies, the same ones whatever the order.
-    let mut l1 = Log::default();
-    let mut l2 = Log::default();
-    let copies: Vec<Event> = (0..8).map(|i| { let mut c = e.clone(); c.sigs[0].1[0] = i; c }).collect();
+    // Copies with damaged signatures add nothing: whatever the order, one copy per distinct valid signature set.
+    let mut l1 = a.log.clone();
+    let mut l2 = a.log.clone();
+    let copies: Vec<Event> = (0..8).map(|i| { let mut c = e.clone(); c.sigs[0].1[0] = i; c }).chain([e.clone()]).collect();
     for c in &copies { l1.add(Object::Event(c.clone())); }
     for c in copies.iter().rev() { l2.add(Object::Event(c.clone())); }
-    assert_eq!(l1.events, l2.events);
-    assert_eq!(l1.events[&e.digest()].len(), MAX_COPIES);
+    assert_eq!(l1.resolve(&a.head.aid, T0 + 2).unwrap().digest, e.digest());
+    assert_eq!(l2.resolve(&a.head.aid, T0 + 2).unwrap().digest, e.digest());
+}
+
+#[test]
+fn copies_with_a_forged_prior_signature_cannot_push_out_the_real_one() {
+    // A peer without any key takes a co-signed rotation and sends many copies with the P signature replaced or
+    // dropped (sorting below the real one), before and after it, and before the event it follows is known.
+    let a = Agent::new(kp(1), kp(2), witnesses(3));
+    let e = a.rotation(&kp(3), &kp(4), witnesses(3), true, T0 + 1);
+    let mut forged: Vec<Event> = (0..16u8).map(|i| {
+        let mut c = e.clone();
+        let p = c.sigs.iter_mut().find(|(r, _)| *r == ROLE_PRIOR).unwrap();
+        p.1 = vec![i; p.1.len()];
+        c
+    }).collect();
+    let mut stripped = e.clone();
+    stripped.sigs.retain(|(r, _)| *r != ROLE_PRIOR);
+    forged.push(stripped);
+    for icp_first in [true, false] {
+        let mut l = Log::default();
+        if icp_first { l.add(Object::Event(a.head.clone())); }
+        for c in &forged { l.add(Object::Event(c.clone())); }
+        l.add(Object::Event(e.clone()));
+        for c in &forged { l.add(Object::Event(c.clone())); }
+        if !icp_first { l.add(Object::Event(a.head.clone())); }
+        for i in 0..2 { l.add(Object::Receipt(Receipt::sign(&node(i), RECEIPT, &e, T0 + 2))); }
+        let s = l.resolve(&a.head.aid, T0 + 3).unwrap();
+        assert_eq!((s.sn, s.eras[0].until.map(|(_, h)| h)), (1, Some(Ended::CosignedRotation)), "icp first: {icp_first}");
+        assert!(l.events[&e.digest()].len() <= 2, "forged copies are not kept");
+    }
 }
 
 /* Forks, recovery and kills */
+
+#[test]
+fn after_a_fork_witnesses_can_see_past_it_to_the_agents_next_rotation() {
+    // The agent's rotation at sn 1 is receipted; a thief who copied the spent rotation key signs another: frozen.
+    // Past the receipted one (past_fork), the agent's rotation at sn 2, by a rotation key the thief never had, can be
+    // receipted, and the log moves on.
+    let mut a = Agent::new(kp(1), kp(2), witnesses(3));
+    let w = witnesses(3);
+    let thief = a.rotation(&kp(9), &kp(8), w.clone(), false, T0 + 1);
+    a.rotate(kp(3), kp(4), T0 + 1);
+    a.log.add(Object::Event(thief));
+    let s = a.log.resolve(&a.head.aid, T0 + 2).unwrap();
+    assert_eq!((s.sn, s.status), (0, Status::Frozen));
+    let past = a.log.past_fork(&s).expect("one receipted rotation at the fork");
+    assert_eq!((past.sn, past.key.clone()), (1, kp(3).spec()));
+    let mut r2 = Event::rotation(&past, &kp(4).spec(), &kp(5).spec(), commitment(&kp(6).spec()), w.clone(), true, T0 + 3).unwrap();
+    for (role, k) in [(ROLE_KEY, kp(5)), (ROLE_REVEAL, kp(4)), (ROLE_PRIOR, kp(3))] {
+        r2.sign(role, &k);
+    }
+    a.log.add(Object::Event(r2.clone()));
+    a.receipt(&r2, &[0, 1], T0 + 4);
+    let s = a.log.resolve(&a.head.aid, T0 + 5).unwrap();
+    assert_eq!((s.sn, s.status, s.key.clone()), (2, Status::Live, kp(5).spec()));
+}
 
 #[test]
 fn rotation_key_duplicity_freezes_until_a_recovery() {

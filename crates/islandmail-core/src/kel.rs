@@ -711,13 +711,10 @@ impl State {
     }
 }
 
-/// Most copies of one event body (with different signatures) a log keeps.
-pub const MAX_COPIES: usize = 4;
-
 /// The objects of one log. An event body can arrive with different signatures (hedged hybrid signatures differ, a
-/// rotation gains its R signature on another host, a peer forwards a damaged copy): every distinct copy is kept, up to
-/// `MAX_COPIES`, and a role's signature counts if any copy carries a valid one, so the answer does not depend on which
-/// copy came first.
+/// rotation gains its R signature on another host): a copy keeps only signatures that verify (P once the event it
+/// follows is here), and is kept when it adds one. A role's signature counts if any copy carries it, so the answer
+/// does not depend on arrival order, and nobody without a key can add or push out a signature.
 #[derive(Clone, Debug, Default)]
 pub struct Log {
     pub events: BTreeMap<Digest, Vec<Event>>,
@@ -725,18 +722,44 @@ pub struct Log {
     pub kills: BTreeSet<Kill>,
 }
 
+/// The signatures of `e` that verify: K, R (a rotation's) and P (a co-signed rotation's, by `prior`, the key of the
+/// event it follows; kept unchecked while that is not known).
+fn valid_sigs(e: &Event, prior: Option<&KeySpec>) -> Vec<(u8, Vec<u8>)> {
+    let m = e.body();
+    e.sigs.iter().filter(|(role, sig)| match (*role, &e.payload) {
+        (ROLE_KEY, _) => e.key().verify(SIG_TAG, &m, sig),
+        (ROLE_REVEAL, Payload::Rotation { reveal, .. }) => reveal.verify(SIG_TAG, &m, sig),
+        (ROLE_PRIOR, Payload::Rotation { cosigned: true, .. }) => prior.is_none_or(|k| k.verify(SIG_TAG, &m, sig)),
+        _ => false,
+    }).cloned().collect()
+}
+
 impl Log {
     /// Adds an object; true when it was new here.
     pub fn add(&mut self, o: Object) -> bool {
         match o {
-            Object::Event(e) => {
-                let copies = self.events.entry(e.digest()).or_default();
-                if copies.contains(&e) {
+            Object::Event(mut e) => {
+                let prior = self.events.get(&e.prev).map(|c| c[0].key().clone());
+                e.sigs = valid_sigs(&e, prior.as_ref());
+                let d = e.digest();
+                let key = e.key().clone();
+                if e.sigs.is_empty() || self.events.get(&d).is_some_and(|c| c.iter().any(|c| e.sigs.iter().all(|s| c.sigs.contains(s)))) {
                     return false;
                 }
+                let copies = self.events.entry(d).or_default();
+                copies.retain(|k| !k.sigs.iter().all(|s| e.sigs.contains(s)));
                 copies.push(e);
-                copies.sort_by_cached_key(|e| e.encode());
-                copies.truncate(MAX_COPIES);
+                // Its followers' P signatures can be checked now.
+                for copies in self.events.values_mut().filter(|c| c[0].prev == d) {
+                    let checked: Vec<Event> = copies.drain(..).map(|mut c| { c.sigs = valid_sigs(&c, Some(&key)); c }).collect();
+                    for c in checked {
+                        if !c.sigs.is_empty() && !copies.iter().any(|k: &Event| c.sigs.iter().all(|s| k.sigs.contains(s))) {
+                            copies.retain(|k| !k.sigs.iter().all(|s| c.sigs.contains(s)));
+                            copies.push(c);
+                        }
+                    }
+                }
+                self.events.retain(|_, c| !c.is_empty());
                 true
             }
             Object::Receipt(r) => self.receipts.insert(r),
@@ -817,6 +840,15 @@ impl Log {
             }
         }
         (revealed, rots, recs)
+    }
+
+    /// A log frozen by a fork at `s.sn + 1` (rule 3.i) moves on when exactly one of the forked rotations is receipted
+    /// and a receipted rotation follows it: the state after that one rotation, where witnesses receipt what follows.
+    pub fn past_fork(&self, s: &State) -> Option<State> {
+        match self.candidates(s).1.into_iter().filter(|e| self.receipted(s, e)).collect::<Vec<_>>().as_slice() {
+            [one] => Some(s.after(one)),
+            _ => None,
+        }
     }
 
     /// The key state of log `aid` at `now_ms`. Err when the set holds no valid inception for `aid`.
