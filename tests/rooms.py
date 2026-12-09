@@ -41,7 +41,7 @@ def ui_call(port, key, method, path, body=None, t=None, rid=None, raw=None):
     vid, kq, ks = mac(b"id")[:16], mac(b"request"), mac(b"response")
     if raw is None:
         inner = json.dumps({"t": int(time.time() * 1000) if t is None else t, "r": rid or base64.urlsafe_b64encode(os.urandom(16)).decode(),
-                            "m": method, "p": path, "b": body}).encode()
+                            "p": path, "b": body}).encode()
         framed = len(inner).to_bytes(4, "big") + inner
         size = 1024
         while size < len(framed):

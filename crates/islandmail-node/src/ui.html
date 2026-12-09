@@ -164,10 +164,7 @@ function gate(title, intro) {
 }
 const expired = () => { ssSet('amui.k', null); C = null; gate('Link expired', 'This link expired. Get a new one on the host with:'); };
 
-/* Every call is sealed end to end (see ui.rs): one POST /ui/api/x holding id || nonce || AES-GCM(request), answered by
-   nonce || AES-GCM(answer), both padded to a size bucket. The key K in the fragment is never sent. Exactly one call goes
-   out per TICK, whether or not the tab is visible: the next queued one, or a ping. So what sits between the page and
-   the node (a tunnel) sees neither the mail nor when someone is reading it. */
+/* The network sees only ciphertext (ui.rs), one padded call per TICK whether or not anyone is reading. */
 const TICK = 1500, MIN_REQUEST = 1024, Q = [];
 const te = new TextEncoder(), td = new TextDecoder();
 let C = null, SKEW = 0, ticks = 0;
@@ -186,12 +183,11 @@ function frame(data, min) {
 const unframe = b => b.subarray(4, 4 + new DataView(b.buffer, b.byteOffset).getUint32(0));
 async function exchange(q) {
   const rid = b64u(crypto.getRandomValues(new Uint8Array(16)));
-  const inner = { t: Date.now() + SKEW, r: rid, m: q.body === undefined ? 'GET' : 'POST', p: q.path, b: q.body === undefined ? null : q.body };
+  const inner = { t: Date.now() + SKEW, r: rid, p: q.path, b: q.body === undefined ? null : q.body };
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: C.id }, C.request,
                                                         frame(te.encode(JSON.stringify(inner)), MIN_REQUEST)));
-  const body = new Uint8Array(16 + 12 + ct.length); body.set(C.id); body.set(iv, 16); body.set(ct, 28);
-  const r = await fetch('/ui/api/x', { method: 'POST', body, cache: 'no-store', headers: { 'Content-Type': 'application/octet-stream' } });
+  const r = await fetch('/ui/api/x', { method: 'POST', body: new Blob([C.id, iv, ct]), cache: 'no-store', headers: { 'Content-Type': 'application/octet-stream' } });
   if (r.status === 401) { expired(); throw new Error('link expired'); }
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const buf = new Uint8Array(await r.arrayBuffer());
@@ -199,30 +195,26 @@ async function exchange(q) {
                                                                 C.response, buf.subarray(12))));
   const hl = new DataView(pt.buffer, pt.byteOffset).getUint32(0), h = JSON.parse(td.decode(pt.subarray(4, 4 + hl)));
   if (h.r !== rid) throw new Error('mismatched answer');
-  if (typeof h.t === 'number') SKEW = h.t - Date.now();
+  SKEW = h.t - Date.now();
   return { h, data: pt.subarray(4 + hl) };
 }
 async function send(q) {
   try {
     const out = await exchange(q);
-    if (out.h.s === 409 && !q.again) { q.again = true; Q.unshift(q); return; } // clock corrected: once more
+    if (out.h.s === 409 && !q.again) { q.again = true; Q.unshift(q); return; }
     if (q.res) q.res(out);
   } catch (e) { if (q.rej) q.rej(e); }
 }
 function tick() {
-  if (!C) return; // expired: nothing more to ask
+  if (!C) return;
   ticks++;
-  if (S.me) { if (ticks % 2 === 0) pollRoom(); else if (ticks % 4 === 1) pollRooms(); } // a room every 3 s, the list every 6 s
+  if (S.me) { if (ticks % 2 === 0) pollRoom(); else if (ticks % 4 === 1) pollRooms(); }
   send(Q.shift() || { path: '/ui/api/ping' });
 }
 function startTicks() {
   tick();
-  // A worker's timer is not slowed down in a background tab, so the calls keep their pace when the tab is hidden.
-  try {
-    const w = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), ' + TICK + ')'], { type: 'text/javascript' })));
-    w.onmessage = tick; return;
-  } catch (e) {}
-  setInterval(tick, TICK);
+  try { new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), ' + TICK + ')']))).onmessage = tick; }
+  catch (e) { setInterval(tick, TICK); }
 }
 const queue = (path, body) => new Promise((res, rej) => Q.push({ path, body, res, rej }));
 async function call(path, body) {

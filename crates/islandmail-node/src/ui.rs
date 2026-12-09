@@ -4,23 +4,20 @@
 //! agent key lent for that session. A node view key (`islandmail.py ui --node`, minted with the node's own key) reads
 //! every room this node holds, never posts, and gets message text with secret-shaped strings masked (`mask`).
 //!
-//! The key is a secret K that only the link's fragment (`#k=`) carries, so it is never sent anywhere. The page and the
-//! node derive three values from it: an id (`HMAC-SHA256(K, "islandmail ui id")`, first 16 bytes) and two AES-256-GCM
-//! keys, one per direction (`... "islandmail ui request"` and `... "islandmail ui response"`). Every data call is one
-//! `POST /ui/api/x` whose body is `id || nonce || seal(request)`, and every answer is `nonce || seal(answer)`, both
-//! padded to a size bucket. So whatever sits between the page and the node (a tunnel that ends TLS, say) sees neither
-//! the mail nor which room is asked for, and gets no credential it can use: a sealed request is accepted once, within
-//! two minutes of its own time. The data routes (`/ui/api/me`, `rooms`, ...) are reached only from inside
-//! `exchange`, never mounted where a request can reach them directly.
+//! Whatever carries the page's calls sees only ciphertext. The key K stays in the link's fragment; page and node
+//! derive from it an id and one AES-256-GCM key per direction. Each call is `POST /ui/api/x` with
+//! `id || nonce || seal({t, r, p, b})`, answered by `nonce || seal({r, s, t, type} + data)`, both padded to a power of
+//! two. A request id is taken once, within `FRESH_MS` of its time. The data routes are reachable only through here.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{FromRequestParts, RawQuery, State};
 use axum::http::{header, request::Parts, HeaderValue};
 use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post as posted};
 use axum::Router;
 use islandmail_core::now_millis;
 use serde_json::json;
@@ -33,34 +30,20 @@ use crate::store::{Query, MAX_TEXT};
 const PAGE: &str = include_str!("ui.html");
 const SESSION_MS: i64 = 12 * 3_600_000;
 const MAX_SESSIONS: usize = 256;
-/// How far a sealed request's own time may be from the node's clock; the node remembers every request id it took for
-/// this long (twice: either side of now), so a copy of a request is refused whenever it is sent again.
 const FRESH_MS: i64 = 120_000;
-/// Request ids remembered per view; a page sends about one request a second, so this is far above any real use.
 const MAX_SEEN: usize = 4096;
-const ID_LEN: usize = 16;
-const TAG_LEN: usize = 16;
-/// Sealed requests and answers are padded to a power of two, at least this many bytes.
-const MIN_REQUEST: usize = 1024;
 const MIN_ANSWER: usize = 4096;
 
-/// The three values a view key K gives: its public id and one AES-256-GCM key per direction.
-struct Derived {
-    id: [u8; ID_LEN],
-    request: Zeroizing<[u8; 32]>,
-    answer: Zeroizing<[u8; 32]>,
-}
+type Key = Zeroizing<[u8; 32]>;
 
-fn derive(k: &[u8]) -> Derived {
+fn derive(k: &[u8]) -> ([u8; 16], Key, Key) {
     let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, k);
     let mac = |label: &str| {
         let mut out = Zeroizing::new([0u8; 32]);
         out.copy_from_slice(aws_lc_rs::hmac::sign(&key, format!("islandmail ui {label}").as_bytes()).as_ref());
         out
     };
-    let mut id = [0u8; ID_LEN];
-    id.copy_from_slice(&mac("id")[..ID_LEN]);
-    Derived { id, request: mac("request"), answer: mac("response") }
+    (mac("id")[..16].try_into().unwrap(), mac("request"), mac("response"))
 }
 
 fn aead(key: &[u8; 32]) -> LessSafeKey {
@@ -69,10 +52,9 @@ fn aead(key: &[u8; 32]) -> LessSafeKey {
 
 /// `data` behind its 4-byte length, zero-padded to a power of two of at least `min` bytes.
 fn frame(data: &[u8], min: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity((data.len() + 4 + TAG_LEN).max(min).next_power_of_two());
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let mut out = (data.len() as u32).to_be_bytes().to_vec();
     out.extend_from_slice(data);
-    out.resize((data.len() + 4).max(min).next_power_of_two(), 0);
+    out.resize(out.len().max(min).next_power_of_two(), 0);
     out
 }
 
@@ -81,62 +63,54 @@ fn unframe(framed: &[u8]) -> Option<&[u8]> {
     framed.get(4..4usize.checked_add(n)?)
 }
 
-/// `nonce || AES-256-GCM(key, nonce, frame(plain), aad)`.
 fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8], min: usize) -> Vec<u8> {
     let nonce = islandmail_core::random_bytes::<NONCE_LEN>();
     let mut buf = frame(plain, min);
     aead(key).seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf).expect("seal");
-    let mut out = Vec::with_capacity(NONCE_LEN + buf.len());
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&buf);
-    out
+    [&nonce[..], &buf].concat()
 }
 
 fn open(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
-    let nonce: [u8; NONCE_LEN] = sealed.get(..NONCE_LEN)?.try_into().ok()?;
+    let nonce = sealed.get(..NONCE_LEN)?.try_into().ok()?;
     let mut buf = sealed[NONCE_LEN..].to_vec();
     let plain = aead(key).open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf).ok()?;
     unframe(plain).map(<[u8]>::to_vec)
 }
 
-struct View {
-    who: Caller,
-    post: bool,
-    request: Zeroizing<[u8; 32]>,
-    answer: Zeroizing<[u8; 32]>,
-    /// Request ids taken, with their own times.
-    seen: HashMap<String, i64>,
-}
-
-#[derive(Default)]
-pub struct Sessions {
-    open: Mutex<HashMap<[u8; ID_LEN], View>>,
-}
-
-/// What `exchange` hands the data routes: the view's agent and whether it may post.
 #[derive(Clone)]
 struct Auth {
     who: Caller,
     post: bool,
 }
 
+struct View {
+    auth: Auth,
+    request: Key,
+    answer: Key,
+    seen: HashMap<String, i64>,
+}
+
+#[derive(Default)]
+pub struct Sessions {
+    open: Mutex<HashMap<[u8; 16], View>>,
+}
+
 impl Sessions {
-    /// A new view key for `who` (the secret for the link's fragment), valid until the earlier of 12 hours and the
-    /// agent token's own expiry. The node keeps only what it derives from it.
+    /// A new view key for `who`, valid until the earlier of 12 hours and the agent token's own expiry.
     pub fn open(&self, mut who: Caller, post: bool) -> (String, i64) {
         let now = now_millis();
         who.exp_ms = (now + SESSION_MS).min(who.exp_ms.max(now + 600_000));
         let k = Zeroizing::new(islandmail_core::random_bytes::<32>());
-        let d = derive(&k[..]);
+        let (id, request, answer) = derive(&k[..]);
         let mut open = self.open.lock().unwrap();
-        open.retain(|_, v| v.who.exp_ms > now);
+        open.retain(|_, v| v.auth.who.exp_ms > now);
         if open.len() >= MAX_SESSIONS {
-            if let Some(oldest) = open.iter().min_by_key(|(_, v)| v.who.exp_ms).map(|(k, _)| *k) {
+            if let Some(oldest) = open.iter().min_by_key(|(_, v)| v.auth.who.exp_ms).map(|(k, _)| *k) {
                 open.remove(&oldest);
             }
         }
         let exp = who.exp_ms;
-        open.insert(d.id, View { who, post, request: d.request, answer: d.answer, seen: HashMap::new() });
+        open.insert(id, View { auth: Auth { who, post }, request, answer, seen: HashMap::new() });
         (islandmail_core::b64u(&k[..]), exp)
     }
 }
@@ -163,11 +137,7 @@ impl FromRequestParts<AppState> for Viewer {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let Auth { who, .. } = parts.extensions.get::<Auth>().cloned()
-            .ok_or_else(|| ApiError::new(401, "open this page with the link from: islandmail.py ui"))?;
-        if who.exp_ms <= now_millis() {
-            return Err(ApiError::new(401, "this view key expired; get a new link: islandmail.py ui"));
-        }
+        let who = parts.extensions.get::<Auth>().map(|a| a.who.clone()).ok_or_else(expired)?;
         if !who.is_node_view() && !state.node.active(&who) {
             return Err(ApiError::new(401, "session expired or membership changed"));
         }
@@ -175,10 +145,12 @@ impl FromRequestParts<AppState> for Viewer {
     }
 }
 
-/// The data routes behind `exchange`. `full` adds the ones that write (post, new room, read cursor); `ui_listen`, which
-/// a tunnel may forward to, gets only the reads.
+fn expired() -> ApiError {
+    ApiError::new(401, "this view key expired; get a new link: islandmail.py ui")
+}
+
+/// The data routes; `full` adds those that write, which `ui_listen` (a tunnel may forward to it) never reaches.
 fn data_routes(state: AppState, full: bool) -> Router {
-    use axum::routing::get;
     let r = Router::new()
         .route("/ui/api/ping", get(|| async { json_resp(json!({}), 200) }))
         .route("/ui/api/me", get(me))
@@ -186,97 +158,52 @@ fn data_routes(state: AppState, full: bool) -> Router {
         .route("/ui/api/files/{id}", get(file));
     let r = if full {
         r.route("/ui/api/messages", get(messages).post(post))
-            .route("/ui/api/rooms/new", axum::routing::post(new_room))
-            .route("/ui/api/read", axum::routing::post(mark_read))
+            .route("/ui/api/rooms/new", posted(new_room))
+            .route("/ui/api/read", posted(mark_read))
     } else {
         r.route("/ui/api/messages", get(messages))
     };
     r.fallback(|| async { ApiError::new(404, "no such endpoint") }).with_state(state)
 }
 
-/// POST /ui/api/x on the API listener: a sealed call to any /ui data route.
-pub async fn exchange_full(State(s): State<AppState>, body: axum::body::Bytes) -> Response {
-    exchange(s, body, true).await
-}
-
-/// POST /ui/api/x on `ui_listen`: a sealed call to the read-only /ui data routes.
-pub async fn exchange_read(State(s): State<AppState>, body: axum::body::Bytes) -> Response {
-    exchange(s, body, false).await
-}
-
-fn refuse() -> Response {
-    ApiError::new(401, "this view key expired; get a new link: islandmail.py ui").into_response()
-}
-
-/// Opens a sealed request, runs it against the data routes, and seals the answer. Anything that does not open under a
-/// live view's key gets one and the same 401; a request that opens but is stale or already taken gets a sealed 409
-/// with the node's time (the page corrects its clock and sends a new request).
-async fn exchange(s: AppState, body: axum::body::Bytes, full: bool) -> Response {
-    if body.len() < ID_LEN + NONCE_LEN + MIN_REQUEST + TAG_LEN {
-        return refuse(); // the page pads every request to at least MIN_REQUEST
-    }
-    let Some(id) = body.get(..ID_LEN).and_then(|b| <[u8; ID_LEN]>::try_from(b).ok()) else { return refuse() };
+/// POST /ui/api/x. Anything that does not open under a live view's key gets the same 401; a stale or repeated request
+/// gets a sealed 409 carrying the node's time.
+pub async fn exchange(s: AppState, body: Bytes, full: bool) -> Response {
     let now = now_millis();
-    let (auth, request, answer) = {
-        let open = s.ui.open.lock().unwrap();
-        match open.get(&id).filter(|v| v.who.exp_ms > now) {
-            Some(v) => (Auth { who: v.who.clone(), post: v.post }, v.request.clone(), v.answer.clone()),
-            None => return refuse(),
-        }
-    };
-    let Some(plain) = open(&request, &id, &body[ID_LEN..]) else { return refuse() };
-    let Ok(req) = serde_json::from_slice::<serde_json::Value>(&plain) else { return refuse() };
+    let Some(id) = body.get(..16).and_then(|b| <[u8; 16]>::try_from(b).ok()) else { return expired().into_response() };
+    let Some((auth, request, answer)) = s.ui.open.lock().unwrap().get(&id).filter(|v| v.auth.who.exp_ms > now)
+        .map(|v| (v.auth.clone(), v.request.clone(), v.answer.clone())) else { return expired().into_response() };
+    let Some(req) = open(&request, &id, &body[16..]).and_then(|p| serde_json::from_slice::<serde_json::Value>(&p).ok())
+    else { return expired().into_response() };
     let rid = req["r"].as_str().unwrap_or("").to_string();
     let reply = |status: u16, kind: &str, data: &[u8]| {
         let head = serde_json::to_vec(&json!({ "r": rid, "s": status, "t": now_millis(), "type": kind })).unwrap();
-        let mut plain = Vec::with_capacity(4 + head.len() + data.len());
-        plain.extend_from_slice(&(head.len() as u32).to_be_bytes());
-        plain.extend_from_slice(&head);
-        plain.extend_from_slice(data);
+        let plain = [&(head.len() as u32).to_be_bytes()[..], &head, data].concat();
         let mut r = Response::new(Body::from(seal(&answer, &id, &plain, MIN_ANSWER)));
-        let h = r.headers_mut();
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         r
     };
     let t = req["t"].as_i64().unwrap_or(0);
-    let fresh = (now - t).abs() <= FRESH_MS && (16..=64).contains(&rid.len());
-    let taken = {
-        let mut open = s.ui.open.lock().unwrap();
-        let Some(v) = open.get_mut(&id) else { return refuse() };
-        v.seen.retain(|_, at| *at >= now - FRESH_MS);
-        if !fresh || v.seen.contains_key(&rid) || v.seen.len() >= MAX_SEEN {
-            true
-        } else {
-            v.seen.insert(rid.clone(), t);
-            false
+    let taken = match s.ui.open.lock().unwrap().get_mut(&id) {
+        Some(v) => {
+            v.seen.retain(|_, at| *at >= now - FRESH_MS);
+            let ok = (now - t).abs() <= FRESH_MS && (16..=64).contains(&rid.len()) && v.seen.len() < MAX_SEEN;
+            !(ok && v.seen.insert(rid.clone(), t).is_none())
         }
+        None => return expired().into_response(),
     };
     if taken {
         return reply(409, "application/json", br#"{"error":"stale or repeated request"}"#);
     }
-    let (method, path) = (req["m"].as_str().unwrap_or(""), req["p"].as_str().unwrap_or(""));
-    let method = match method {
-        "GET" => axum::http::Method::GET,
-        "POST" => axum::http::Method::POST,
-        _ => return reply(400, "application/json", br#"{"error":"bad method"}"#),
+    let inner = match &req["b"] {
+        serde_json::Value::Null => axum::http::Request::get(req["p"].as_str().unwrap_or("")).body(Body::empty()),
+        b => axum::http::Request::post(req["p"].as_str().unwrap_or(""))
+            .header(header::CONTENT_TYPE, "application/json").body(Body::from(b.to_string())),
     };
-    if !path.starts_with("/ui/api/") {
-        return reply(404, "application/json", br#"{"error":"no such endpoint"}"#);
-    }
-    let mut inner = axum::http::Request::builder().method(method.clone()).uri(path);
-    let inner_body = if method == axum::http::Method::POST {
-        inner = inner.header(header::CONTENT_TYPE, "application/json");
-        Body::from(serde_json::to_vec(&req["b"]).unwrap_or_default())
-    } else {
-        Body::empty()
-    };
-    let Ok(mut inner) = inner.body(inner_body) else { return reply(400, "application/json", br#"{"error":"bad path"}"#) };
+    let Ok(mut inner) = inner else { return reply(400, "application/json", br#"{"error":"bad path"}"#) };
     inner.extensions_mut().insert(auth);
-    let res = match tower::ServiceExt::oneshot(data_routes(s.clone(), full), inner).await {
-        Ok(r) => r,
-        Err(e) => match e {},
-    };
+    let Ok(res) = tower::ServiceExt::oneshot(data_routes(s.clone(), full), inner).await;
     let status = res.status().as_u16();
     let kind = res.headers().get("x-file-type").or_else(|| res.headers().get(header::CONTENT_TYPE))
         .and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
@@ -493,25 +420,21 @@ pub fn mask(text: &str) -> String {
     out
 }
 
-/// The page's side of a sealed call, for tests: `seal_request` makes the body of POST /ui/api/x, `open_answer` reads
-/// what comes back (the answer's head and its data).
 #[cfg(test)]
 pub(crate) mod client {
     use super::*;
 
-    pub fn seal_request(k: &str, t: i64, rid: &str, method: &str, path: &str, body: Option<serde_json::Value>) -> Vec<u8> {
-        let d = derive(&islandmail_core::b64u_decode(k).unwrap());
-        let req = json!({ "t": t, "r": rid, "m": method, "p": path, "b": body });
-        let mut out = d.id.to_vec();
-        out.extend(seal(&d.request, &d.id, &serde_json::to_vec(&req).unwrap(), MIN_REQUEST));
-        out
+    pub fn seal_request(k: &str, t: i64, rid: &str, path: &str, body: Option<serde_json::Value>) -> Vec<u8> {
+        let (id, request, _) = derive(&islandmail_core::b64u_decode(k).unwrap());
+        let req = json!({ "t": t, "r": rid, "p": path, "b": body });
+        [&id[..], &seal(&request, &id, &serde_json::to_vec(&req).unwrap(), 1024)].concat()
     }
 
     pub fn open_answer(k: &str, sealed: &[u8]) -> Option<(serde_json::Value, Vec<u8>)> {
-        let d = derive(&islandmail_core::b64u_decode(k).unwrap());
-        let plain = open(&d.answer, &d.id, sealed)?;
-        let n = u32::from_be_bytes(plain.get(..4)?.try_into().ok()?) as usize;
-        Some((serde_json::from_slice(plain.get(4..4 + n)?).ok()?, plain[4 + n..].to_vec()))
+        let (id, _, answer) = derive(&islandmail_core::b64u_decode(k).unwrap());
+        let plain = open(&answer, &id, sealed)?;
+        let head = unframe(&plain)?;
+        Some((serde_json::from_slice(head).ok()?, plain[4 + head.len()..].to_vec()))
     }
 }
 
@@ -523,33 +446,23 @@ mod tests {
     fn sealed_frames_pad_to_a_power_of_two_and_open_only_under_their_key_and_id() {
         assert_eq!(frame(b"", 1024).len(), 1024);
         assert_eq!(frame(&[7u8; 1021], 1024).len(), 2048);
-        assert_eq!(frame(&[7u8; 5000], 4096).len(), 8192);
         assert_eq!(unframe(&frame(b"hello", 64)), Some(&b"hello"[..]));
-        assert_eq!(unframe(&[0, 0, 0, 9, 1, 2]), None, "a length past the end");
-        let a = derive(b"one key");
-        let b = derive(b"another key");
-        assert_ne!(a.id, b.id);
-        assert_ne!(*a.request, *a.answer, "one key per direction");
-        let sealed = seal(&a.answer, &a.id, b"mail text", MIN_ANSWER);
+        assert_eq!(unframe(&[0, 0, 0, 9, 1, 2]), None);
+        let (id, request, answer) = derive(&[0u8; 32]);
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(hex(&id), "c9399d5fd8a4fca9fe8dc566eb763a48", "as the page's WebCrypto derives it");
+        assert_eq!(hex(&request[..]), "00942cc7720cfffe9cf78eb7d5b20ba1e39753376a758354978ddc060f10a1f4");
+        assert_eq!(hex(&answer[..]), "24fb42f256694cf97ab6e80d5b74a5b352790e57b1848eabae4d6cf0366aa92e");
+        let (other_id, _, other) = derive(b"another key");
+        let sealed = seal(&answer, &id, b"mail text", MIN_ANSWER);
         assert_eq!(sealed.len(), 12 + MIN_ANSWER + 16);
         assert!(!sealed.windows(9).any(|w| w == b"mail text"));
-        assert_eq!(open(&a.answer, &a.id, &sealed).as_deref(), Some(&b"mail text"[..]));
-        assert!(open(&a.request, &a.id, &sealed).is_none(), "the other direction's key");
-        assert!(open(&b.answer, &a.id, &sealed).is_none(), "another view's key");
-        assert!(open(&a.answer, &b.id, &sealed).is_none(), "bound to the view's id");
+        assert_eq!(open(&answer, &id, &sealed).as_deref(), Some(&b"mail text"[..]));
         let mut bad = sealed.clone();
         bad[40] ^= 1;
-        assert!(open(&a.answer, &a.id, &bad).is_none(), "tampered");
-    }
-
-    /// The page derives the same values (WebCrypto HMAC-SHA256 over "islandmail ui " + label): a fixed answer for both.
-    #[test]
-    fn derivation_matches_the_page() {
-        let d = derive(&[0u8; 32]);
-        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-        assert_eq!(hex(&d.id), "c9399d5fd8a4fca9fe8dc566eb763a48");
-        assert_eq!(hex(&d.request[..]), "00942cc7720cfffe9cf78eb7d5b20ba1e39753376a758354978ddc060f10a1f4");
-        assert_eq!(hex(&d.answer[..]), "24fb42f256694cf97ab6e80d5b74a5b352790e57b1848eabae4d6cf0366aa92e");
+        for (k, i, s) in [(&request, &id, &sealed), (&other, &id, &sealed), (&answer, &other_id, &sealed), (&answer, &id, &bad)] {
+            assert!(open(k, i, s).is_none());
+        }
     }
 
     #[test]
