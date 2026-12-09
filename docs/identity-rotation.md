@@ -1,7 +1,8 @@
 # Identity key rotation with pre-rotation
 
-Status: core formats and verification implemented (`islandmail-core` `kel`, `sigs`); node, client and witnesses
-land in later stages. Issue #42. Step 4 of the post-quantum plan, after post-quantum transport (#48), the
+Status: core formats and verification (`islandmail-core` `kel`, `sigs`) and the node (release A: it verifies, stores,
+replicates and follows logs, receipts as a witness, honors kills; `islandmail-node kel` builds events) are implemented;
+client commands and operator vouches land in later stages. Issue #42. Step 4 of the post-quantum plan, after post-quantum transport (#48), the
 hybrid key wrap (#49) and forward secrecy via rotating node keys.
 
 ## Problem
@@ -157,11 +158,16 @@ sig  = sign(the current key set by event (sn, digest), "islandmail/kel-kill/v1",
 
 ### On the wire
 
-Gossip messages beside `{"cert": …}` and `{"revocation": …}`: `{"kel": "<b64u event>"}`,
-`{"kel_receipt": "<b64u>"}`, `{"kel_kill": "<b64u>"}`. Sync (`Resp`) gains `kel: Vec<String>` (events, receipts and
-kills, tagged by their magic) and the request gains `kel_heads: {aid: sn}`; a peer answers with what follows each
-head, paged like certs. Pre-KEL nodes ignore all of it: `trust_message` parses with `deny_unknown_fields` and treats
-the message as a non-envelope, and `Resp` has no `deny_unknown_fields`, so the new field is skipped.
+Gossip messages beside `{"cert": …}` and `{"revocation": …}`: `{"kel": "<b64u object>"}` for events, receipts and
+kills alike (each is tagged by its magic). Sync: the answer to `certs` gains `kel: Vec<String>`, the first page of the
+peer's objects in the order it took them (so an inception comes before its rotations, and a vouch before the recovery
+it lets in), and `kel_more: <position>` when more follow; the asker then sends a new request `{"kel": {"after":
+<position>}}` per page (at most 512 objects or about 4 MiB each). Only a peer that sent `kel_more` is asked, so a
+pre-KEL node never receives the new request. (The design first had the request carry `kel_heads: {aid: sn}`; but
+`certs` is a unit request that older nodes parse strictly, and a position is simpler than per-log heads and as cheap,
+since a node re-takes known objects as no-ops.) Pre-KEL nodes ignore all of it: `trust_message` parses with
+`deny_unknown_fields` and treats the message as a non-envelope, and `Resp` has no `deny_unknown_fields`, so the new
+fields are skipped.
 
 ### Scope: one network
 
@@ -209,8 +215,8 @@ Witnesses are up to 7 node keys the agent names in each establishment event; the
 - Policy enforced when the client builds an event (not by verifiers, who cannot know which nodes hold the seed): nodes
   that hold the agent's seed (its home nodes) are fewer than `tr`, and fewer than `tv` when recovery is on. A rogue
   home node can then neither block a rotation away from it nor recover the identity to a key of its choosing.
-- Witness policy (what an honest witness node does): it receipts at most one rotation per `(aid, sn)`, and none at an
-  `sn` where it vouched a recovery; it vouches a recovery at an `sn` where it receipted a rotation only when it holds
+- Witness policy (what an honest witness node does): it receipts at most one rotation per `(aid, sn)`, none at an
+  `sn` where it vouched a recovery, and none while two rotations compete there (a fork is for operators to settle); it vouches a recovery at an `sn` where it receipted a rotation only when it holds
   rotation-key duplicity proof for that `sn` (rule 3.i). It refuses to vouch when the recovery's `ts` is more than 5
   minutes from its clock, so `eff` is anchored to witness time.
 
@@ -281,13 +287,30 @@ later gains nothing but a short freeze, cleared by the agent's next rotation (ru
 
 ### Store and limits
 
-Tables `kel_events (aid, sn, digest, body)`, `kel_receipts`, `kel_kills`, `kel_state (aid, name, sub, sn, digest,
-key, suite, status)`. Per `(aid, sn)` at most two rotation candidates (two already prove duplicity) and two recovery
-candidates, and a recovery is stored and forwarded only once it carries at least one valid vouch (so a stranger cannot
-fill the table with self-signed recoveries). Events are never replaced or deleted; `kel_state` never moves to a lower
-`sn`. Per-aid caps follow `MAX_CERTS_PER_NODE`: 1024 events, and only aids whose inception key this host accepts.
+Tables `kel_objects (hash, aid, kind, sn, ref, raw, seen)` (every event copy, receipt, vouch and kill, by the hash of
+its bytes) and `kel_bind (lname, aid)` (which log speaks for a name here). The key state is not stored: the node
+resolves each bound log from its objects whenever trust changes (and every minute, for recoveries reaching `eff`), so
+it follows from the same objects on every node. Per `(aid, sn)` at most two rotation candidates (two already prove
+duplicity) and two recovery candidates, and a recovery is stored and forwarded only once a vouch from a witness its
+predecessor names is here (so a stranger cannot fill the table with self-signed recoveries). A rotation or recovery is
+taken only after the event it follows, with valid K and R signatures and a reveal that meets the commitment; a kill only
+when signed by the key its event set. Objects are never replaced or deleted. At most 1024 objects per log, and only
+logs whose inception this host accepts.
+
+**One log per name.** Rule 1 alone lets two logs start from the same key: whoever holds the current key can incept,
+so a thief who has the key before the agent incepts could start a log with a rotation key of their own. A host binds a
+name to the first acceptable inception it takes and refuses later ones for that name; the trust file's `Member.aid`
+decides instead where it is set (for a pinned agent, or after a dispute). Agents should incept soon after release A,
+from a key they have no reason to think leaked; an agent whose key may have leaked enrolls a new key instead.
 
 ## What a key state change does
+
+In release A (as built): the roster keeps, for each name a log speaks for, only the log's signing key; pins and
+certificates for its earlier keys stop counting (`kel::apply`). A hybrid current key signs nothing until release C (no
+envelope, token or certify proof carries a hybrid signature yet). The identity file may hold a rotation the agent made
+and its witnesses have not receipted yet (`"pending": {"seed": …}`): the node holds that key too, so it opens and signs
+with it as soon as the rotation stands. Stored history the agent read under an earlier key is not yet shown to its new
+key (visibility is still by the key mail was wrapped to); that follows with the client stage.
 
 **Old keys after a rotation.** Mail and room events signed by an earlier key are accepted if dated before the event
 that replaced it, and before any kill cutoff for it. With a co-signed rotation (P present) this holds for `relay_days`
@@ -315,12 +338,13 @@ the new key.
 **Node certificates** (`cert.rs`). A cert still binds `name` to the Ed25519 key id. For an agent with a KEL, a cert
 counts only for the KEL's current key; certs for earlier keys stop adding homes when the rotation is accepted. The home
 node issues the new cert itself (`certify_identities` with the new held seed). A kill also makes the home node issue
-its existing `Revocation` for the killed key, so pre-KEL nodes stop accepting it too. Certify proofs for a hybrid key
+its existing `Revocation` for the killed key, so pre-KEL nodes stop accepting it too; so does a rotation or recovery
+for the replaced key, dated at the event that replaced it (mail dated before it still verifies everywhere). Certify proofs for a hybrid key
 use the hybrid signature over the same statement.
 
 **Members lists.** `Member` gains optional `aid` (and `kel_sn`, the lowest `sn` this host will accept). With `aid`,
-the pin means "this KEL", `key` stays the inception key for older builds, and `permits_agent_key` accepts the current
-key. `MemberList` itself has `deny_unknown_fields` but `Member` does not, so older builds read the file and ignore the
+the pin means "this KEL", `key` stays the inception key for older builds, and the node accepts the log's current key
+for the name (and certificates for it from trusted nodes covering the name). `MemberList` itself has `deny_unknown_fields` but `Member` does not, so older builds read the file and ignore the
 field. The `TRUST_FILE` version does not change.
 
 **Invites and room vouches.** Invites are signed by node keys and are unchanged in substance; the free flag bit 128

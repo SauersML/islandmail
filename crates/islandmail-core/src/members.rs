@@ -16,7 +16,15 @@ pub struct Member {
     pub name: String,
     /// Durable principal id (the token's `sub`)
     pub sub: String,
+    /// The inception key: the agent's key until its key event log (`aid`) rotates it.
     pub key: String,
+    /// The agent's key event log (`kel:<b64u>`): the pin then means "this log", and the agent signs with the log's
+    /// current key. Older builds ignore it and keep trusting `key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aid: Option<String>,
+    /// The lowest `sn` of that log this host accepts (a floor against a peer feeding it an old prefix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kel_sn: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -125,6 +133,10 @@ impl MemberList {
             ensure!(cert::valid_sub(&m.sub), "invalid agent subject");
             ensure!(names.insert(addr::norm(&m.name)) && subjects.insert(&m.sub), "duplicate agent name or subject");
             add_key(&m.key)?;
+            if let Some(aid) = &m.aid {
+                crate::kel::parse_aid(aid).map_err(|e| anyhow!("agent {:?}: aid: {e}", m.name))?;
+            }
+            ensure!(m.kel_sn.is_none() || m.aid.is_some(), "agent {:?}: kel_sn needs an aid", m.name);
         }
         for n in &self.nodes {
             add_key(&n.key)?;
@@ -249,7 +261,7 @@ pub(crate) mod tests {
             seq: 1,
             members: members
                 .iter()
-                .map(|(n, s)| Member { name: n.to_string(), sub: format!("agent:{n}@test"), key: fmt_key(&s.public()) })
+                .map(|(n, s)| Member { name: n.to_string(), sub: format!("agent:{n}@test"), key: fmt_key(&s.public()), aid: None, kel_sn: None })
                 .collect(),
             nodes: nodes
                 .iter()
@@ -261,6 +273,29 @@ pub(crate) mod tests {
         };
         l.validate().unwrap();
         l
+    }
+
+    #[test]
+    fn pins_may_name_a_key_event_log() {
+        let mut l = list(&[("a.bob", &Seed::generate())], &[&Seed::generate()]);
+        let raw = serde_json::to_string(&l).unwrap();
+        assert!(!raw.contains("aid") && !raw.contains("kel_sn"), "absent fields are not written");
+        let aid = crate::kel::fmt_aid(&[7; 32]);
+        l.members[0].aid = Some(aid.clone());
+        l.members[0].kel_sn = Some(3);
+        l.validate().unwrap();
+        let back: MemberList = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert_eq!(back, l);
+        assert_eq!(back.members[0].aid.as_deref(), Some(aid.as_str()));
+        // A pin as an older build reads it: the extra fields are ignored and the inception key stays the pin.
+        #[derive(serde::Deserialize)]
+        struct OldMember { name: String, key: String }
+        let old: OldMember = serde_json::from_value(serde_json::to_value(&l.members[0]).unwrap()).unwrap();
+        assert_eq!((old.name, old.key), (l.members[0].name.clone(), l.members[0].key.clone()));
+        l.members[0].aid = Some("kel:x".into());
+        assert!(l.validate().is_err());
+        l.members[0].aid = None;
+        assert!(l.validate().is_err(), "kel_sn without an aid");
     }
 
     #[test]

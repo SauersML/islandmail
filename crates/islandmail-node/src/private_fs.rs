@@ -24,6 +24,16 @@ pub fn create_dir(path: &Path) -> Result<()> {
     imp::create_dir(path).with_context(|| format!("creating {}", path.display()))
 }
 
+/// Write a new owner-only file (refused if one is already there).
+pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut f = options().write(true).create_new(true).open(path).with_context(|| format!("creating {}", path.display()))?;
+    restrict_file(&f, path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
 /// Make a directory, and files later created in it, owner-only.
 pub fn restrict_dir(path: &Path) -> Result<()> {
     imp::restrict_dir(path).with_context(|| format!("restricting {} to its owner", path.display()))

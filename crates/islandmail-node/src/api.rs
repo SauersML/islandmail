@@ -55,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/me", get(me))
         .route("/api/agents", get(agents).post(certify))
         .route("/api/revocations", axum::routing::post(revoke))
+        .route("/api/kel", get(kel_get).post(kel_post))
         .route("/api/invites", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::invite)))
         .route("/api/joins", axum::routing::post(join))
         .route("/api/invites/joined", get(joined).post(joined_seen))
@@ -387,6 +388,27 @@ async fn revoke(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> R
     let v = local_json(&headers, &body)?;
     let revoked = blocking(&s.node, move |n| n.revoke(&v)).await?;
     Ok(json_resp(json!({ "revoked": revoked }), 200))
+}
+
+/// POST /api/kel {objects: [base64url]}: key event log objects for this node to take and pass on (they carry their own
+/// signatures; loopback Host only, like the other unauthenticated POSTs).
+async fn kel_post(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
+    loopback_host(&headers)?;
+    let v = json_object(&headers, &body, 2 << 20)?;
+    let out = blocking(&s.node, move |n| n.kel_submit(&v).map_err(|e| ApiError::new(400, format!("{e:#}")))).await?;
+    Ok(json_resp(out, 200))
+}
+
+/// GET /api/kel?name=NAME: the key event log this node accepts for NAME (its state and objects); 404 if none.
+async fn kel_get(State(s): State<AppState>, headers: HeaderMap, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
+    loopback_host(&headers)?;
+    let q = raw.unwrap_or_default();
+    let name = url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "name").map(|(_, v)| v.into_owned())
+        .ok_or_else(|| ApiError::new(400, "GET /api/kel?name=NAME"))?;
+    match blocking(&s.node, move |n| Ok(n.kel_info(&name)?)).await? {
+        Some(v) => Ok(json_resp(v, 200)),
+        None => Err(ApiError::new(404, "no key event log for that name here")),
+    }
 }
 
 /// POST /api/invites, /api/joins, /api/accepts: host-owner steps signed with the node key (see invite.rs).

@@ -11,7 +11,7 @@ const IDENTITIES_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 const USAGE: &str = "usage:\n  islandmail-node run CONFIG.json\n  islandmail-node keygen SEED_FILE\n  islandmail-node pubkey SEED_FILE\n  \
      islandmail-node network-id\n  islandmail-node agent-token IDENTITY_FILE NODE_KEY [TTL_SECS]\n  islandmail-node revoke CONFIG.json NAME\n  islandmail-node invite-info INVITE\n  \
-     islandmail-node query CONFIG.json SQL\n  \
+     islandmail-node query CONFIG.json SQL\n  islandmail-node kel < REQUEST.json   (key event logs: see kel::command)\n  \
      islandmail-node --version";
 
 #[tokio::main]
@@ -43,6 +43,12 @@ async fn main() -> Result<()> {
                 bail!("TTL_SECS must be 1 to {}", islandmail_core::agent_token::MAX_LIFETIME_S);
             }
             islandmail_core::agent_token::mint(&seed, args.get(4).map(String::as_str), name, sub, &node, islandmail_core::now_millis(), ttl)
+        }
+        Some("kel") if args.len() == 1 => {
+            // Seeds come on stdin (never in arguments, which other local users can read).
+            let mut input = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+            islandmail_node::kel::command(&input)?.to_string()
         }
         Some("invite-info") if args.len() == 2 => invite::info(&args[1]).map_err(anyhow::Error::msg)?.to_string(),
         Some("revoke") if args.len() == 3 => return revoke(Path::new(&args[1]), &args[2]),
@@ -148,6 +154,7 @@ async fn run(path: &Path) -> Result<()> {
         send_delay_s: cfg.send_delay_s.min(crate::node::MAX_SEND_DELAY_S),
         envelope_v2_only: cfg.v2_only(),
         network_bound: cfg.network_bound(),
+        data_dir: Some(cfg.data_dir.clone()),
     };
     store.bind_roster(&seed.public(), &members)?;
     let node = Arc::new(node::Node::new(store, members, seed, opts, out_tx));
@@ -155,6 +162,21 @@ async fn run(path: &Path) -> Result<()> {
     node.certify_identities();
     let net = net::start(&cfg, node.clone(), out_rx).await?;
     tokio::spawn(node.clone().run_receipts());
+    // Key event logs change with time too (a recovery takes effect at its `eff`): re-resolve and do what a witness or
+    // home node owes every minute.
+    let kel_node = node.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            let n = kel_node.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let due = n.kel_view().states.values().any(|s| s.pending_recovery.is_some_and(|t| t as i64 <= islandmail_core::now_millis()));
+                if due { n.refresh(); }
+                n.kel_duties();
+            }).await;
+        }
+    });
     // identities_dir is re-read when a file in it is added, removed or rewritten: new held identities are certified
     // and removed ones no longer held, with no restart (which would drop every MCPL session).
     let (held_cfg, held_node) = (cfg.clone(), node.clone());

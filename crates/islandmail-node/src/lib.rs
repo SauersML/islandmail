@@ -4,6 +4,7 @@ pub mod api;
 pub mod config;
 pub mod encryption_keys;
 pub mod invite;
+pub mod kel;
 pub mod mcpl;
 pub mod meter;
 pub mod net;

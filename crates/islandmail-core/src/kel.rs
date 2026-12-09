@@ -851,6 +851,21 @@ impl Log {
         }
     }
 
+    /// The valid rotations at `s.sn + 1` (what a witness may receipt), whatever their receipts.
+    pub fn rotations_after(&self, s: &State) -> Vec<&Event> {
+        self.candidates(s).1
+    }
+
+    /// The valid recoveries at `s.sn + 1` (what an operator may vouch for), whatever their vouches.
+    pub fn recoveries_after(&self, s: &State) -> Vec<&Event> {
+        self.candidates(s).2
+    }
+
+    /// Whether `e` (any copy) carries a valid signature for `role` by `key`.
+    pub fn has_signature(&self, e: &Event, role: u8, key: &KeySpec) -> bool {
+        self.signed(&e.digest(), role, key)
+    }
+
     /// The key state of log `aid` at `now_ms`. Err when the set holds no valid inception for `aid`.
     pub fn resolve(&self, aid: &Digest, now_ms: u64) -> Result<State> {
         let icp = self.events.get(aid).map(|c| &c[0]).filter(|e| e.kind() == KIND_INCEPTION && e.aid == *aid)
