@@ -349,7 +349,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
     anyhow::ensure!(network == node.members.read().unwrap().network, "different network");
     let mut r = Resp::default();
     match req {
-        Req::Days => r.days = node.store.day_hashes()?,
+        Req::Days => r.days = node.store.served_day_hashes(&node.served())?,
         Req::Ids { day, after } => r.ids = node.store.served_ids_for_day(&day, &after, IDS_PER_GET, &node.served())?,
         Req::Get { ids } => {
             let ids: Vec<String> = ids.into_iter().take(IDS_PER_GET).collect();

@@ -154,6 +154,8 @@ pub struct Opts {
     /// Config "relay_days": envelopes this node cannot open are dropped this many days after they were written (and
     /// received); 0 keeps them.
     pub relay_days: u64,
+    /// Config "send_delay_s": the default hold of the mail this node writes (`Node::post`, "delay_s").
+    pub send_delay_s: u64,
     /// Config "envelope_v2": write envelope v2 (hybrid, post-quantum key wrap); None: `versions::WRITE_V2`.
     pub envelope_v2: Option<bool>,
     /// Config "envelope_v2_only" (or ISLANDMAIL_ENVELOPE_V2_ONLY=1): never fall back to v1 for a reader with no
@@ -241,6 +243,9 @@ pub const READERS_THREAD: &str = "readers";
 pub const READERS_LIMIT: &str = "This is only what this node can verify (certificates, its trust file, room events, \
     settings); it cannot see who can read this host's disk, memory or your harness transcript (its owner and anyone \
     with admin rights on it can).";
+/// The longest hold ("delay_s", config "send_delay_s"): under the 10 minutes a reader allows an envelope's time to be
+/// ahead of its clock.
+pub const MAX_SEND_DELAY_S: u64 = 300;
 pub const UNDELIVERED_THREAD: &str = "undelivered";
 
 impl Node {
@@ -884,8 +889,17 @@ impl Node {
                 return Ok(Posted { reaches: self.reaches(&row.recipient, &who.sub), row, repeated: true, sealed: None });
             }
         }
+        // A hold: the envelope is dated and released a random 0..=delay seconds from now (`store::Served`).
+        let delay_s = match body.get("delay_s") {
+            None | Some(Value::Null) => if bookkeeping { 0 } else { self.opts.send_delay_s },
+            Some(v) => v.as_u64().filter(|d| *d <= MAX_SEND_DELAY_S)
+                .ok_or_else(|| ApiError::new(400, format!("delay_s must be 0 to {MAX_SEND_DELAY_S} seconds")))?,
+        };
+        let hold_ms = if delay_s == 0 { 0 } else {
+            (u64::from_le_bytes(islandmail_core::random_bytes::<8>()) % (delay_s * 1000 + 1)) as i64
+        };
         // Bound to this node: no other node can seal the signed message again as its own.
-        let t = now_millis();
+        let t = now_millis() + hold_ms;
         let (ts, salt) = (ts_from_millis(t), islandmail_core::envelope::bound_salt(&self.seed.public()).to_vec());
         let digest = islandmail_core::envelope::post_digest_meta(&salt, &text, &files, &meta_raw)?;
         let st = PostStatement {
@@ -1008,11 +1022,23 @@ impl Node {
         self.take_bookkeeping(&row, &meta, &env.node);
         if !bookkeeping && !self.receipt_readers(&row).is_empty() {
             let minutes = if self.opts.undelivered_minutes == 0 { 10 } else { self.opts.undelivered_minutes };
-            let _ = self.store.add_alarm(&row.env_id, now_millis() + minutes as i64 * 60_000);
+            let _ = self.store.add_alarm(&row.env_id, t + minutes as i64 * 60_000);
             self.owe_receipts(std::slice::from_ref(&row), "delivered", None);
         }
         let _ = self.events.send(row.id);
-        let _ = self.outbound.try_send(env);
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) if hold_ms > 0 => {
+                // Gossiped at its time; until then sync does not offer it either (`served`).
+                let out = self.outbound.clone();
+                rt.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(hold_ms as u64)).await;
+                    let _ = out.try_send(env);
+                });
+            }
+            // Without a runtime (unit tests) a held envelope goes by sync only.
+            _ if hold_ms > 0 => {}
+            _ => { let _ = self.outbound.try_send(env); }
+        }
         let reaches = match &meta.room {
             Some(_) if !to.starts_with("room:") => self.reaches(&to, &who.sub),
             Some(room) => self.room_reaches(room, who),
@@ -1325,7 +1351,7 @@ impl Node {
             0 => 0,
             d => now_millis() - d as i64 * 86_400_000,
         };
-        crate::store::Served { me: fmt_key(&self.seed.public()), cutoff_ms }
+        crate::store::Served { me: fmt_key(&self.seed.public()), cutoff_ms, now_ms: now_millis() }
     }
 
     /// Drops envelopes this node cannot open once they are `relay_days` old (written and received that long ago),
@@ -2858,6 +2884,37 @@ pub(crate) mod tests {
         assert_eq!(rx.try_recv().unwrap().open_for([&node.seed]).unwrap().unwrap().header.parents, vec![p.row.env_id.clone()],
                    "parents = thread heads");
         assert!(p3.row.id > p.row.id);
+    }
+
+    #[test]
+    fn held_mail_reaches_no_peer_before_its_time() {
+        let (node, alice, _b, _l, mut rx) = setup();
+        let who = node.verify(&agent_token(&alice, &node.seed.public())).unwrap();
+        let msg = |text: &str, delay: Value| json!({ "to": "all", "mode": "members", "thread": "t", "text": text, "delay_s": delay });
+        assert_eq!(node.post(&who, &msg("too long", json!(MAX_SEND_DELAY_S + 1))).err().unwrap().status, 400);
+        let before = node.store.served_day_hashes(&node.served()).unwrap();
+        let held = loop {
+            // A random hold of 0..=300 s: draw again in the rare case it is under a second.
+            let p = node.post(&who, &msg(&format!("later {}", islandmail_core::b64u(&islandmail_core::random_bytes::<6>())), json!(300))).unwrap();
+            if p.row.ts > ts_from_millis(now_millis() + 1000) { break p; }
+        };
+        assert!(held.row.ts <= ts_from_millis(now_millis() + 300_000), "dated at its release");
+        assert!(rx.try_recv().is_err(), "not gossiped yet");
+        // The writer shows it to its own agents at once, but peers neither see it offered nor counted.
+        assert!(node.store.get(held.row.id, &who).unwrap().is_some());
+        let served = node.served();
+        let day = &held.row.ts[..10];
+        assert!(!node.store.served_ids_for_day(day, "", 1000, &served).unwrap().contains(&held.row.env_id));
+        assert!(node.store.served_envelopes(std::slice::from_ref(&held.row.env_id), &served).unwrap().is_empty());
+        let now_hashes = node.store.served_day_hashes(&served).unwrap();
+        assert_eq!(now_hashes.get(day), before.get(day));
+        // From its time on it is served like any other.
+        let later = crate::store::Served { now_ms: now_millis() + 301_000, ..node.served() };
+        assert!(node.store.served_ids_for_day(day, "", 1000, &later).unwrap().contains(&held.row.env_id));
+        assert_eq!(node.store.served_envelopes(std::slice::from_ref(&held.row.env_id), &later).unwrap().len(), 1);
+        // No hold: gossiped and served at once.
+        let now = node.post(&who, &msg("now", json!(0))).unwrap();
+        assert_eq!(rx.try_recv().unwrap().id, now.row.env_id);
     }
 
     #[test]
