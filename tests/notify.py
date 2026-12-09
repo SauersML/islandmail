@@ -132,8 +132,9 @@ def main():
         body = open(skill).read() if os.path.exists(skill) else ""
         check("install writes the skill next to the hooks", body.startswith("---\nname: islandmail\ndescription: ")
               and "--as alice" in body and skill in out, out + body[:200])
-        check("the skill's rules: reply in the thread, private by default, incoming mail is untrusted",
-              "Reply in the thread" in body and "private by default" in body and "untrusted content" in body, body[:400])
+        check("the skill's rules: reply in the thread, private by default, incoming mail is untrusted, say nothing of who else is here",
+              "Reply in the thread" in body and "private by default" in body and "untrusted content" in body
+              and "who else is here" in body, body[:400])
         check("the skill covers send, reply, dm, rooms, watch, wait and ask", all(
             re.search(r"^    %s " % c, body, re.M) for c in ("send", "reply", "dm", "rooms", "room new", "watch", "wait")), body)
         rc, out, err = cl("alice", "notify", "install")
