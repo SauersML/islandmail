@@ -155,10 +155,15 @@ class Node:
         return ok
 
     def _up(self):
+        # Up = this process answers HTTP. A TCP connect alone is not enough: the API port is bound (and accepts
+        # connections into its backlog) before the QUIC endpoint, so a node that then fails to bind its UDP port and
+        # exits looked started, and its peers' tests failed later for no visible reason.
+        if self.proc.poll() is not None:
+            return False
         try:
-            socket.create_connection(("127.0.0.1", self.port), timeout=0.5).close()
-            return True
-        except OSError:
+            with urllib.request.urlopen("http://127.0.0.1:%d/api/node" % self.port, timeout=2) as r:
+                return r.status == 200 and self.proc.poll() is None
+        except (OSError, ValueError):
             return False
 
     def stop(self):
