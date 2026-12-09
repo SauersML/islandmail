@@ -221,9 +221,11 @@ pub struct Node {
     /// Receipts this node's agents owe (envelope id, agent name, kind), sent by `run_receipts`.
     receipt_tx: mpsc::UnboundedSender<Owed>,
     receipt_rx: Mutex<Option<mpsc::UnboundedReceiver<Owed>>>,
-    /// Set after this node's first trust sync with a peer (or at once with no peer): only then does a local agent
-    /// get its audience baseline, so what the first sync brings is not announced as new (`check_audience`).
+    /// Set after this node's first trust sync with a peer (`check_audience`).
     trust_synced: std::sync::atomic::AtomicBool,
+    /// Set once `check_audience` has run after that sync (or with no peer to sync with): until then, what is new to
+    /// an agent comes as one summary, not a notice per item.
+    audience_settled: std::sync::atomic::AtomicBool,
     /// The (trust generation, last room event id) `check_audience` last ran at; None: run at the next tick.
     audience_at: Mutex<Option<(u64, i64)>>,
 }
@@ -280,6 +282,7 @@ impl Node {
             receipt_tx,
             receipt_rx: Mutex::new(Some(receipt_rx)),
             trust_synced: std::sync::atomic::AtomicBool::new(false),
+            audience_settled: std::sync::atomic::AtomicBool::new(false),
             audience_at: Mutex::new(None),
         };
         node.refresh();
@@ -1706,51 +1709,53 @@ impl Node {
         Ok(out)
     }
 
-    /// This node completed a trust sync with a peer: agents not baselined yet can be now.
+    /// This node completed a trust sync with a peer.
     pub fn note_trust_synced(&self) {
         if !self.trust_synced.swap(true, std::sync::atomic::Ordering::SeqCst) {
             *self.audience_at.lock().unwrap() = None;
         }
     }
 
-    /// Readers notices: each agent this node holds gets a notice (from `islandmail`, thread `readers`) when something
-    /// appears in its audience (`audience_items`). An agent's first look is a silent baseline, taken once this node
-    /// has synced trust with a peer, so the certificates, nodes and rooms a node learns in its first sync, or that
-    /// existed before the agent came here, are never announced. Runs when trust or room membership changed.
+    /// Readers notices (from `islandmail`, thread `readers`): nothing that grows an agent's audience (`audience_items`)
+    /// goes untold. An agent new to this node, and any agent with news while the node has not yet settled after its
+    /// first trust sync, gets one summary (what `readers` says); after that, a notice per new item.
     pub fn check_audience(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
         let now_at = (*self.trust.borrow(), self.store.last_event_id().unwrap_or(0));
         if *self.audience_at.lock().unwrap() == Some(now_at) {
             return;
         }
-        let ready = self.trust_synced.load(std::sync::atomic::Ordering::SeqCst)
+        let synced = self.trust_synced.load(SeqCst)
             || self.members.read().unwrap().nodes.iter().all(|n| parse_key(&n.key).ok() == Some(self.me()));
+        let settled = self.audience_settled.load(SeqCst);
         let me = fmt_key(&self.me());
         let mut ok = true;
         for who in self.local_agents() {
-            let items = match self.audience_items(&who) {
-                Ok(i) => i,
-                Err(e) => { tracing::warn!("readers of {}: {}", who.name, e.message); ok = false; continue; }
-            };
-            let ids: Vec<String> = items.iter().map(|i| i.0.clone()).collect();
-            let new = match self.store.audience_news(&who.name, &ids, ready) {
-                Ok(n) => n,
-                Err(e) => { tracing::warn!("readers of {}: {e:#}", who.name); ok = false; continue; }
-            };
-            for id in new {
-                let Some((_, line)) = items.iter().find(|i| i.0 == id) else { continue };
-                let text = format!("{line} Who can read your mail now: islandmail readers. Only what this node can verify.");
-                match self.store.insert_notice(&me, &who.name, &who.key, READERS_THREAD, &text) {
-                    Ok(Some(n)) => {
-                        tracing::info!("readers: notice to {} ({})", who.name, id.split(':').next().unwrap_or(""));
+            let told = self.audience_items(&who).map_err(|e| anyhow::anyhow!(e.message)).and_then(|items| {
+                let ids: Vec<String> = items.iter().map(|i| i.0.clone()).collect();
+                let texts: Vec<String> = match self.store.audience_news(&who.name, &ids)? {
+                    Some(new) if settled => items.into_iter().filter(|i| new.contains(&i.0))
+                        .map(|i| format!("{} Who can read your mail now: islandmail readers.", i.1)).collect(),
+                    Some(new) if new.is_empty() => vec![],
+                    first => vec![format!("{} Who can read your mail as of now (one summary, not a notice per item):\n{}",
+                        if first.is_none() { "You are new on this node." } else { "This node is still catching up with its peers." },
+                        crate::mcpl::readers_text(&self.readers(&who).map_err(|e| anyhow::anyhow!(e.message))?))],
+                };
+                for text in texts {
+                    if let Some(n) = self.store.insert_notice(&me, &who.name, &who.key, READERS_THREAD, &text)? {
                         let _ = self.events.send(n.id);
                     }
-                    Ok(None) => {}
-                    Err(e) => tracing::warn!("readers notice to {}: {e:#}", who.name),
                 }
+                Ok(())
+            });
+            if let Err(e) = told {
+                tracing::warn!("readers of {}: {e:#}", who.name);
+                ok = false;
             }
         }
         if ok {
             *self.audience_at.lock().unwrap() = Some(now_at);
+            if synced { self.audience_settled.store(true, SeqCst); }
         }
     }
 
@@ -3403,8 +3408,9 @@ pub(crate) mod tests {
     }
 
     /// Issues #40 and #41: an agent hears from its own node when a key is certified under its name, its host trusts a
-    /// new node, or it is added to a private room. What the node knew when the agent came, or learned in its first
-    /// trust sync, is not news, and neither is the same certificate again.
+    /// new node, or it is added to a private room. Nothing goes untold: an agent new to the node, and news before the
+    /// node has settled after its first trust sync (a node that never syncs included), come as one summary each; then
+    /// a notice per item. The same certificate again is not news, however it is dated.
     #[test]
     fn readers_notices_announce_what_grows_the_audience_once() {
         let (mac, pod, ops, list) = homes();
@@ -3413,57 +3419,62 @@ pub(crate) mod tests {
         hold(&mac, "dana", &dana);
         hold(&mac, "h.bob", &h_bob);
         mac.certify_identities();
-        // Before its first trust sync the node takes no baseline, and the sync's certificates (dana's second home at
-        // the pod, same key) come in silently.
+        let told = |who: &str| -> Vec<String> {
+            mac.store.notices(READERS_THREAD).unwrap().into_iter().filter(|n| n.0 == who).map(|n| n.1).collect()
+        };
+        let summary = "Who can read your mail as of now";
         mac.check_audience();
+        for who in ["dana", "h.bob"] {
+            let t = told(who);
+            assert!(t.len() == 1 && t[0].starts_with("You are new on this node.") && t[0].contains(summary), "{t:?}");
+        }
+
+        // Before any trust sync, a trust file edit is still told: one summary that names the new node.
+        let mut next = list.clone();
+        next.seq = 2;
+        next.nodes.push(NodeEntry { name: "lab".into(), key: fmt_key(&Seed::generate().public()), addrs: vec![], names: vec!["lab.".into()] });
+        assert!(mac.reload_members(&next).unwrap());
+        mac.check_audience();
+        for who in ["dana", "h.bob"] {
+            let t = told(who);
+            assert!(t.len() == 2 && t[1].starts_with("This node is still catching up") && t[1].contains(", lab"), "{t:?}");
+        }
+
+        // The first sync brings dana's second home (the pod, same key): one summary, not a notice per item.
         assert!(mac.take_cert(&Cert::issue(&pod.seed, "dana", &dana.public(), &now_ts())).unwrap());
-        mac.check_audience();
         mac.note_trust_synced();
         mac.check_audience();
-        assert!(mac.store.notices(READERS_THREAD).unwrap().is_empty(), "the baseline is silent");
+        let t = told("dana");
+        assert!(t.len() == 3 && t[2].contains(summary) && t[2].matches("your key").count() == 2, "{t:?}");
+        assert_eq!(told("h.bob").len(), 2);
+        *mac.audience_at.lock().unwrap() = None;
+        mac.check_audience();
+        assert_eq!(told("dana").len(), 3, "nothing new, nothing told");
         let at_mac = mac.verify(&token(&dana, "dana", &mac)).unwrap();
         let r = mac.readers(&at_mac).unwrap();
         assert_eq!(r["certs"].as_array().unwrap().len(), 2);
-        assert!(r["certs"].as_array().unwrap().iter().all(|c| c["yours"] == true));
-        assert_eq!(r["receipts"]["send"], true);
-        assert_eq!(r["ui_consent"]["consent"], false);
+        assert_eq!((r["receipts"]["send"].clone(), r["ui_consent"]["consent"].clone()), (json!(true), json!(false)));
         assert!(r["limit"].as_str().unwrap().contains("cannot see who can read this host's disk"));
 
         // The pod certifies another key under dana's name, backdated to before her baseline: dana is told, once.
         let squat = Cert::issue(&pod.seed, "dana", &evil.public(), "2020-01-01T00:00:00.000Z");
         assert!(mac.take_cert(&squat).unwrap());
         mac.check_audience();
-        let got = mac.store.notices(READERS_THREAD).unwrap();
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(got[0].0, "dana");
-        assert!(got[0].1.contains("node pod") && got[0].1.contains("ANOTHER key"), "{}", got[0].1);
+        let t = told("dana");
+        assert!(t.len() == 4 && t[3].starts_with("node pod") && t[3].contains("ANOTHER key"), "{t:?}");
         assert!(!mac.take_cert(&squat).unwrap());
         *mac.audience_at.lock().unwrap() = None;
         mac.check_audience();
-        assert_eq!(mac.store.notices(READERS_THREAD).unwrap().len(), 1, "the same certificate again is not news");
-        let r = mac.readers(&at_mac).unwrap();
-        assert!(r["certs"].as_array().unwrap().iter().any(|c| c["yours"] == false && c["host"] == "pod"));
-        assert!(crate::mcpl::readers_text(&r).contains("ANOTHER key"));
-
-        // The host trusts a new node: both of its agents are told.
-        let extra = Seed::generate();
-        let mut next = list.clone();
-        next.seq = 2;
-        next.nodes.push(NodeEntry { name: "lab".into(), key: fmt_key(&extra.public()), addrs: vec![], names: vec!["lab.".into()] });
-        assert!(mac.reload_members(&next).unwrap());
-        mac.check_audience();
-        let got = mac.store.notices(READERS_THREAD).unwrap();
-        assert_eq!(got.iter().filter(|n| n.1.contains("now trusts node lab")).count(), 2, "{got:?}");
+        assert_eq!(told("dana").len(), 4, "the same certificate again is not news");
+        assert!(crate::mcpl::readers_text(&mac.readers(&at_mac).unwrap()).contains("ANOTHER key"));
 
         // A private room dana is added to.
         let bob = mac.verify(&token(&h_bob, "h.bob", &mac)).unwrap();
         mac.new_room(&bob, "plan", &["dana".to_string()], "", false).unwrap();
         mac.check_audience();
-        let got = mac.store.notices(READERS_THREAD).unwrap();
-        let room: Vec<_> = got.iter().filter(|n| n.1.contains("private room \"h.bob/plan\"")).collect();
-        assert_eq!(room.len(), 1, "{got:?}");
-        assert_eq!(room[0].0, "dana", "the creator is not told about its own room");
-        assert!(room[0].1.contains("h.bob added you"), "{}", room[0].1);
+        let t = told("dana");
+        assert!(t.len() == 5 && t[4].starts_with("h.bob added you to the private room \"h.bob/plan\""), "{t:?}");
+        assert_eq!(told("h.bob").len(), 2, "the creator is not told about its own room");
         let _ = ops;
     }
 }

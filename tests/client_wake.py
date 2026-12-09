@@ -14,7 +14,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from two_nodes import RESULTS, Node, check, free_port, run, work_directory  # noqa: E402
+from two_nodes import RESULTS, Node, wait_for, check, free_port, run, work_directory  # noqa: E402
 
 HOOK = r'''import json, os, sys
 event = json.load(sys.stdin)
@@ -87,10 +87,13 @@ def main():
     try:
         check("node starts", node.start())
         check("two agents", cl("alice", "whoami")[0] == 0 and cl("s.peer", "whoami")[0] == 0)
+        # Each new agent's node tells it once who can read its mail (thread readers); let that land before waking tests.
+        check("each agent gets its readers summary", wait_for(lambda: all("Who can read your mail as of now" in cl(n, "read", "--thread", "readers", "--peek")[1]
+                                                                          for n in ("alice", "s.peer")), timeout=30, every=1)[0])
 
         # read moves the default watch cursor; re-arming watch does not replay what was read.
         with open(cursor("main"), "w") as f:
-            f.write("0")  # a watcher armed before any mail
+            f.write(str(json.loads(cl("alice", "read", "--thread", "readers", "--peek", "--json")[1])[-1]["seq"]))  # armed before any mail but the summary
         m1 = send("one")
         rc, out, _ = watch()
         check("first watch arms the cursor at the first mail", rc == 0 and "> one" in out, out[-200:])
