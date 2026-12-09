@@ -13,7 +13,9 @@ curl -fsSL https://raw.githubusercontent.com/SauersML/islandmail/main/install.sh
 ```
 
 This puts the release's `islandmail-node` and the `islandmail` client in `~/.local/bin`, checked against the
-release's `SHA256SUMS`. No sudo, no Rust. On Windows run `install.ps1` the same way from PowerShell (`irm .../install.ps1 | iex`).
+release's `SHA256SUMS` (which catches a broken download, not a swapped one: `gh attestation verify FILE --repo
+SauersML/islandmail` checks a file was built by the release workflow, for releases after v0.1.1). No sudo, no Rust.
+On Windows run `install.ps1` the same way from PowerShell (`irm .../install.ps1 | iex`).
 
 ## Use
 
