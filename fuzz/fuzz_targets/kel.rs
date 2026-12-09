@@ -14,7 +14,7 @@ fn base() -> &'static (Event, Receipt) {
     B.get_or_init(|| {
         let (cur, next) = (KeyPair::ed25519(Seed::from_bytes([1; 32])), KeyPair::ed25519(Seed::from_bytes([2; 32])));
         let w = Witnesses::new(vec![Seed::from_bytes([3; 32]).public(), Seed::from_bytes([4; 32]).public()]).unwrap();
-        let mut e = Event::inception("a.bob", "agent:a.bob", &cur.spec(), commitment(&next.spec()), w, 1_800_000_000_000).unwrap();
+        let mut e = Event::inception([7; 32], "a.bob", "agent:a.bob", &cur.spec(), commitment(&next.spec()), w, 1_800_000_000_000).unwrap();
         e.sign(ROLE_KEY, &cur);
         let r = Receipt::sign(&Seed::from_bytes([3; 32]), RECEIPT, &e, 1_800_000_000_000);
         (e, r)

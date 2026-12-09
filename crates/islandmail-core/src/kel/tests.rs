@@ -3,6 +3,8 @@ use crate::sigs::SUITE_HYBRID;
 
 const T0: u64 = 1_765_000_000_000;
 const DAY: u64 = 86_400_000;
+/// The network the test logs belong to (a trust file's `network`, decoded).
+const NET: Digest = [7; 32];
 
 fn kp(i: u8) -> KeyPair {
     KeyPair::ed25519(Seed::from_bytes([i; 32]))
@@ -30,7 +32,11 @@ struct Agent {
 
 impl Agent {
     fn new(cur: KeyPair, next: KeyPair, w: Witnesses) -> Agent {
-        let mut e = Event::inception("a.bob", "agent:a.bob", &cur.spec(), commitment(&next.spec()), w, T0).unwrap();
+        Agent::on(NET, cur, next, w)
+    }
+
+    fn on(net: Digest, cur: KeyPair, next: KeyPair, w: Witnesses) -> Agent {
+        let mut e = Event::inception(net, "a.bob", "agent:a.bob", &cur.spec(), commitment(&next.spec()), w, T0).unwrap();
         e.sign(ROLE_KEY, &cur);
         let mut log = Log::default();
         log.add(Object::Event(e.clone()));
@@ -101,10 +107,10 @@ fn vector_objects() -> Vec<(&'static str, Object)> {
     let (k2, r3, k3, r4, k4, r5) = (hyb(5), hyb(6), hyb(7), hyb(8), hyb(9), hyb(10));
     let name = "agent.example-twenty";
     assert_eq!(name.len(), 20);
-    let mut icp = Event::inception(name, &format!("agent:{name}"), &k0.spec(), commitment(&r1.spec()), w.clone(), T0).unwrap();
+    let mut icp = Event::inception(NET, name, &format!("agent:{name}"), &k0.spec(), commitment(&r1.spec()), w.clone(), T0).unwrap();
     icp.sign_with_rnd(ROLE_KEY, &k0, &rnd);
     let follow = |prev: &Event, payload: Payload, ts: u64| Event {
-        aid: prev.aid, sn: prev.sn + 1, prev: prev.digest(), ts, payload, sigs: vec![] };
+        net: prev.net, aid: prev.aid, sn: prev.sn + 1, prev: prev.digest(), ts, payload, sigs: vec![] };
     let mut rot1 = follow(&icp, Payload::Rotation { reveal: r1.spec(), key: k1.spec(), next: commitment(&r2.spec()),
                                                     witnesses: w.clone(), cosigned: true }, T0 + DAY);
     for (role, k) in [(ROLE_KEY, &k1), (ROLE_REVEAL, &r1), (ROLE_PRIOR, &k0)] {
@@ -182,11 +188,11 @@ fn vectors() {
     // The sizes in docs/identity-rotation.md.
     let size = |n: &str| objs.iter().find(|(k, _)| *k == n).unwrap().1.encode().len();
     let body = |n: &str| match &objs.iter().find(|(k, _)| *k == n).unwrap().1 { Object::Event(e) => e.body().len(), _ => 0 };
-    assert_eq!((body("inception_ed25519_5_witnesses"), size("inception_ed25519_5_witnesses")), (359, 425));
-    assert_eq!((body("rotation_ed25519_to_ed25519_cosigned"), size("rotation_ed25519_to_ed25519_cosigned")), (345, 541));
-    assert_eq!((body("rotation_ed25519_to_hybrid_cosigned"), size("rotation_ed25519_to_hybrid_cosigned")), (2297, 5802));
-    assert_eq!((body("rotation_hybrid_to_hybrid_cosigned"), size("rotation_hybrid_to_hybrid_cosigned")), (4249, 14372));
-    assert_eq!((body("recovery_hybrid_5_witnesses"), size("recovery_hybrid_5_witnesses")), (2271, 5646));
+    assert_eq!((body("inception_ed25519_5_witnesses"), size("inception_ed25519_5_witnesses")), (391, 457));
+    assert_eq!((body("rotation_ed25519_to_ed25519_cosigned"), size("rotation_ed25519_to_ed25519_cosigned")), (377, 573));
+    assert_eq!((body("rotation_ed25519_to_hybrid_cosigned"), size("rotation_ed25519_to_hybrid_cosigned")), (2329, 5834));
+    assert_eq!((body("rotation_hybrid_to_hybrid_cosigned"), size("rotation_hybrid_to_hybrid_cosigned")), (4281, 14404));
+    assert_eq!((body("recovery_hybrid_5_witnesses"), size("recovery_hybrid_5_witnesses")), (2303, 5678));
     assert_eq!((size("receipt"), size("vouch")), (179, 179));
     assert_eq!((size("kill_ed25519"), size("kill_hybrid")), (154, 3463));
     // The whole chain resolves: rotations receipted by 3 of 5, the recovery vouched by 4 and effective.
@@ -213,7 +219,8 @@ fn inception_aid_is_its_digest_and_any_byte_change_fails() {
     let a = Agent::new(kp(1), kp(2), witnesses(3));
     let e = a.head.clone();
     let body = e.body();
-    assert_eq!(&body[7..39], &[0u8; 32], "inception carries a zero aid");
+    assert_eq!(&body[7..39], &NET, "the network follows the kind");
+    assert_eq!(&body[39..71], &[0u8; 32], "inception carries a zero aid");
     assert_eq!(e.aid, blake3::derive_key("islandmail/kel/event/v1", &body));
     assert_eq!(parse_aid(&fmt_aid(&e.aid)).unwrap(), e.aid);
     let s = a.state(T0);
@@ -234,7 +241,7 @@ fn inception_aid_is_its_digest_and_any_byte_change_fails() {
     assert!(Log::from_objects([Object::Event(bare)]).resolve(&e.aid, T0).is_err());
     // A nonzero aid in an inception body is refused.
     let mut b = enc.clone();
-    b[7] = 1;
+    b[39] = 1;
     assert!(Event::decode(&b).is_err());
 }
 
@@ -644,4 +651,44 @@ fn resolution_is_order_independent() {
     }
     // The generator reaches forks, recoveries and the dead state, not only plain rotations.
     assert!(statuses.len() >= 4, "{statuses:?}");
+}
+
+/* Scope: one network */
+
+#[test]
+fn one_key_on_two_networks_makes_two_logs() {
+    let a = Agent::on([1; 32], kp(1), kp(2), witnesses(3));
+    let b = Agent::on([2; 32], kp(1), kp(2), witnesses(3));
+    assert_ne!(a.head.aid, b.head.aid);
+    assert_eq!((a.state(T0).net, b.state(T0).net), ([1; 32], [2; 32]));
+}
+
+#[test]
+fn an_event_with_another_network_than_its_inception_is_not_a_candidate() {
+    let mut a = Agent::new(kp(1), kp(2), witnesses(3));
+    let mut e = a.rotation(&kp(3), &kp(4), witnesses(3), true, T0 + DAY);
+    e.net = [9; 32];
+    e.sigs.clear();
+    for (role, k) in [(ROLE_KEY, kp(3)), (ROLE_REVEAL, kp(2)), (ROLE_PRIOR, kp(1))] {
+        e.sign(role, &k);
+    }
+    a.log.add(Object::Event(e.clone()));
+    a.receipt(&e, &[0, 1, 2], T0 + DAY + 1);
+    assert_eq!(a.state(T0 + 2 * DAY).sn, 0, "a rotation for another network does not move the log");
+}
+
+#[test]
+fn a_rotation_made_for_another_network_does_not_freeze_this_one() {
+    // The same keys incepted on networks A and B (an operator reusing the key), and the same rotation key spent on
+    // each: two logs, so A's node holding B's rotation beside A's sees no duplicity.
+    let mut a = Agent::on([1; 32], kp(1), kp(2), witnesses(3));
+    let mut b = Agent::on([2; 32], kp(1), kp(2), witnesses(3));
+    let rb = b.rotate(kp(5), kp(6), T0 + DAY);
+    let ra = a.rotate(kp(3), kp(4), T0 + DAY);
+    a.log.add(Object::Event(rb.clone()));
+    for o in b.log.objects() {
+        a.log.add(o);
+    }
+    let s = a.state(T0 + 2 * DAY);
+    assert_eq!((s.sn, s.status, s.digest), (1, Status::Live, ra.digest()));
 }

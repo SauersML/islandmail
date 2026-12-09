@@ -232,6 +232,9 @@ pub enum Payload {
 /// An establishment event with its attached signatures (role, signature), roles strictly ascending.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
+    /// The network the log belongs to (the trust file's `network`, 32 bytes): every event of a log carries its
+    /// inception's, so a log never spans networks and two networks never share an `aid`.
+    pub net: Digest,
     /// The log id; for inception, its own digest (the body carries 32 zero bytes there).
     pub aid: Digest,
     pub sn: u32,
@@ -275,6 +278,7 @@ impl Event {
         out.extend_from_slice(EVENT_MAGIC);
         out.push(VERSION);
         out.push(self.kind());
+        out.extend_from_slice(&self.net);
         let aid = if self.kind() == KIND_INCEPTION { [0; 32] } else { self.aid };
         out.extend_from_slice(&aid);
         out.extend_from_slice(&self.sn.to_be_bytes());
@@ -328,6 +332,7 @@ impl Event {
         ensure!(r.take(5)? == EVENT_MAGIC, "not a key event");
         ensure!(r.u8()? == VERSION, "unknown key event version");
         let kind = r.u8()?;
+        let net = r.array::<32>()?;
         let aid = r.array::<32>()?;
         let (sn, prev, ts) = (r.u32()?, r.array::<32>()?, r.u64()?);
         let payload = match kind {
@@ -350,7 +355,7 @@ impl Event {
             k => bail!("unknown key event kind {k}"),
         };
         ensure!(kind == KIND_INCEPTION || sn > 0, "only inception has sn 0");
-        let mut e = Event { aid, sn, prev, ts, payload, sigs: Vec::new() };
+        let mut e = Event { net, aid, sn, prev, ts, payload, sigs: Vec::new() };
         if kind == KIND_INCEPTION {
             e.aid = e.digest();
         }
@@ -410,11 +415,12 @@ impl Event {
     }
 
     /// An inception event: `aid` is its digest.
-    pub fn inception(name: &str, sub: &str, key: &KeySpec, next: Digest, witnesses: Witnesses, ts: u64) -> Result<Event> {
+    pub fn inception(net: Digest, name: &str, sub: &str, key: &KeySpec, next: Digest, witnesses: Witnesses, ts: u64)
+                     -> Result<Event> {
         ensure!(cert::valid_name(name), "invalid agent name");
         ensure!(cert::valid_sub(sub), "invalid agent subject");
         witnesses.check()?;
-        let mut e = Event { aid: [0; 32], sn: 0, prev: [0; 32], ts,
+        let mut e = Event { net, aid: [0; 32], sn: 0, prev: [0; 32], ts,
                             payload: Payload::Inception { name: name.into(), sub: sub.into(), key: key.clone(), next, witnesses },
                             sigs: vec![] };
         e.aid = e.digest();
@@ -425,7 +431,7 @@ impl Event {
     pub fn rotation(state: &State, reveal: &KeySpec, key: &KeySpec, next: Digest, witnesses: Witnesses, cosigned: bool,
                     ts: u64) -> Result<Event> {
         witnesses.check()?;
-        Ok(Event { aid: state.aid, sn: state.sn + 1, prev: state.digest, ts,
+        Ok(Event { net: state.net, aid: state.aid, sn: state.sn + 1, prev: state.digest, ts,
                    payload: Payload::Rotation { reveal: reveal.clone(), key: key.clone(), next, witnesses, cosigned },
                    sigs: vec![] })
     }
@@ -433,7 +439,7 @@ impl Event {
     /// An unsigned recovery following `state`, effective `RECOVERY_WAIT_MS` after `ts`.
     pub fn recovery(state: &State, key: &KeySpec, next: Digest, witnesses: Witnesses, ts: u64) -> Result<Event> {
         witnesses.check()?;
-        Ok(Event { aid: state.aid, sn: state.sn + 1, prev: state.digest, ts,
+        Ok(Event { net: state.net, aid: state.aid, sn: state.sn + 1, prev: state.digest, ts,
                    payload: Payload::Recovery { key: key.clone(), next, witnesses, eff: ts + RECOVERY_WAIT_MS },
                    sigs: vec![] })
     }
@@ -639,6 +645,8 @@ pub enum KeyUse {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
+    /// The network of the log (its inception's `net`).
+    pub net: Digest,
     pub aid: Digest,
     pub name: String,
     pub sub: String,
@@ -697,7 +705,7 @@ impl State {
             last.until = Some((e.ts, ended));
         }
         eras.push(Era { sn: e.sn, digest: e.digest(), key: e.key().clone(), from_ms: e.ts, until: None, killed: None });
-        State { aid: self.aid, name: self.name.clone(), sub: self.sub.clone(), sn: e.sn, digest: e.digest(),
+        State { net: self.net, aid: self.aid, name: self.name.clone(), sub: self.sub.clone(), sn: e.sn, digest: e.digest(),
                 key: e.key().clone(), next: *e.next(), witnesses: e.witnesses().clone(), status: Status::Live, eras,
                 pending_recovery: None }
     }
@@ -783,7 +791,7 @@ impl Log {
         let used: BTreeSet<PublicKey> = s.eras.iter().map(|e| e.key.id()).collect();
         for (d, copies) in &self.events {
             let e = &copies[0];
-            if e.aid != s.aid || e.sn != s.sn + 1 || e.prev != s.digest {
+            if e.aid != s.aid || e.net != s.net || e.sn != s.sn + 1 || e.prev != s.digest {
                 continue;
             }
             // Suites never go down, and a key the log has used never comes back.
@@ -817,7 +825,7 @@ impl Log {
             .ok_or_else(|| anyhow!("no inception event for {}", fmt_aid(aid)))?;
         ensure!(self.signed(aid, ROLE_KEY, icp.key()), "the inception key's signature is missing or invalid");
         let Payload::Inception { name, sub, .. } = &icp.payload else { unreachable!() };
-        let mut s = State { aid: *aid, name: name.clone(), sub: sub.clone(), sn: 0, digest: *aid, key: icp.key().clone(),
+        let mut s = State { net: icp.net, aid: *aid, name: name.clone(), sub: sub.clone(), sn: 0, digest: *aid, key: icp.key().clone(),
                             next: *icp.next(), witnesses: icp.witnesses().clone(), status: Status::Live,
                             eras: vec![Era { sn: 0, digest: *aid, key: icp.key().clone(), from_ms: icp.ts, until: None,
                                              killed: None }],
