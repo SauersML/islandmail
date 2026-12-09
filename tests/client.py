@@ -459,6 +459,13 @@ def room_wake():
     finally:
         sys.stderr = real
     assert code == 2 and "m21" in err.getvalue(), (code, err.getvalue()[:200])
+
+    # a notice holds at most NOTIFY_MAX; chatter it has no room for stays after the room cursor for the next notice
+    room_posts += [msg(100 + i, room="dana/lab", to="room:dana/lab") for i in range(im.NOTIFY_MAX + 5)]
+    got, _ = im.notify_collect(ident, im.start_cursor(ident, "notify")[0], {"dana/lab": "all"})
+    assert len(got) == im.NOTIFY_MAX and got[-1]["seq"] == 100 + im.NOTIFY_MAX - 1, len(got)
+    got, _ = im.notify_collect(ident, im.start_cursor(ident, "notify")[0], {"dana/lab": "all"})
+    assert [m["seq"] for m in got] == list(range(100 + im.NOTIFY_MAX, 105 + im.NOTIFY_MAX)), "none skipped"
     print("ok: per-room wake settings (hint, own choice, off, rooms set to all gathered after a quiet spell)")
 
 

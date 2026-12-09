@@ -1740,12 +1740,14 @@ def room_cursor(ident, room):
     return start_cursor(ident, "notify-room-" + hashlib.sha256(room.encode()).hexdigest()[:16])
 
 
-def room_chatter(ident, room, write=True):
-    # Posts by others in ROOM after this adapter's cursor for that room (a room set to all); write=False only looks.
+def room_chatter(ident, room, write=True, limit=50):
+    # Posts by others in ROOM after this adapter's cursor for that room (a room set to all), from the next LIMIT
+    # messages; the cursor moves past those only, so what a notice has no room for stays for the next. write=False
+    # only looks.
     path, _ = room_cursor(ident, room)
     with _CursorLock(path):
         after = read_cursor(path)
-        q = urllib.parse.urlencode({"thread": room, "after": after, "limit": 50})
+        q = urllib.parse.urlencode({"thread": room, "after": after, "limit": limit})
         got = api(ident, "GET", "/api/messages?" + q, timeout=10).get("messages") or []
         if write and got:
             write_private(path, str(max(m["seq"] for m in got)))
@@ -1758,12 +1760,15 @@ def notify_collect(ident, path, modes, seen=0):
     msgs = [m for m in msgs if notify_keeps(m, ident["name"], modes)]
     have = {m["id"] for m in msgs}
     for room in sorted(r for r, mode in modes.items() if mode == "all"):
+        room_left = NOTIFY_MAX - len(msgs)
+        if room_left <= 0:
+            break  # the rest waits for the next notice: room cursors only move past what is shown
         try:
-            msgs += [m for m in room_chatter(ident, room) if m["id"] not in have]
+            msgs += [m for m in room_chatter(ident, room, limit=room_left) if m["id"] not in have]
         except Fail as e:
             notify_log("%s: room %s: %s" % (ident["name"], room, e))
     msgs.sort(key=lambda m: m["seq"])
-    return msgs[:NOTIFY_MAX], more or len(msgs) > NOTIFY_MAX
+    return msgs, more
 
 
 def notify_state_path():
