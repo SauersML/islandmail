@@ -246,7 +246,7 @@ async fn post(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Re
     }
     let reply_to = v["reply_to"].as_str().map(String::from);
     let out = blocking(&s.node, move |n| {
-        let p = n.room_send(&who, &room, json!({ "text": text, "reply_to": reply_to }), None)?;
+        let p = n.awaiting_kem(|n| n.room_send(&who, &room, json!({ "text": text, "reply_to": reply_to }), None))?;
         let mut out = json!({ "message": messages_json(n, &[p.row], &who).pop() });
         if let Some(sealed) = &p.sealed {
             out["sealed"] = sealed.json();
