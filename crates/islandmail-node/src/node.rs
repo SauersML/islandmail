@@ -1685,7 +1685,7 @@ impl Node {
         if names.len() > MAX_RECEIPT_READERS { vec![] } else { names }
     }
 
-    /// Owes the receipts of `kind` this node's agents owe for `rows` (only `reader`'s, when given): for mail received
+    /// Queues the receipts of `kind` this node's agents owe for `rows` (only `reader`'s, when given): for mail received
     /// since this node sends receipts, written by a node that reads them (this one, or one that said so in sync).
     pub fn owe_receipts(&self, rows: &[Row], kind: &'static str, reader: Option<&Caller>) {
         if self.opts.no_receipts {
@@ -1857,11 +1857,7 @@ impl Node {
     /// Undelivered notices: for each alarm now due, the readers whose home nodes send receipts but sent no delivery
     /// receipt are named in a local notice to the sender. Needs nothing from the recipients' machines.
     pub fn check_alarms(&self) {
-        self.check_alarms_at(now_millis())
-    }
-
-    fn check_alarms_at(&self, now: i64) {
-        let due = match self.store.take_due_alarms(now) {
+        let due = match self.store.take_due_alarms(now_millis()) {
             Ok(d) if !d.is_empty() => d,
             Ok(_) => return,
             Err(e) => return tracing::warn!("alarms: {e:#}"),
@@ -4122,7 +4118,8 @@ pub(crate) mod tests {
         assert!(pod.store.fetch_receipts(&mac_key, &ack, 100).unwrap().is_empty(), "acknowledged");
         pod.owe_receipts(&[pod.store.row_of(&p.row.env_id).unwrap().unwrap()], "delivered", None);
         assert!(pod.store.fetch_receipts(&mac_key, &[], 100).unwrap().is_empty(), "not held again");
-        mac.check_alarms_at(i64::MAX);
+        assert_eq!(mac.store.conn().execute("UPDATE alarms SET due = 0", []).unwrap(), 1, "its alarm, due now");
+        mac.check_alarms();
         assert_eq!(mac.store.conn().query_row("SELECT count(*) FROM messages WHERE thread = 'undelivered'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(receipt_rows(&ops), 0);
     }
@@ -4142,7 +4139,8 @@ pub(crate) mod tests {
         assert!(ops.store.fetch_receipts(&mac_key, &[], 100).unwrap().is_empty());
         assert_eq!(ops.store.conn().query_row("SELECT count(*) FROM messages WHERE kind = 'receipt'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(mac.receipts_json(&p.row)[0]["no_receipts"], json!(true));
-        mac.check_alarms_at(i64::MAX);
+        assert_eq!(mac.store.conn().execute("UPDATE alarms SET due = 0", []).unwrap(), 1, "its alarm, due now");
+        mac.check_alarms();
         assert_eq!(mac.store.conn().query_row("SELECT count(*) FROM messages WHERE thread = 'undelivered'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 
         // Held for mac: ops can neither fetch it nor acknowledge it away.
