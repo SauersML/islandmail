@@ -262,6 +262,10 @@ impl Node {
         ensure!(raw.len() <= kel::MAX_EVENT, "KEL object over {} bytes", kel::MAX_EVENT);
         let o = Object::decode(raw)?;
         let now = islandmail_core::now_millis();
+        if let Object::Event(e) = &o {
+            // A log belongs to one network (docs/identity-rotation.md, Scope): another network's is never stored.
+            ensure!(e.net == self.network_id()?, "a key event of another network");
+        }
         let new = match &o {
             Object::Event(e) if e.kind() == kel::KIND_INCEPTION => self.take_inception(e, raw, now)?,
             Object::Event(e) => {
@@ -287,6 +291,11 @@ impl Node {
             self.kel_duties();
         }
         Ok(new)
+    }
+
+    /// This node's network, as key events carry it: the trust file's `network`, base64url-decoded.
+    pub fn network_id(&self) -> Result<kel::Digest> {
+        network_bytes(&self.members.read().unwrap().network)
     }
 
     fn accepts_aid(&self, aid: &kel::Digest) -> Result<bool> {
@@ -506,6 +515,11 @@ fn retire(dir: &std::path::Path, name: &str, seed: &Seed, until: i64) -> Result<
     Ok(())
 }
 
+fn network_bytes(network: &str) -> Result<kel::Digest> {
+    islandmail_core::b64u_decode(network).and_then(|b| b.try_into().ok())
+        .ok_or_else(|| anyhow!("the network id is not 32 bytes of base64url"))
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -563,7 +577,8 @@ pub fn describe(o: &Object) -> Value {
 
 /// `islandmail-node kel`: one JSON request on stdin, one JSON answer on stdout. Requests ("op"):
 /// - key {seed}: the key spec and its rotation commitment;
-/// - incept {seed, name, sub, next, witnesses?}: an inception signed by `seed` (K);
+/// - incept {seed, network, name, sub, next, witnesses?}: an inception for the network (the trust file's
+///   `network`) signed by `seed` (K);
 /// - rotate {head, seed, reveal, next, witnesses?, prior_seed?}: a rotation after `head` (the log's last event) to the
 ///   key of `seed` (K), revealing the key `reveal` (its R signature is added by sign-rotation), co-signed by
 ///   `prior_seed` (P) when given;
@@ -581,7 +596,7 @@ pub fn command(input: &str) -> Result<Value> {
         }
         "incept" => {
             let k = keypair("seed")?;
-            let mut e = Event::inception(arg(&v, "name")?, arg(&v, "sub")?, &k.spec(), digest_of(&v, "next")?, witnesses_of(&v)?, now)?;
+            let mut e = Event::inception(network_bytes(arg(&v, "network")?)?, arg(&v, "name")?, arg(&v, "sub")?, &k.spec(), digest_of(&v, "next")?, witnesses_of(&v)?, now)?;
             e.sign(kel::ROLE_KEY, &k);
             json!({ "event": b64u(&e.encode()), "aid": kel::fmt_aid(&e.aid) })
         }
@@ -594,7 +609,7 @@ pub fn command(input: &str) -> Result<Value> {
             if let Some(p) = &prior {
                 ensure!(p.spec() == *head.key(), "prior_seed is not the key the log's last event set");
             }
-            let mut e = Event { aid: head.aid, sn: head.sn + 1, prev: head.digest(), ts: now,
+            let mut e = Event { net: head.net, aid: head.aid, sn: head.sn + 1, prev: head.digest(), ts: now,
                                 payload: Payload::Rotation { reveal, key: k.spec(), next: digest_of(&v, "next")?,
                                                              witnesses: witnesses_of(&v)?, cosigned: prior.is_some() },
                                 sigs: vec![] };
@@ -635,8 +650,8 @@ mod tests {
         islandmail_core::now_millis() as u64
     }
 
-    fn incept(name: &str, sub: &str, cur: &Seed, next: &Seed, w: Witnesses) -> Event {
-        let mut e = Event::inception(name, sub, &KeyPair::ed25519(cur.clone()).spec(),
+    fn incept(at: &Node, name: &str, sub: &str, cur: &Seed, next: &Seed, w: Witnesses) -> Event {
+        let mut e = Event::inception(at.network_id().unwrap(), name, sub, &KeyPair::ed25519(cur.clone()).spec(),
                                      commitment(&KeyPair::ed25519(next.clone()).spec()), w, now()).unwrap();
         e.sign(ROLE_KEY, &KeyPair::ed25519(cur.clone()));
         e
@@ -645,7 +660,7 @@ mod tests {
     /// A rotation after `head` from `cur` to `key`, revealing `reveal`, committing to `next`; co-signed by `cur` if given.
     fn rotate(head: &Event, cur: Option<&Seed>, reveal: &Seed, key: &Seed, next: &Seed, w: Witnesses, ts: u64) -> Event {
         let kp = |s: &Seed| KeyPair::ed25519(s.clone());
-        let mut e = Event { aid: head.aid, sn: head.sn + 1, prev: head.digest(), ts,
+        let mut e = Event { net: head.net, aid: head.aid, sn: head.sn + 1, prev: head.digest(), ts,
                             payload: Payload::Rotation { reveal: kp(reveal).spec(), key: kp(key).spec(),
                                                          next: commitment(&kp(next).spec()), witnesses: w, cosigned: cur.is_some() },
                             sigs: vec![] };
@@ -662,7 +677,7 @@ mod tests {
         let (node, alice, _node_b, list, _rx) = setup();
         let me = node.seed.public();
         let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
-        let icp = incept("a.alice", "agent:alice@t", &alice, &r1, Witnesses::default());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, Witnesses::default());
         assert!(node.take_kel(&icp.encode(), true).unwrap());
         assert!(!node.take_kel(&icp.encode(), true).unwrap(), "idempotent");
         assert_eq!(node.kel_view().of("A.Alice").unwrap().sn, 0);
@@ -686,7 +701,7 @@ mod tests {
         let after = envelope_at(&node.seed, &list, &alice, "written after", islandmail_core::ts_from_millis(t0 as i64 + 60_000), "");
         assert!(node.ingest(after).is_err());
         // A second inception for the name is refused; so is a rotation that reveals another key.
-        let other = incept("a.alice", "agent:alice@t", &alice, &Seed::generate(), Witnesses::default());
+        let other = incept(&node, "a.alice", "agent:alice@t", &alice, &Seed::generate(), Witnesses::default());
         assert!(node.take_kel(&other.encode(), true).is_err());
         let thief = rotate(&rot, Some(&k1), &Seed::generate(), &Seed::generate(), &r2, Witnesses::default(), t0 + 1);
         assert!(node.take_kel(&thief.encode(), true).is_err());
@@ -701,7 +716,7 @@ mod tests {
         let (node, alice, _node_b, list, _rx) = setup();
         let me = node.seed.public();
         let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
-        let icp = incept("a.alice", "agent:alice@t", &alice, &r1, Witnesses::default());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, Witnesses::default());
         node.take_kel(&icp.encode(), true).unwrap();
         let t0 = now();
         let kill = Kill::sign(&KeyPair::ed25519(alice.clone()), &icp, t0, t0 - 3_600_000).unwrap();
@@ -731,7 +746,7 @@ mod tests {
         // Witnesses: this node and node_b (tr 2): the rotation waits for both.
         let w = Witnesses::new(vec![me, node_b.public()]).unwrap();
         let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
-        let icp = incept("a.alice", "agent:alice@t", &alice, &r1, w.clone());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, w.clone());
         node.take_kel(&icp.encode(), true).unwrap();
         let mut gossip = node.trust_out.subscribe();
         let rot = rotate(&icp, Some(&alice), &r1, &k1, &r2, w.clone(), now());
@@ -766,12 +781,19 @@ mod tests {
         pod.take_cert(&cert).unwrap();
         mac.verify(&token(&dana, "dana", &mac)).unwrap();
         let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
-        let icp = incept("dana", "agent:dana", &dana, &r1, Witnesses::default());
+        let icp = incept(&mac, "dana", "agent:dana", &dana, &r1, Witnesses::default());
         mac.take_kel(&icp.encode(), true).unwrap();
         pod.take_kel(&icp.encode(), true).unwrap();
         // An inception whose key no trusted node certified for the name, or under another sub: refused.
-        let stranger = incept("dana", "agent:dana", &Seed::generate(), &r1, Witnesses::default());
+        let stranger = incept(&mac, "dana", "agent:dana", &Seed::generate(), &r1, Witnesses::default());
         assert!(pod.take_kel(&stranger.encode(), true).is_err());
+        // The same agent's inception made for another network is refused before it is stored.
+        let mut elsewhere = Event::inception([9; 32], "dana", "agent:dana", &KeyPair::ed25519(dana.clone()).spec(),
+                                             commitment(&KeyPair::ed25519(r1.clone()).spec()), Witnesses::default(), now()).unwrap();
+        elsewhere.sign(ROLE_KEY, &KeyPair::ed25519(dana.clone()));
+        let err = pod.take_kel(&elsewhere.encode(), true).unwrap_err();
+        assert!(format!("{err:#}").contains("another network"), "{err:#}");
+        assert!(pod.store.kel_event(&elsewhere.aid, &elsewhere.aid).unwrap().is_none());
         hold(&mac, "dana", &k1);
         let rot = rotate(&icp, Some(&dana), &r1, &k1, &r2, Witnesses::default(), now());
         mac.take_kel(&rot.encode(), true).unwrap();

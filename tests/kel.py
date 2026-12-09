@@ -78,7 +78,7 @@ def main():
         r1, k1, r2 = os.urandom(32).hex(), os.urandom(32).hex(), os.urandom(32).hex()
         commit1, commit2 = kel({"op": "key", "seed": r1}), kel({"op": "key", "seed": r2})
 
-        icp = kel({"op": "incept", "seed": k0, "name": "alice", "sub": ident["sub"], "next": commit1["commitment"],
+        icp = kel({"op": "incept", "seed": k0, "network": trust["network"], "name": "alice", "sub": ident["sub"], "next": commit1["commitment"],
                    "witnesses": [pub["b"], pub["c"]]})
         code, out = submit("a", icp["event"])
         check("a takes alice's inception", code == 200 and out["results"] == ["new"], out)
@@ -87,7 +87,7 @@ def main():
         check("the log names its witnesses", sorted(state("b")["witnesses"]) == sorted([pub["b"], pub["c"]]) and state("b")["tr"] == 2)
 
         # A second inception for alice (another rotation key) is refused everywhere.
-        other = kel({"op": "incept", "seed": k0, "name": "alice", "sub": ident["sub"], "next": commit2["commitment"]})
+        other = kel({"op": "incept", "seed": k0, "network": trust["network"], "name": "alice", "sub": ident["sub"], "next": commit2["commitment"]})
         code, out = submit("b", other["event"])
         check("a second log for alice is refused", code == 200 and out["results"][0].startswith("refused"), out)
 
