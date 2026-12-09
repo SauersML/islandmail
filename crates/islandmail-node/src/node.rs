@@ -404,12 +404,16 @@ impl Node {
 
     /// Whether this node writes envelope v2 (hybrid key wrap).
     pub fn writes_v2(&self) -> bool {
-        self.opts.envelope_v2.unwrap_or(islandmail_core::versions::WRITE_V2)
+        self.opts.envelope_v2.unwrap_or(islandmail_core::versions::WRITE_V2) || self.v1_closed()
+    }
+
+    fn v1_closed(&self) -> bool {
+        now_millis() >= islandmail_core::versions::v1_closes_ms()
     }
 
     /// Whether this node writes only v2 (no v1 fallback for a reader without an ML-KEM key).
     pub fn v2_only(&self) -> bool {
-        self.opts.envelope_v2_only && self.writes_v2()
+        (self.opts.envelope_v2_only || self.v1_closed()) && self.writes_v2()
     }
 
     /// The wrap targets of private mail from `who` to `to` that lack an ML-KEM key here (empty: it can be v2).

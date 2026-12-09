@@ -404,7 +404,7 @@ impl Envelope {
 
     /// `check` without the membership of the writing node: framing, sizes, time and the node's signature.
     pub fn check_frame(&self, now_ms: i64) -> Result<()> {
-        // v1 stays readable for good; v2 is read by every build that writes either.
+        // v1 dated before V1_CLOSES stays readable for good; v2 is read by every build that writes either.
         let kem_ct = match self.v {
             V1 => 0,
             V2 => crate::kem::CT_LEN,
@@ -432,6 +432,9 @@ impl Envelope {
         let ts = parse_ts(&self.ts).ok_or_else(|| anyhow!("bad ts"))?;
         if ts > now_ms + FUTURE_SKEW_MS {
             bail!("ts is in the future");
+        }
+        if self.v == V1 && ts >= crate::versions::v1_closes_ms() {
+            bail!("envelope v1 dated after v1 closed ({})", crate::versions::V1_CLOSES);
         }
         if self.ciphertext.len() > MAX_CIPHERTEXT * 4 / 3 + 4 {
             bail!("ciphertext too large");
@@ -932,6 +935,20 @@ mod tests {
         let mut e = good.clone();
         e.v = 3;
         assert!(resigned(&w, e).check(&w.members, now).unwrap_err().to_string().contains("unsupported envelope version"));
+    }
+
+    /// From V1_CLOSES no node accepts or forwards a v1 envelope dated then or later, though a node's own signature
+    /// on it is good; v1 dated before stays readable, and v2 is unaffected.
+    #[test]
+    fn v1_dated_after_it_closes_is_refused_by_every_node() {
+        let w = world();
+        let closes = crate::versions::v1_closes_ms();
+        let dated = |ms: i64, mut e: Envelope| { e.ts = crate::ts_from_millis(ms); resigned(&w, e) };
+        let late = dated(closes, env(&w, "a.alice", "all", Mode::Members));
+        assert!(late.check_frame(closes).unwrap_err().to_string().contains("v1 closed"));
+        assert!(late.check(&w.members, closes + 1).is_err());
+        dated(closes - 1, env(&w, "a.alice", "all", Mode::Members)).check(&w.members, closes + 1).unwrap();
+        dated(closes, hybrid_env(&w, &[OpeningKey::identity(&w.node).target()])).check(&w.members, closes).unwrap();
     }
 
     #[test]

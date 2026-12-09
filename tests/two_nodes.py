@@ -147,8 +147,8 @@ def wait_for(fn, timeout=20, every=0.2):
 
 
 class Node:
-    def __init__(self, bin_, work, name, cfg):
-        self.bin, self.work, self.name, self.cfg = bin_, work, name, cfg
+    def __init__(self, bin_, work, name, cfg, env=None):
+        self.bin, self.work, self.name, self.cfg, self.env = bin_, work, name, cfg, env or {}
         self.proc = None
         self.port = int(cfg["api_listen"].split(":")[1])
 
@@ -158,7 +158,8 @@ class Node:
             json.dump(self.cfg, f, indent=1)
         log = open(os.path.join(self.work, self.name + ".log"), "a")
         self.proc = subprocess.Popen([self.bin, "run", path], stdout=log, stderr=subprocess.STDOUT,
-                                     env=dict(os.environ, RUST_LOG=os.environ.get("ISLANDMAIL_NODE_LOG", "islandmail_node=info,iroh=warn,iroh_gossip=warn")))
+                                     env=dict(os.environ, RUST_LOG=os.environ.get("ISLANDMAIL_NODE_LOG", "islandmail_node=info,iroh=warn,iroh_gossip=warn"),
+                                              **self.env))
         ok, _ = wait_for(lambda: self._up(), timeout=30)
         return ok
 
