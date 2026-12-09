@@ -222,6 +222,8 @@ pub struct Node {
     /// Receipts this node's agents owe (envelope id, agent name, kind), sent by `run_receipts`.
     receipt_tx: mpsc::UnboundedSender<Owed>,
     receipt_rx: Mutex<Option<mpsc::UnboundedReceiver<Owed>>>,
+    /// Per peer node: the receipts last fetched from it, acknowledged with the next fetch.
+    pub receipt_acks: Mutex<HashMap<String, Vec<crate::store::ReceiptKey>>>,
     /// The (trust generation, last room event id) `check_audience` last ran at; None: run at the next tick.
     audience_at: Mutex<Option<(u64, i64)>>,
     /// This node's hybrid (Ed25519 + ML-DSA-65) key for day anchors, from its seed.
@@ -315,6 +317,7 @@ impl Node {
             sealed_seen: Mutex::new(HashSet::new()),
             receipt_tx,
             receipt_rx: Mutex::new(Some(receipt_rx)),
+            receipt_acks: Mutex::new(HashMap::new()),
             audience_at: Mutex::new(None),
             anchor_key: islandmail_core::sigs::KeyPair::new(seed.clone(), islandmail_core::sigs::SUITE_HYBRID)
                 .expect("hybrid suite"),
@@ -1765,7 +1768,7 @@ impl Node {
 
     /// Receipts `peer` held for this node's agents (`Store::fetch_receipts`): each counts when its agent is a reader
     /// of the message and has `peer` for a home. Returns what to acknowledge.
-    pub fn take_receipts(&self, peer: &str, got: &[crate::store::HeldReceipt]) -> Vec<(String, String, String)> {
+    pub fn take_receipts(&self, peer: &str, got: &[crate::store::HeldReceipt]) -> Vec<crate::store::ReceiptKey> {
         let agents = self.agents();
         for (of, agent, kind, at) in got {
             let reader = self.store.row_of(of).ok().flatten().is_some_and(|orig| self.receipt_readers(&orig).contains(&norm(agent)));
@@ -4122,6 +4125,35 @@ pub(crate) mod tests {
         mac.check_alarms_at(i64::MAX);
         assert_eq!(mac.store.conn().query_row("SELECT count(*) FROM messages WHERE thread = 'undelivered'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(receipt_rows(&ops), 0);
+    }
+
+    /// A reader's node the sender's node never synced with (one met through a hub or a room vouch) can deliver no
+    /// receipt: none is held or mailed, and the sender sees "no receipts from its node" and gets no undelivered
+    /// notice. Another node cannot take receipts held for the sender's node, by fetch or by acknowledging them.
+    #[test]
+    fn a_reader_node_never_synced_with_expects_and_sends_no_receipt() {
+        let (mac, pod, ops, bob) = sealed_net();
+        hold(&ops, "ops.x", &Seed::generate());
+        ops.certify_identities();
+        for c in ops.store.certs_at(None, i64::MAX).unwrap() { mac.take_cert(&c).unwrap(); }
+        let p = mac.post(&bob, &json!({"to": "ops.x", "mode": "private", "text": "via a hub"})).unwrap();
+        ops.ingest(stored(&mac, &p)).unwrap().unwrap();
+        let mac_key = fmt_key(&mac.seed.public());
+        assert!(ops.store.fetch_receipts(&mac_key, &[], 100).unwrap().is_empty());
+        assert_eq!(ops.store.conn().query_row("SELECT count(*) FROM messages WHERE kind = 'receipt'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(mac.receipts_json(&p.row)[0]["no_receipts"], json!(true));
+        mac.check_alarms_at(i64::MAX);
+        assert_eq!(mac.store.conn().query_row("SELECT count(*) FROM messages WHERE thread = 'undelivered'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+
+        // Held for mac: ops can neither fetch it nor acknowledge it away.
+        pod.store.set_fetches_receipts(&mac_key).unwrap();
+        pod.receipt_node(&mac_key);
+        let q = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "for mac only"})).unwrap();
+        pod.ingest(stored(&mac, &q)).unwrap().unwrap();
+        let key = (q.row.env_id.clone(), "dana".to_string(), "delivered".to_string());
+        let ops_key = fmt_key(&ops.seed.public());
+        assert!(pod.store.fetch_receipts(&ops_key, &[key], 100).unwrap().is_empty());
+        assert_eq!(pod.store.fetch_receipts(&mac_key, &[], 100).unwrap().len(), 1, "still held for mac");
     }
 
     #[test]

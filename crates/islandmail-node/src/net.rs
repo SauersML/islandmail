@@ -61,7 +61,7 @@ enum Req {
     /// peers.
     DayIds { day: String, after: String },
     /// The receipts the peer holds for this node, having taken `ack` (message, agent, kind) from its last answer.
-    Receipts { ack: Vec<(String, String, String)> },
+    Receipts { ack: Vec<crate::store::ReceiptKey> },
 }
 
 const ANCHOR_DAYS_PER_REQ: usize = 16;
@@ -574,13 +574,12 @@ impl Ctx {
             }).await?;
         }
         if trust.fetches_receipts {
-            let mut ack = Vec::new();
-            for _ in 0..64 {
-                let held = call(&conn, &network, &Req::Receipts { ack }).await?.held;
-                if held.is_empty() { break; }
-                let (n, key) = (node.clone(), key.clone());
-                ack = tokio::task::spawn_blocking(move || n.take_receipts(&key, &held)).await?;
-            }
+            // One fetch per sync, whether or not anything is held, acknowledging the last: the exchange looks the same.
+            let ack = node.receipt_acks.lock().unwrap().remove(&key).unwrap_or_default();
+            let held = call(&conn, &network, &Req::Receipts { ack }).await?.held;
+            let n = node.clone();
+            let (key, ack) = tokio::task::spawn_blocking(move || { let a = n.take_receipts(&key, &held); (key, a) }).await?;
+            node.receipt_acks.lock().unwrap().insert(key, ack);
         }
         if let Some(record) = &trust.encryption_key {
             // A stale announcement near a clock boundary must not interrupt mail or revocation sync.

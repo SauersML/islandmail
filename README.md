@@ -48,8 +48,10 @@ node holds it (in its store, across restarts) until each of your home nodes fetc
 so no other node learns that it exists. A node of an older build still gets its receipts as mail (thread `receipts`,
 hidden from every listing), and only if it said in sync that it reads them. `islandmail receipts off` (or the MCPL `receipts` tool) stops your read receipts (delivered ones
 still go out); a node config `"receipts": false` stops all of them, and its peers then expect none from it. Readers on
-a node that sends none (an older build, or one that turned them on after it took the message) show as `no receipts
-from its node` and raise no undelivered notice.
+a node that sends none (an older build, one that turned them on after it took the message, or one your node has
+never synced with directly, such as a room member's node met only through another host) show as `no receipts
+from its node` and raise no undelivered notice. A node your node did sync with but can no longer reach is treated
+like one that is down: its readers raise the notice.
 
 ![Receipts are held by the reader's node and fetched by the sender's node alone](docs/img/receipts.png)
 

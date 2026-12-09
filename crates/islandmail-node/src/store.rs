@@ -1625,6 +1625,8 @@ fn open_ck(key: &[u8; 32], env_id: &str, stored: &str) -> Result<zeroize::Zeroiz
     Ok(zeroize::Zeroizing::new(plain.as_slice().try_into().context("stored content key is malformed")?))
 }
 
+/// Which receipt: (message, agent, kind).
+pub type ReceiptKey = (String, String, String);
 /// A receipt held for a node: (message, agent, kind, at).
 pub type HeldReceipt = (String, String, String, String);
 
@@ -1779,7 +1781,7 @@ impl Store {
 
     /// Marks the receipts `node` fetched (message, agent, kind) and returns the next it has not: (message, agent,
     /// kind, at). Receipts older than a week are dropped, fetched or not.
-    pub fn fetch_receipts(&self, node: &str, ack: &[(String, String, String)], limit: usize) -> Result<Vec<HeldReceipt>> {
+    pub fn fetch_receipts(&self, node: &str, ack: &[ReceiptKey], limit: usize) -> Result<Vec<HeldReceipt>> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         tx.execute("DELETE FROM receipts_out WHERE since < ?", [islandmail_core::now_millis() - 7 * 86_400_000])?;

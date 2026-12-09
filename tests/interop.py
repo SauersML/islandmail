@@ -110,7 +110,9 @@ def main():
         check("the older node gets alice's receipt from a", delivered("b", "alice"))
         check("a gets carol's receipt from c", delivered("a", "carol"))
         fetched = "SELECT count(*) FROM receipts_out WHERE node = '%s' AND acked = 1" % pub["a"]
-        check("a fetched it from c in sync", json.loads(run(new_bin, "query", os.path.join(work, "c.json"), fetched))[0] > 0)
+        got, _ = wait_for(lambda: json.loads(run(new_bin, "query", os.path.join(work, "c.json"), fetched))[0] > 0 or None,
+                          timeout=30, every=1)
+        check("a fetched it from c in sync (and acknowledged it with the next)", got)
 
         # A private room of this build with the older node in it: the add and room posts reach it (v1).
         rc, out = cl("a", "room", "new", "mixed", "@bob", "--topic", "rollout")
