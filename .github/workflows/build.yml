@@ -181,7 +181,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build this node and the older one
         run: |
+          # The cache restores old/target before the worktree exists, and git worktree add refuses a folder that
+          # is there already: move the cached build aside and back.
+          if [ -e old ]; then mv old "$RUNNER_TEMP/old-cached"; fi
           git worktree add old "$OLD_REF"
+          if [ -d "$RUNNER_TEMP/old-cached/target" ]; then mv "$RUNNER_TEMP/old-cached/target" old/target; fi
           cargo build --locked -p islandmail-node
           (cd old && cargo build --locked -p islandmail-node)
       - name: Old and new nodes exchange mail
