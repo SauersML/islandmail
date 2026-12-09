@@ -75,7 +75,7 @@ impl Store {
         let db = self.conn();
         let mut st = db.prepare("SELECT DISTINCT ref FROM kel_objects WHERE aid = ? AND sn = ? AND kind = ?")?;
         let rows = st.query_map(params![&aid[..], sn, kind], |r| r.get::<_, Vec<u8>>(0))?;
-        rows.map(|r| Ok(r?.try_into().map_err(|_| anyhow!("bad stored digest"))?)).collect()
+        rows.map(|r| r?.try_into().map_err(|_| anyhow!("bad stored digest"))).collect()
     }
 
     /// An establishment event of the log with this digest, if held.
