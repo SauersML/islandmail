@@ -301,6 +301,22 @@ fn visible_sql(viewer: &Caller) -> &'static str {
            OR EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id AND g.key = ?)))"
 }
 
+/// What this node serves peers in sync. Once `relay_days` has dropped the envelopes it cannot open, the old ones it
+/// still holds are exactly those its agents read or wrote, so serving them would tell any peer who they were for.
+/// Envelopes older than the cutoff (written and received before it) are therefore served only by the node that wrote
+/// them, whether or not this node can read them; newer ones by every node. `cutoff_ms` 0: everything (relay_days 0).
+pub struct Served {
+    /// This node's key (`fmt_key`), as envelopes name their writer.
+    pub me: String,
+    pub cutoff_ms: i64,
+}
+
+impl Served {
+    fn cutoff_ts(&self) -> String {
+        islandmail_core::ts_from_millis(self.cutoff_ms)
+    }
+}
+
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     Ok(Row {
         id: r.get(0)?,
@@ -742,6 +758,42 @@ impl Store {
             out.insert(d, format!("{n}:{}", h.finalize().to_hex()));
         }
         Ok(out)
+    }
+
+    /// `ids_for_day` as peers are told it (`Served`).
+    pub fn served_ids_for_day(&self, day: &str, after: &str, limit: usize, served: &Served) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT env_id FROM messages WHERE day = ?1 AND day != 'local' AND env_id > ?2
+                                 AND (json_extract(env, '$.node') = ?3 OR ts >= ?4 OR received >= ?5) ORDER BY env_id LIMIT ?6")?;
+        let ids = st.query_map(params![day, after, served.me, served.cutoff_ts(), served.cutoff_ms, limit as i64],
+                               |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(ids)
+    }
+
+    /// `envelopes` as peers get them (`Served`).
+    pub fn served_envelopes(&self, ids: &[String], served: &Served) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT env FROM messages WHERE env_id = ?1 AND day != 'local'
+                                 AND (json_extract(env, '$.node') = ?2 OR ts >= ?3 OR received >= ?4)")?;
+        let cut = served.cutoff_ts();
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(e) = st.query_row(params![id, served.me, cut, served.cutoff_ms], |r| r.get::<_, String>(0)).optional()? {
+                out.push(e);
+            }
+        }
+        Ok(out)
+    }
+
+    /// An attachment as peers get it (`Served`): one received before the cutoff only if this node wrote an envelope
+    /// naming it (or it is an upload here).
+    pub fn served_blob(&self, id: &str, served: &Served) -> Result<Option<Vec<u8>>> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row("SELECT data FROM blobs WHERE id = ?1 AND (created >= ?3
+                           OR EXISTS (SELECT 1 FROM uploads u WHERE u.id = ?1)
+                           OR EXISTS (SELECT 1 FROM messages m, json_each(m.blobs) j
+                                      WHERE j.value = ?1 AND json_extract(m.env, '$.node') = ?2))",
+                        params![id, served.me, served.cutoff_ms], |r| r.get(0)).optional()?)
     }
 
     pub fn ids_for_day(&self, day: &str, after: &str, limit: usize) -> Result<Vec<String>> {
@@ -1735,6 +1787,50 @@ mod tests {
         let store = Store::open(&path)?;
         assert!(store.raw_ck(&b.id)?.unwrap().starts_with(CK_PREFIX));
         assert_eq!((store.content_key(&a.id)?, store.content_key(&b.id)?), (Some(ka), Some(kb)));
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn past_relay_days_peers_get_only_what_this_node_wrote() -> Result<()> {
+        use islandmail_core::envelope::Draft;
+        use islandmail_core::keys::{fmt_key, Seed};
+        use islandmail_core::{Attest, Body, Mode};
+        let dir = std::env::temp_dir().join(format!("served-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        let store = Store::open(&dir.join("store"))?;
+        let (me, other, reader) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let day_ms = 86_400_000;
+        let now = islandmail_core::now_millis();
+        let seal = |ms: i64, writer: &Seed, blob: &str| -> Envelope {
+            let body = Body { text: "x".into(), files: vec![], salt: islandmail_core::b64u(&[7u8; 16]), meta: String::new() };
+            let attest = Attest { key: fmt_key(&reader.public()), digest: String::new(), sig: "s".into(), cert: None };
+            Envelope::seal(Draft { thread: "t", parents: vec![], ts: islandmail_core::ts_from_millis(ms), from: "bob", to: "bob",
+                                   mode: Mode::Private, body: &body, blobs: vec![blob.into()], attest,
+                                   recipients: &[reader.public()] }, writer).unwrap()
+        };
+        // Old mail kept here (as mail this node's agents read is kept past relay_days), one written by another node,
+        // one by this node, and recent mail from the other node.
+        let (theirs, mine, recent) = (seal(now - 20 * day_ms, &other, "blob-theirs"), seal(now - 20 * day_ms, &me, "blob-mine"),
+                                      seal(now - day_ms, &other, "blob-recent"));
+        for (e, blob) in [(&theirs, "blob-theirs"), (&mine, "blob-mine"), (&recent, "blob-recent")] {
+            let at = islandmail_core::parse_ts(&e.ts).unwrap();
+            store.insert_with(e, None, None, "[]", None, at, &Extra { kind: "mail", ..Default::default() })?.unwrap();
+            store.put_blob(blob, b"ciphertext", at)?;
+        }
+        let served = Served { me: fmt_key(&me.public()), cutoff_ms: now - 14 * day_ms };
+        let all = Served { me: served.me.clone(), cutoff_ms: 0 };
+        let ids = |s: &Served, e: &Envelope| store.served_ids_for_day(e.day(), "", 100, s).unwrap();
+        assert!(!ids(&served, &theirs).contains(&theirs.id), "an old envelope another node wrote is not offered");
+        assert!(ids(&served, &mine).contains(&mine.id) && ids(&served, &recent).contains(&recent.id));
+        let asked = [theirs.id.clone(), mine.id.clone(), recent.id.clone()];
+        assert_eq!(store.served_envelopes(&asked, &served)?.len(), 2, "nor sent when asked for by id");
+        assert!(store.served_blob("blob-theirs", &served)?.is_none());
+        assert!(store.served_blob("blob-mine", &served)?.is_some() && store.served_blob("blob-recent", &served)?.is_some());
+        // relay_days 0 keeps everything, so everything is served.
+        assert_eq!(store.served_envelopes(&asked, &all)?.len(), 3);
+        assert!(ids(&all, &theirs).contains(&theirs.id) && store.served_blob("blob-theirs", &all)?.is_some());
         drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())

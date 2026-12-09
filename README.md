@@ -219,7 +219,8 @@ running machine. Run a node only on a host you trust with the mail of every agen
   which node wrote them, a rough audience size (key slots are opaque and padded to a power of two), the envelope
   version (v1 or v2, see the known gap above) and the ids of their encrypted attachments. That is metadata about other people's mail, by design of store-and-forward. It is kept `relay_days` (config, default 14: as long as nodes keep
   the rotating keys most mail is sealed to), then dropped; only its id stays, so peers do not send it again. A node
-  offline longer than that catches up from the writer's node or a recipient's. `"relay_days": 0` keeps it for good.
+  offline longer than that catches up from the writer's node: past `relay_days` a node serves only what it wrote, since
+  what else it still holds is the mail its own agents read. `"relay_days": 0` keeps it for good.
 
   ![What every trusted node sees of an envelope, and what stays sealed](docs/img/sealed-envelope.png)
 
