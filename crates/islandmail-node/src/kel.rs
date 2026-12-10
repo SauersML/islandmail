@@ -154,7 +154,7 @@ fn agent_for(list: &MemberList, s: &State, k: PublicKey, certs: &[Cert], at_ms: 
     let pin = list.member_by_name(&s.name).filter(|m| era_keys.contains(&m.key) && m.sub == s.sub);
     let kk = fmt_key(&k);
     let mut group: Vec<(PublicKey, Cert)> = certs.iter()
-        .filter(|c| same(&c.name, &s.name) && c.key == kk && c.issued_by(at_ms) && c.check().is_ok())
+        .filter(|c| same(&c.name, &s.name) && c.key == kk && c.issued_by(at_ms) && c.check(list).is_ok())
         .filter(|c| list.nodes.iter().any(|n| n.key == c.node && n.covers(&s.name)))
         .filter_map(|c| Some((c.node_key().ok()?, c.clone())))
         .collect();
@@ -264,7 +264,7 @@ impl Node {
         let view = self.kel.read().unwrap();
         let Some(s) = view.of(&c.name) else { return false };
         s.eras.iter().any(|e| fmt_key(&e.key.id()) == c.key)
-            && list.nodes.iter().any(|n| n.key == c.node && n.covers(&c.name)) && c.check().is_ok()
+            && list.nodes.iter().any(|n| n.key == c.node && n.covers(&c.name)) && c.check(list).is_ok()
     }
 
     /// A KEL object from a peer, the API or this node. Ok(true) when new here; `announce` gossips it on.
@@ -472,7 +472,8 @@ impl Node {
             let Some(c) = self.store.cert(&me, &key)? else { continue };
             let ts = islandmail_core::ts_from_millis(end as i64);
             if self.store.revoked_at(&me, &key)?.is_some_and(|t| t <= end as i64) { continue; }
-            let r = Revocation::sign(&self.seed, &c.name, &era.key.id(), &ts);
+            let net = self.bound_network(&self.members.read().unwrap());
+            let r = Revocation::sign(&self.seed, net.as_deref(), &c.name, &era.key.id(), &ts);
             if self.store.put_revocation(&r)? {
                 tracing::info!("{}: revoked {key} from {ts} (replaced or killed in its key event log)", c.name);
                 let _ = self.trust_out.send(json!({ "revocation": r }).to_string());
