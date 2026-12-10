@@ -2712,7 +2712,8 @@ def settle_rotation(ident):
 
 
 def other_networks(ident, moves_key=False):
-    others = sorted(n for n in (ident.get("kel") or {}) if n != network_of())
+    # Networks this identity's key is used on besides this node's: its logs there, and those it was reused for.
+    others = sorted({*(ident.get("kel") or {}), *(ident.get("networks") or [])} - {network_of()})
     if others and moves_key:
         raise Fail("%s's key also has a key event log on network(s) %s: moving it here would leave it behind there. "
                    "Give each network its own identity first" % (ident["name"], ", ".join(n[:12] for n in others)))
