@@ -304,10 +304,12 @@ pub fn init(db: &rusqlite::Connection) -> anyhow::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS join_invites (nonce TEXT PRIMARY KEY, name TEXT NOT NULL, room TEXT NOT NULL,
                       from_ TEXT NOT NULL, exp INTEGER NOT NULL, for_key TEXT, spent_by TEXT, spent_ms INTEGER,
                       told INTEGER NOT NULL DEFAULT 0);")?;
+    // Stores from before `invite revoke` lack the column; adding it twice fails harmlessly.
+    let _ = db.execute("ALTER TABLE join_invites ADD COLUMN revoked_ms INTEGER", []);
     Ok(())
 }
 
-/// What the host owner signs with the node key to ask for one step: action is invite, join or accept.
+/// What the host owner signs with the node key to ask for one step: action is invite, join, accept, invites or revoke.
 pub fn operator_statement(action: &str, node_key: &str, ts: &str, arg: &str) -> String {
     format!("islandmail-operator|v1|{action}|{node_key}|{ts}|{arg}")
 }
@@ -573,13 +575,17 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
     let name = r.name.clone();
     let mut row: Option<(String, String)> = None;
     let list = edit_trust(node, |list, _, db| {
-        type InviteRow = (String, String, String, i64, Option<String>, Option<String>);
+        type InviteRow = (String, String, String, i64, Option<String>, Option<String>, Option<i64>);
         let got: Option<InviteRow> = db.query_row(
-            "SELECT name, room, from_, exp, spent_by, for_key FROM join_invites WHERE nonce = ?", [&nonce],
-            |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?, x.get(5)?))).ok();
-        let Some((want, room, from, exp, spent, for_key)) = got else {
+            "SELECT name, room, from_, exp, spent_by, for_key, revoked_ms FROM join_invites WHERE nonce = ?", [&nonce],
+            |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?, x.get(5)?, x.get(6)?))).ok();
+        let Some((want, room, from, exp, spent, for_key, revoked)) = got else {
             return Err(ApiError::new(403, "no such invite here (unknown nonce)"));
         };
+        if let Some(t) = revoked {
+            return Err(ApiError::new(403, format!("the invite was revoked by its node's owner at {}",
+                                                  islandmail_core::ts_from_millis(t))));
+        }
         if let Some(by) = spent {
             if by == r.node.key { row = Some((room, from)); return Ok(()); }  // the same node again: nothing to do
             return Err(ApiError::new(409, "this invite was already used"));
@@ -623,6 +629,32 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
                "node": { "name": name.split(',').next().unwrap_or(""), "key": r.node.key }, "seq": list.seq }))
 }
 
+
+/// POST /api/invites/open {ts, sig}: the invites of this node still open (unspent, unexpired, not revoked).
+pub fn open_invites(node: &Node, body: &Value) -> Result<Value, ApiError> {
+    operator(node, body, "invites", "")?;
+    let db = node.store.conn();
+    let mut st = db.prepare("SELECT name, room, from_, exp, for_key FROM join_invites
+                             WHERE spent_by IS NULL AND exp > ? ORDER BY exp")?;
+    let rows = st.query_map([now_millis()], |x| Ok(json!({ "name": x.get::<_, String>(0)?, "room": x.get::<_, String>(1)?,
+        "from": x.get::<_, String>(2)?, "exp": islandmail_core::ts_from_millis(x.get(3)?), "key": x.get::<_, Option<String>>(4)? })))?;
+    Ok(json!({ "invites": rows.collect::<rusqlite::Result<Vec<_>>>()? }))
+}
+
+/// POST /api/invites/revoke {name, ts, sig}: every open invite naming `name` expires now, unspent: a join with one is
+/// refused as revoked, and nothing counts it as a join.
+pub fn revoke(node: &Node, body: &Value) -> Result<Value, ApiError> {
+    let name = arg_str(body, "name");
+    operator(node, body, "revoke", name)?;
+    let now = now_millis();
+    let n = node.store.conn().execute(
+        "UPDATE join_invites SET revoked_ms = ?1, exp = ?1 WHERE spent_by IS NULL AND exp > ?1
+         AND instr(',' || lower(name) || ',', ',' || lower(?2) || ',') > 0", rusqlite::params![now, name])?;
+    if n == 0 {
+        return Err(ApiError::new(404, format!("no open invite for {name} here (islandmail.py invite list shows them)")));
+    }
+    Ok(json!({ "revoked": n, "name": name }))
+}
 
 /// POST /api/accepts {reply, ts, sig}: the inviting node could not be reached at join; the owner hands in the reply.
 pub fn accept(node: &Node, body: &Value) -> Result<Value, ApiError> {
@@ -850,6 +882,27 @@ mod tests {
         }
         assert!(answer(&a, &probe, "imr1junk")["error"].as_str().unwrap().contains("too many"));
         assert_eq!(answer(&a, &g, &reply_of(&g, &inv3, "gail"))["ok"], true);
+    }
+
+    #[test]
+    fn a_revoked_invite_is_refused_and_never_spent() {
+        let a = node_on([5u8; 32], &["alice"]);
+        let b = node_on([5u8; 32], &[]);
+        let inv = make(&a, "bob,ben", "alice/plan");
+        make(&a, "carol", "");
+        let list = |n: &Node| open_invites(n, &signed(n, "invites", "", json!({}))).unwrap()["invites"].as_array().unwrap().len();
+        assert_eq!(list(&a), 2);
+        let revoke_ = |name: &str| revoke(&a, &signed(&a, "revoke", name, json!({ "name": name })));
+        assert!(revoke(&a, &signed(&a, "invite", "BEN", json!({ "name": "BEN" }))).is_err(), "signed for another action");
+        assert_eq!(revoke_("BEN").unwrap()["revoked"], 1, "any name of the invite, any case");
+        assert_eq!(revoke_("ben").unwrap_err().status, 404, "nothing left open for it");
+        assert_eq!(list(&a), 1, "carol's invite stays open");
+        let v = answer(&a, &b, &reply_of(&b, &inv, "bob,ben"));
+        assert!(v["error"].as_str().unwrap().contains("revoked by its node's owner"), "{v}");
+        assert!(a.members.read().unwrap().node_by_key(&b.seed.public()).is_none(), "not trusted");
+        assert!(joined_for(&a, "alice").unwrap()["joined"].as_array().unwrap().is_empty(), "not a join");
+        let spent: i64 = a.store.conn().query_row("SELECT count(*) FROM join_invites WHERE spent_by IS NOT NULL", [], |x| x.get(0)).unwrap();
+        assert_eq!(spent, 0);
     }
 
     #[test]

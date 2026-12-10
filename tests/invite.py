@@ -291,6 +291,18 @@ def main():
         rc, out, err = cl("a", "accept", reply, "--config", a_cfg)
         check("accepting the same reply again changes nothing", rc == 0 and len(a_trust_now()["nodes"]) == 3, err[-200:])
 
+        # The owner lists open invites and revokes one; a join with it is refused as revoked, and changes nothing.
+        rc, frank, err = cl("a", "invite", "--name", "frank", "--config", a_cfg)
+        rc, out, err = cl("a", "invite", "list", "--config", a_cfg)
+        check("invite list shows the open invite", rc == 0 and "frank, until" in out, (out + err)[-300:])
+        rc, out, err = cl("a", "invite", "revoke", "FRANK", "--config", a_cfg)
+        check("invite revoke closes it", rc == 0 and "revoked 1 open invite for FRANK" in out, (out + err)[-300:])
+        rc, out, err = cl("a", "invite", "list", "--config", a_cfg)
+        check("and invite list no longer shows it", rc == 0 and "frank" not in out, out[-300:])
+        rc, out, err = join("c", frank, wait=10)
+        check("a join with a revoked invite is refused, saying so", rc != 0 and "revoked by its node's owner" in err, err[-300:])
+        check("and A's trust file is unchanged", len(a_trust_now()["nodes"]) == 3)
+
         # Key-bound, two names, and the room add made by A's node.
         d_cfg = fresh["d"][0]
         rc, d_key, err = cl("d", "nodekey", "--config", d_cfg, "--bin", bin_)

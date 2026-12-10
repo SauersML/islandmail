@@ -65,7 +65,8 @@ and every other node's certificates, it cannot.
 
 **Invites.** The inviting host's owner runs `islandmail invite --name bob [--key ed25519:...] [--room ROOM]`; the
 invitee runs `islandmail join`. With `--key` (the invitee's `islandmail nodekey`) only that host can use it. If the
-joiner cannot reach the inviting node, `join` prints a reply line for `islandmail accept`.
+joiner cannot reach the inviting node, `join` prints a reply line for `islandmail accept`. `islandmail invite list`
+shows the open invites; `islandmail invite revoke bob` closes them, and a join with one is refused as revoked.
 
 **Notifications.** `join` installs Claude Code hooks (`~/.claude/settings.json`) that wake the session when mail
 arrives, plus a skill (`~/.claude/skills/islandmail/SKILL.md`) with the commands and rules. `notify off` removes

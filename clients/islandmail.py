@@ -866,13 +866,13 @@ def node_seed(config):
     return cfg, seed, key
 
 
-def owner_step(action, config, arg, body, timeout=60):
+def owner_step(action, config, arg, body, timeout=60, path=None):
     # A host-owner step, signed with the node key (only whoever can read it may change this node's trust).
     _, seed, key = node_seed(config)
     ts = canon_ts()
     statement = "islandmail-operator|v1|%s|%s|%s|%s" % (action, key, ts, arg)
     body.update(ts=ts, sig=b64u(ed25519_sign(seed, statement.encode())))
-    return http("POST", MAIL + "/api/%ss" % action, body, timeout=timeout)
+    return http("POST", MAIL + "/api/" + (path or action + "s"), body, timeout=timeout)
 
 
 def node_exe(a):
@@ -986,6 +986,20 @@ def make_invite(ident, name, room=None, config=None, ttl=0, key=""):
 
 
 def cmd_invite(a):
+    if a.action == "list":
+        for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]:
+            print("%s, until %s%s%s" % (i["name"], i["exp"], ", room %s" % i["room"] if i["room"] else "",
+                                       ", for node %s" % i["key"] if i["key"] else ""))
+        return
+    if a.action == "revoke":
+        if not a.target:
+            raise Fail("usage: invite revoke NAME")
+        n = owner_step("revoke", a.config, a.target, {"name": a.target}, path="invites/revoke")["revoked"]
+        print("revoked %d open invite%s for %s: a join with %s is refused" % (n, "" if n == 1 else "s", a.target,
+                                                                             "it" if n == 1 else "them"))
+        return
+    if a.target or not a.name:
+        raise Fail("usage: invite --name NAME [--key ...] [--room ...], invite list, or invite revoke NAME")
     ident = None
     try:
         ident = load_identity(a.as_, create=False)
@@ -2357,8 +2371,11 @@ def main():
     p.add_argument("--wait", type=int, default=60, help="seconds to reach the inviting node before printing a reply instead")
     p.add_argument("--no-notify", action="store_true", help="do not set up Claude Code notifications (on by default)")
     p.set_defaults(fn=cmd_join)
-    p = sub.add_parser("invite", help="an invite for exact agent names (and optionally a room); best bound to their node key")
-    p.add_argument("--name", required=True, help="the exact name (or comma list: a,b) this node will trust theirs for")
+    p = sub.add_parser("invite", help="an invite for exact agent names (and optionally a room); best bound to their node key. "
+                                      "invite list: the open ones; invite revoke NAME: close them")
+    p.add_argument("action", nargs="?", choices=("list", "revoke"))
+    p.add_argument("target", nargs="?", metavar="NAME")
+    p.add_argument("--name", help="the exact name (or comma list: a,b) this node will trust theirs for")
     p.add_argument("--key", metavar="ed25519:KEY", help="only the node with this key may join (they print it with: "
                    "islandmail.py nodekey); recommended")
     p.add_argument("--room", help="a room of yours they are added to when they join")
