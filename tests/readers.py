@@ -8,32 +8,23 @@ sync adds in at most one more notice, never a notice per item. Then bob adds her
 the trust file adds node C, which certifies another key under her name: each home tells her each of these once, a
 restart repeats none of them, and `readers` shows the other key.
 """
-import argparse
 import json
 import os
 import socket
-import subprocess
-import sys
 import time
 
-from two_nodes import Node, check, free_port, req, run, wait_for, work_directory, write_private_json, RESULTS
+from two_nodes import Node, check, client_env, free_port, report, req, run, run_client, suite_args, wait_for, write_private_json
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True)
-    ap.add_argument("--islandmail", required=True)
-    ap.add_argument("--workdir", default=None)
-    a = ap.parse_args()
-    bin_ = os.path.abspath(a.bin)
-    work = work_directory(a.workdir)
+    a, work = suite_args("islandmail")
     k = lambda n: os.path.join(work, "keys", n + ".seed")
     os.makedirs(os.path.join(work, "keys"))
-    pub = {n: run(bin_, "keygen", k(n)) for n in ["nodeA", "nodeB", "nodeC", "alice", "bob", "alice2"]}
+    pub = {n: run(a.bin, "keygen", k(n)) for n in ["nodeA", "nodeB", "nodeC", "alice", "bob", "alice2"]}
     ports = {"api" + h: free_port() for h in "ABC"}
     ports.update({"udp" + h: free_port(socket.SOCK_DGRAM) for h in "ABC"})
     node = lambda h, names: {"name": h, "key": pub["node" + h], "addrs": ["127.0.0.1:%d" % ports["udp" + h]], "names": names}
-    roster = {"v": 1, "network": run(bin_, "network-id"), "seq": 1, "members": [],
+    roster = {"v": 1, "network": run(a.bin, "network-id"), "seq": 1, "members": [],
               "nodes": [node("A", ["t.alice"]), node("B", ["t.bob", "t.alice"])]}
     members = os.path.join(work, "members.json")
     with open(members, "w") as f:
@@ -55,13 +46,10 @@ def main():
                 "identities_dir": os.path.join(work, "ids" + host, "identities"), "sync_secs": 2}
 
     def token(path, host):
-        return run(bin_, "agent-token", path, pub["node" + host])
+        return run(a.bin, "agent-token", path, pub["node" + host])
 
     def im(host, who, *args):
-        env = dict(os.environ, ISLANDMAIL_URL="http://127.0.0.1:%d" % ports["api" + host],
-                   ISLANDMAIL_DIR=os.path.join(work, "ids" + host))
-        p = subprocess.run([sys.executable, a.islandmail, "--as", who, *args], capture_output=True, text=True, env=env, timeout=60)
-        return p.returncode, (p.stdout + p.stderr).strip()
+        return run_client(a.islandmail, client_env(os.path.join(work, "ids" + host), ports["api" + host]), "--as", who, *args)
 
     def notices(port, path, host):
         st, r = req("GET", port, "/api/messages?to_me=1&thread=readers&latest=100", token(path, host))
@@ -70,7 +58,7 @@ def main():
     def readers(port, path, host):
         return req("GET", port, "/api/readers", token(path, host))[1]
 
-    A, B, C = Node(bin_, work, "A", cfg("A")), Node(bin_, work, "B", cfg("B")), Node(bin_, work, "C", cfg("C"))
+    A, B, C = Node(a.bin, work, "A", cfg("A")), Node(a.bin, work, "B", cfg("B")), Node(a.bin, work, "C", cfg("C"))
     try:
         check("nodes start", A.start() and B.start())
         pa, pb = A.port, B.port
@@ -130,9 +118,7 @@ def main():
         A.stop()
         B.stop()
         C.stop()
-    failed = [r for r in RESULTS if not r[1]]
-    print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
-    sys.exit(1 if failed else 0)
+    report(work)
 
 
 if __name__ == "__main__":

@@ -11,20 +11,16 @@ are refused; one agent served by two homes signs in and reads its private mail a
 its agent's sign-in at once and replicates; and a trust-file edit cuts off an idle stream within seconds although a
 peer is offline.
 """
-import argparse
+import http.client
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
-import socket
 import subprocess
-import sys
 import threading
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import http.client  # noqa: E402
-from two_nodes import RESULTS, Node, agent_token, check, client_module, free_port, owner_only, req, run, wait_for, work_directory  # noqa: E402
+from two_nodes import Network, agent_token, check, client_module, owner_only, report, req, suite_args, wait_for
 
 
 def stream_until_closed(port, token, out):
@@ -40,51 +36,19 @@ def stream_until_closed(port, token, out):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True)
-    ap.add_argument("--islandmail", required=True)
-    ap.add_argument("--workdir", default=None)
-    a = ap.parse_args()
-    bin_ = os.path.abspath(a.bin)
-    im = os.path.abspath(a.islandmail)
-    work = work_directory(a.workdir)
-    os.makedirs(os.path.join(work, "keys"))
-    k = lambda n: os.path.join(work, "keys", n + ".seed")
+    a, work = suite_args("islandmail")
     hosts = ("mac", "pod", "ops")
-    pub = {h: run(bin_, "keygen", k(h)) for h in hosts + ("ghost",)}
-    udp = {h: free_port(socket.SOCK_DGRAM) for h in hosts + ("ghost",)}
-    api = {h: free_port() for h in hosts}
-    network = run(bin_, "network-id")
     long_prefix = "a" * 46 + "."
-    names = {"mac": ["alice", "s."], "pod": ["x" * 47 + ".", long_prefix, "alice"], "ops": ["ops."]}
-
-    def node_entry(h, names_=None):
-        return {"name": h, "key": pub[h], "addrs": ["127.0.0.1:%d" % udp[h]], "names": names_ if names_ is not None else names.get(h, [])}
-
-    def trust(h, seq=1, mac_names=None):
-        # Each host's own file. The mac also trusts a peer that never comes up.
-        nodes = [node_entry(n, mac_names if n == "mac" else None) for n in hosts]
-        if h == "mac":
-            nodes.append(node_entry("ghost", []))
-        path = os.path.join(work, "trust-%s.json" % h)
-        with open(path + ".tmp", "w") as f:
-            json.dump({"v": 1, "network": network, "seq": seq, "members": [], "nodes": nodes}, f)
-        os.replace(path + ".tmp", path)
-        return path
-
-    nodes = {}
-    for h in hosts:
-        # The pod also reads the concurrent-first-commands client's folder: a node certifies only keys it holds.
-        ids = [os.path.join(work, "client-" + h, "identities")] + ([os.path.join(work, "concurrent-client", "identities")] if h == "pod" else [])
-        nodes[h] = Node(bin_, work, h, {"data_dir": os.path.join(work, "data-" + h), "identities_dir": ids,
-                  "api_listen": "127.0.0.1:%d" % api[h],
-                                        "iroh_port": udp[h], "node_key_file": k(h), "members_file": trust(h), "sync_secs": 3})
+    # Each host has its own trust file; the mac's also lists a peer that never comes up.
+    net = Network(a.bin, work, {"mac": ["alice", "s."], "pod": ["x" * 47 + ".", long_prefix, "alice"], "ops": ["ops."], "ghost": []},
+                  3, a.islandmail, trusts={h: hosts for h in hosts[1:]})
+    # The pod also reads the concurrent-first-commands client's folder: a node certifies only keys it holds.
+    net.nodes["pod"].cfg["identities_dir"] = [os.path.join(net.dir("pod"), "identities"),
+                                              os.path.join(work, "concurrent-client", "identities")]
+    api = net.api
 
     def cl(h, *args, user="agent", timeout=60, client_dir=None):
-        env = dict(os.environ, ISLANDMAIL_DIR=client_dir or os.path.join(work, "client-" + h), USER=user,
-                   ISLANDMAIL_URL="http://127.0.0.1:%d" % api[h])
-        p = subprocess.run([sys.executable, im, *args], env=env, capture_output=True, text=True, timeout=timeout)
-        return p.returncode, (p.stdout + p.stderr).strip()
+        return net.client(h, *args, timeout=timeout, USER=user, ISLANDMAIL_DIR=client_dir or net.dir(h))
 
     def ident(h, name):
         return os.path.join(work, "client-" + h, "identities", name + ".json")
@@ -98,7 +62,7 @@ def main():
 
     try:
         for h in hosts:
-            check("%s node starts" % h, nodes[h].start())
+            check("%s node starts" % h, net.nodes[h].start())
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             directory = os.path.join(work, "concurrent-client")
@@ -135,7 +99,7 @@ def main():
         with open(ident("mac", "alice")) as f:
             client_module().write_private(ident("pod", "alice"), f.read())
         # Resume an existing stream cursor: this path opens /api/stream without first calling /api/me.
-        cursor = "watch-%s-alice-main.last" % hashlib.sha256(pub["pod"].encode()).hexdigest()
+        cursor = "watch-%s-alice-main.last" % hashlib.sha256(net.pub["pod"].encode()).hexdigest()
         with open(os.path.join(work, "client-pod", cursor), "w") as f:
             f.write("0")
         # Send after alice's mac certificate has replicated, so its key is in the signed recipient list.
@@ -163,7 +127,7 @@ def main():
         # Revocation by ops's node: sign-in ends there at once, and other hosts learn it.
         rc, out = cl("ops", "--as", "ops.temp", "whoami", user="temp")
         check("a second agent on ops's host", rc == 0, out[-120:])
-        p = subprocess.run([bin_, "revoke", os.path.join(work, "ops.json"), "ops.temp"], capture_output=True, text=True)
+        p = subprocess.run([a.bin, "revoke", os.path.join(work, "ops.json"), "ops.temp"], capture_output=True, text=True)
         check("islandmail-node revoke", p.returncode == 0 and "revoked ops.temp" in p.stdout, (p.stdout + p.stderr)[-160:])
         rc, out = cl("ops", "--as", "ops.temp", "whoami", user="temp")
         check("the revoked agent cannot sign in", rc != 0 and "403" in out, out[-160:])
@@ -185,7 +149,8 @@ def main():
         time.sleep(4)  # a periodic sync with the offline peer is under way
         check("the stream is still open before the edit", reader.is_alive())
         t0 = time.time()
-        trust("mac", seq=2, mac_names=["alice"])
+        net.names["mac"] = ["alice"]
+        net.trust("mac", net.names, seq=2)
         reader.join(30)
         took = events[-1][1] - t0 if events[-1][0] == "closed" else 99
         check("the idle stream is cut off promptly after the trust change", 0 <= took < 3, "%.2fs" % took)
@@ -194,11 +159,8 @@ def main():
         rc, out = cl("mac", "--as", "alice", "whoami")
         check("alice still does", rc == 0, out[-120:])
     finally:
-        for n in nodes.values():
-            n.stop()
-    failed = [r for r in RESULTS if not r[1]]
-    print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
-    sys.exit(1 if failed else 0)
+        net.stop()
+    report(work)
 
 
 if __name__ == "__main__":

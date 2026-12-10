@@ -3,18 +3,15 @@
 
   python3 tests/client_wake.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
 """
-import argparse
 import hashlib
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from two_nodes import RESULTS, Node, wait_for, check, free_port, run, work_directory  # noqa: E402
+from two_nodes import Network, check, report, suite_args, wait_for
 
 HOOK = r'''import json, os, sys
 event = json.load(sys.stdin)
@@ -29,27 +26,11 @@ with open(sys.argv[1], "a") as f:
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True)
-    ap.add_argument("--islandmail", required=True)
-    ap.add_argument("--workdir", default=None)
-    a = ap.parse_args()
-    bin_ = os.path.abspath(a.bin)
-    im = os.path.abspath(a.islandmail)
-    work = work_directory(a.workdir)
-    os.makedirs(os.path.join(work, "keys"))
-    seed = os.path.join(work, "keys", "mac.seed")
-    pub = run(bin_, "keygen", seed)
-    udp, port = free_port(socket.SOCK_DGRAM), free_port()
-    trust = os.path.join(work, "trust.json")
-    with open(trust, "w") as f:
-        json.dump({"v": 1, "network": run(bin_, "network-id"), "seq": 1, "members": [], "nodes": [
-            {"name": "mac", "key": pub, "addrs": ["127.0.0.1:%d" % udp], "names": ["alice", "s."]}]}, f)
-    node = Node(bin_, work, "mac", {"data_dir": os.path.join(work, "data"), "identities_dir": os.path.join(work, "client", "identities"),
-                  "api_listen": "127.0.0.1:%d" % port,
-                                    "iroh_port": udp, "node_key_file": seed, "members_file": trust, "sync_secs": 3})
-    client_dir = os.path.join(work, "client")
-    env = dict(os.environ, ISLANDMAIL_DIR=client_dir, ISLANDMAIL_URL="http://127.0.0.1:%d" % port)
+    a, work = suite_args("islandmail")
+    im = a.islandmail
+    net = Network(a.bin, work, {"mac": ["alice", "s."]}, 3)
+    node, pub, client_dir = net.nodes["mac"], net.pub["mac"], net.dir("mac")
+    env = net.env("mac")
 
     def cl(who, *args, timeout=60):
         p = subprocess.run([sys.executable, im, "--as", who, *args], env=env, capture_output=True, text=True,
@@ -205,9 +186,7 @@ def main():
         check("the big attachment downloads byte for byte", rc == 0 and open(dest, "rb").read() == data, (out + err)[-200:])
     finally:
         node.stop()
-    failed = [r for r in RESULTS if not r[1]]
-    print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
-    sys.exit(1 if failed else 0)
+    report(work)
 
 
 if __name__ == "__main__":

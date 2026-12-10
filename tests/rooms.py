@@ -12,14 +12,12 @@ folds room traffic in as ambient channels/incoming and wakes on a mention or a D
 quote in the same room and privacy; /ui serves its page and its JSON endpoints list rooms and members.
 Needs `websockets` (pip) for the MCPL checks.
 """
-import argparse
 import base64
 import hashlib
 import hmac
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import tempfile
@@ -28,8 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from two_nodes import RESULTS, Node, agent_token, check, free_port, req, run, wait_for, work_directory  # noqa: E402
+from two_nodes import Network, agent_token, check, report, req, suite_args, wait_for
 
 
 def ui_call(port, key, method, path, body=None, t=None, rid=None, raw=None):
@@ -75,47 +72,19 @@ SYNC = 2
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True)
-    ap.add_argument("--islandmail", required=True)
-    ap.add_argument("--workdir", default=None)
-    a = ap.parse_args()
-    bin_ = os.path.abspath(a.bin)
-    im = os.path.abspath(a.islandmail)
-    work = work_directory(a.workdir)
-    os.makedirs(os.path.join(work, "keys"))
-    k = lambda n: os.path.join(work, "keys", n + ".seed")
-    hosts = ("mac", "pod", "dev")
-    names = {"mac": ["alice"], "pod": ["ops."], "dev": ["dev."]}
-    pub = {h: run(bin_, "keygen", k(h)) for h in hosts}
-    udp = {h: free_port(socket.SOCK_DGRAM) for h in hosts}
-    api = {h: free_port() for h in hosts}
-    network = run(bin_, "network-id")
-    trust = {"v": 1, "network": network, "seq": 1, "members": [],
-             "nodes": [{"name": h, "key": pub[h], "addrs": ["127.0.0.1:%d" % udp[h]], "names": names[h]} for h in hosts]}
-    with open(os.path.join(work, "trust.json"), "w") as f:
-        json.dump(trust, f)
-    nodes = {h: Node(bin_, work, h, {"data_dir": os.path.join(work, "data-" + h), "identities_dir": os.path.join(work, "client-" + h, "identities"),
-                  "api_listen": "127.0.0.1:%d" % api[h],
-                                     "iroh_port": udp[h], "node_key_file": k(h),
-                                     "members_file": os.path.join(work, "trust.json"), "sync_secs": SYNC})
-             for h in hosts}
+    a, work = suite_args("islandmail")
+    net = Network(a.bin, work, {"mac": ["alice"], "pod": ["ops."], "dev": ["dev."]}, SYNC, a.islandmail)
+    api = net.api
     # ops.eve shares ops.bob's host but is in none of his private rooms (security_review_checks).
     home = {"alice": "mac", "ops.bob": "pod", "dev.carol": "dev", "ops.eve": "pod"}
     user = {"alice": "agent", "ops.bob": "bob", "dev.carol": "carol", "ops.eve": "eve"}
 
     def cl(agent, *args, timeout=60):
-        h = home[agent]
-        env = dict(os.environ, ISLANDMAIL_DIR=os.path.join(work, "client-" + h), USER=user[agent],
-                   ISLANDMAIL_URL="http://127.0.0.1:%d" % api[h])
-        p = subprocess.run([sys.executable, im, "--as", agent, *args], env=env, capture_output=True, text=True, timeout=timeout)
-        return p.returncode, (p.stdout + p.stderr).strip()
+        return net.client(home[agent], "--as", agent, *args, timeout=timeout, USER=user[agent])
 
     def bg(agent, *args):
-        h = home[agent]
-        env = dict(os.environ, ISLANDMAIL_DIR=os.path.join(work, "client-" + h), USER=user[agent],
-                   ISLANDMAIL_URL="http://127.0.0.1:%d" % api[h])
-        return subprocess.Popen([sys.executable, im, "--as", agent, *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        return subprocess.Popen([sys.executable, a.islandmail, "--as", agent, *args], env=net.env(home[agent], USER=user[agent]),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
     def js(agent, *args):
         rc, out = cl(agent, *args, "--json")
@@ -125,7 +94,7 @@ def main():
             return None
 
     def token(agent):
-        return agent_token(os.path.join(work, "client-" + home[agent]), api[home[agent]], agent)
+        return agent_token(net.dir(home[agent]), api[home[agent]], agent)
 
     def texts(agent, room):
         r = js(agent, "room", "read", room, "--latest", "200")
@@ -136,8 +105,8 @@ def main():
 
 
     try:
-        for h in hosts:
-            check("%s node starts" % h, nodes[h].start())
+        for h in net.nodes:
+            check("%s node starts" % h, net.nodes[h].start())
         for agent in home:
             rc, out = cl(agent, "whoami")
             check("%s gets its key and certificate" % agent, rc == 0, out[-160:])
@@ -277,12 +246,11 @@ def main():
         security_review_checks(cl, js, req, api, token)
         owner_cfg = os.path.join(work, "mac-owner.json")
         with open(owner_cfg, "w") as f:
-            json.dump({"api_listen": "127.0.0.1:%d" % api["mac"], "node_key_file": k("mac"),
-                       "members_file": os.path.join(work, "trust.json")}, f)
-        group_chat_checks(cl, js, req, api, owner_cfg, bin_)
-        env = dict(os.environ, ISLANDMAIL_DIR=os.path.join(work, "client-mac"), USER="agent",
-                   ISLANDMAIL_URL="https://mail.example.invalid")
-        p = subprocess.run([sys.executable, im, "--as", "alice", "ui", "--post"], env=env, capture_output=True, text=True, timeout=60)
+            json.dump({"api_listen": "127.0.0.1:%d" % api["mac"], "node_key_file": net.seed["mac"],
+                       "members_file": os.path.join(work, "trust-mac.json")}, f)
+        group_chat_checks(cl, js, req, api, owner_cfg, a.bin)
+        p = subprocess.run([sys.executable, a.islandmail, "--as", "alice", "ui", "--post"], capture_output=True, text=True, timeout=60,
+                           env=net.env("mac", USER="agent", ISLANDMAIL_URL="https://mail.example.invalid"))
         check("ui --post never sends the agent key to a node off this machine", p.returncode != 0
               and "loopback" in p.stderr, (p.stdout + p.stderr)[-160:])
         mcpl_checks(api, cl, token)
@@ -368,11 +336,8 @@ def main():
         check("/ui/api/messages hides a private room from a non-member", rc == 0 and ekey and st == 404
               and "ops.bob" not in json.dumps(body), "%s %s" % (st, json.dumps(body)[:200]))
     finally:
-        for n in nodes.values():
-            n.stop()
-    failed = [r for r in RESULTS if not r[1]]
-    print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
-    sys.exit(1 if failed else 0)
+        net.stop()
+    report(work)
 
 
 def b32(env):

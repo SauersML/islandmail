@@ -5,51 +5,32 @@ One node on loopback, throwaway keys; no Claude Code needed.
 
   python3 tests/notify.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
 """
-import argparse
 import json
 import os
 import re
 import shlex
 import shutil
-import socket
 import subprocess
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from two_nodes import RESULTS, Node, wait_for, agent_token, check, free_port, run, work_directory  # noqa: E402
+from two_nodes import Network, agent_token, check, report, suite_args, wait_for
 
 # Claude Code runs hooks with Git Bash on Windows; a bare "bash" there is WSL's (System32 comes before PATH).
 BASH = shutil.which("bash") or "bash"
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True)
-    ap.add_argument("--islandmail", required=True)
-    ap.add_argument("--workdir", default=None)
-    a = ap.parse_args()
-    bin_ = os.path.abspath(a.bin)
-    im = os.path.abspath(a.islandmail)
-    work = work_directory(a.workdir)
-    os.makedirs(os.path.join(work, "keys"))
-    seed = os.path.join(work, "keys", "n.seed")
-    pub = run(bin_, "keygen", seed)
-    udp, port = free_port(socket.SOCK_DGRAM), free_port()
-    trust = os.path.join(work, "trust.json")
-    with open(trust, "w") as f:
-        json.dump({"v": 1, "network": run(bin_, "network-id"), "seq": 1, "members": [], "nodes": [
-            {"name": "n", "key": pub, "addrs": ["127.0.0.1:%d" % udp], "names": ["alice", "bob", "s."]}]}, f)
-    node = Node(bin_, work, "n", {"data_dir": os.path.join(work, "data"), "identities_dir": [os.path.join(work, "residents", "identities"),
-                                                                                         os.path.join(work, "client", "identities")],
-                  "api_listen": "127.0.0.1:%d" % port,
-                                  "iroh_port": udp, "node_key_file": seed, "members_file": trust, "sync_secs": 3})
-    client_dir = os.path.join(work, "client")
+    a, work = suite_args("islandmail")
+    im = a.islandmail
+    net = Network(a.bin, work, {"n": ["alice", "bob", "s."]}, 3)
+    node, port, client_dir = net.nodes["n"], net.api["n"], net.dir("n")
+    node.cfg["identities_dir"] = [os.path.join(work, "residents", "identities"), os.path.join(client_dir, "identities")]
     claude = os.path.join(work, "claude-home")
     project = os.path.join(work, "project")
     os.makedirs(claude)
     os.makedirs(project)
-    env = dict(os.environ, ISLANDMAIL_DIR=client_dir, ISLANDMAIL_URL="http://127.0.0.1:%d" % port, CLAUDE_CONFIG_DIR=claude)
+    env = net.env("n", CLAUDE_CONFIG_DIR=claude)
     for k in ("CLAUDECODE",):
         env.pop(k, None)
     user_settings = os.path.join(claude, "settings.json")
@@ -344,9 +325,7 @@ def main():
         check("the hook command is one shell line ending in --as alice notify hook", shlex.split(cmd)[-4:] == ["--as", "alice", "notify", "hook"], cmd)
     finally:
         node.stop()
-    failed = [r for r in RESULTS if not r[1]]
-    print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
-    sys.exit(1 if failed else 0)
+    report(work)
 
 
 if __name__ == "__main__":

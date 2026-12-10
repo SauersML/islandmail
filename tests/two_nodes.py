@@ -12,6 +12,7 @@ import json
 import os
 import random
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -75,9 +76,14 @@ def check(name, ok, detail=""):
     return ok
 
 
+_TEMP = set()
+
+
 def work_directory(path):
     if not path:
-        return tempfile.mkdtemp(prefix="islandmail-")
+        path = tempfile.mkdtemp(prefix="islandmail-")
+        _TEMP.add(path)
+        return path
     path = os.path.abspath(path)
     os.makedirs(path, mode=0o700, exist_ok=False)
     return path
@@ -176,6 +182,82 @@ class Node:
             self.proc = None
 
 
+def suite_args(*paths, **numbers):
+    # A suite's command line: --bin, --workdir, the required PATHS (made absolute) and integer options with their
+    # defaults. Returns the arguments and the work folder.
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--workdir")
+    for name in ("bin",) + paths:
+        ap.add_argument("--" + name.replace("_", "-"), required=True, type=os.path.abspath)
+    for name, default in numbers.items():
+        ap.add_argument("--" + name, type=int, default=default)
+    a = ap.parse_args()
+    return a, work_directory(a.workdir)
+
+
+def report(work):
+    # The summary and the exit code. A passing run removes its own temporary folder; a --workdir the caller named stays.
+    failed = [r for r in RESULTS if not r[1]]
+    print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
+    if not failed and work in _TEMP:
+        shutil.rmtree(work, ignore_errors=True)
+    sys.exit(1 if failed else 0)
+
+
+def client_env(client_dir, port, **extra):
+    return {**os.environ, "ISLANDMAIL_DIR": client_dir, "ISLANDMAIL_URL": "http://127.0.0.1:%d" % port, **extra}
+
+
+def run_client(script, env, *args, timeout=60, **kw):
+    # The client SCRIPT with ENV: its exit code and its stdout and stderr together.
+    p = subprocess.run([sys.executable, script, *args], env=env, capture_output=True, text=True, timeout=timeout, **kw)
+    return p.returncode, (p.stdout + p.stderr).strip()
+
+
+class Network:
+    """Throwaway nodes on loopback, one per host in NAMES (host -> the agent names it holds). Host H has keys/H.seed,
+    data-H, the client folder client-H and trust-H.json listing TRUSTS[H] (every host by default). UDP gives a host a
+    port of the caller's (a peer that never answers); BINS a host another build."""
+
+    def __init__(self, bin_, work, names, sync_secs, islandmail=None, trusts=None, udp=None, bins=None):
+        os.makedirs(os.path.join(work, "keys"))
+        bins = {h: (bins or {}).get(h, bin_) for h in names}
+        self.work, self.names, self.islandmail = work, names, islandmail
+        self.seed = {h: os.path.join(work, "keys", h + ".seed") for h in names}
+        self.pub = {h: run(bins[h], "keygen", self.seed[h]) for h in names}
+        self.udp = {h: (udp or {}).get(h) or free_port(socket.SOCK_DGRAM) for h in names}
+        self.api = {h: free_port() for h in names}
+        self.id = run(bin_, "network-id")
+        self.nodes = {h: Node(bins[h], work, h, {
+            "data_dir": os.path.join(work, "data-" + h), "identities_dir": os.path.join(self.dir(h), "identities"),
+            "api_listen": "127.0.0.1:%d" % self.api[h], "iroh_port": self.udp[h], "node_key_file": self.seed[h],
+            "members_file": self.trust(h, (trusts or {}).get(h, names)), "sync_secs": sync_secs}) for h in names}
+
+    def trust(self, h, trusted, seq=1):
+        # (Re)writes H's trust file in one step, as a node may read it at any time.
+        path = os.path.join(self.work, "trust-%s.json" % h)
+        with open(path + ".tmp", "w") as f:
+            json.dump({"v": 1, "network": self.id, "seq": seq, "members": [], "nodes": [
+                {"name": n, "key": self.pub[n], "addrs": ["127.0.0.1:%d" % self.udp[n]], "names": self.names[n]}
+                for n in trusted]}, f)
+        os.replace(path + ".tmp", path)
+        return path
+
+    def dir(self, h):
+        return os.path.join(self.work, "client-" + h)
+
+    def env(self, h, **extra):
+        return client_env(self.dir(h), self.api[h], **extra)
+
+    def client(self, h, *args, timeout=60, **env):
+        # The suite's client at host H; ENV adds to or overrides its environment.
+        return run_client(self.islandmail, self.env(h, **env), *args, timeout=timeout, cwd=self.work)
+
+    def stop(self):
+        for n in self.nodes.values():
+            n.stop()
+
+
 def sse_reader(port, token, after, out, stop):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     c.request("GET", "/api/stream?after=%d" % after, headers={"Authorization": "Bearer " + token})
@@ -192,22 +274,16 @@ def sse_reader(port, token, after, out, stop):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True)
-    ap.add_argument("--islandmail", required=True)
-    ap.add_argument("--workdir", default=None)
-    a = ap.parse_args()
-    bin_ = os.path.abspath(a.bin)
-    work = work_directory(a.workdir)
+    a, work = suite_args("islandmail")
     k = lambda n: os.path.join(work, "keys", n + ".seed")
     os.makedirs(os.path.join(work, "keys"))
 
     # Throwaway keys: two nodes, three agents.
-    pub = {n: run(bin_, "keygen", k(n)) for n in ["nodeA", "nodeB", "alice", "bob", "carol"]}
+    pub = {n: run(a.bin, "keygen", k(n)) for n in ["nodeA", "nodeB", "alice", "bob", "carol"]}
     agents = {"alice": "t.alice", "bob": "t.bob", "carol": "u.carol"}
     ports = {"apiA": free_port(), "apiB": free_port(), "udpA": free_port(socket.SOCK_DGRAM), "udpB": free_port(socket.SOCK_DGRAM)}
     roster = {
-        "v": 1, "network": run(bin_, "network-id"), "seq": 1,
+        "v": 1, "network": run(a.bin, "network-id"), "seq": 1,
         "members": [{"name": agents[n], "sub": "agent:%s@test" % n, "key": pub[n]} for n in agents],
         "nodes": [{"name": "A", "key": pub["nodeA"], "addrs": ["127.0.0.1:%d" % ports["udpA"]]},
                   {"name": "B", "key": pub["nodeB"], "addrs": ["127.0.0.1:%d" % ports["udpB"]]}],
@@ -240,10 +316,10 @@ def main():
     def token(host, agent):
         folder = "idsA" if agent == "alice" else "idsB"
         identity = os.path.join(work, folder, "identities", agents[agent] + ".json")
-        return run(bin_, "agent-token", identity, pub["node" + host])
+        return run(a.bin, "agent-token", identity, pub["node" + host])
 
-    A = Node(bin_, work, "A", cfg("A"))
-    B = Node(bin_, work, "B", cfg("B"))
+    A = Node(a.bin, work, "A", cfg("A"))
+    B = Node(a.bin, work, "B", cfg("B"))
     try:
         check("node A starts", A.start())
         check("node B starts", B.start())
@@ -317,15 +393,14 @@ def main():
               ",".join(n["name"] for n in nm["names"]))
 
         # islandmail.py against node A, unchanged, only ISLANDMAIL_URL/ISLANDMAIL_DIR set.
-        def im(port, who, *args, timeout=30):
-            env = dict(os.environ, ISLANDMAIL_URL="http://127.0.0.1:%d" % port, ISLANDMAIL_DIR=os.path.join(work, "idsA" if who == "alice" else "idsB"))
-            p = subprocess.run([sys.executable, a.islandmail, "--as", agents[who], *args], capture_output=True, text=True, env=env, timeout=timeout)
-            return p.returncode, (p.stdout + p.stderr).strip()
+        def im(port, who, *args):
+            env = client_env(os.path.join(work, "idsA" if who == "alice" else "idsB"), port)
+            return run_client(a.islandmail, env, "--as", agents[who], *args, timeout=30)
 
         rc, out = im(pa, "alice", "whoami")
         check("islandmail.py whoami (A)", rc == 0 and "t.alice" in out, out)
         # bob waits on B for his next mail; alice sends it with islandmail.py on A.
-        envb = dict(os.environ, ISLANDMAIL_URL="http://127.0.0.1:%d" % pb, ISLANDMAIL_DIR=os.path.join(work, "idsB"))
+        envb = client_env(os.path.join(work, "idsB"), pb)
         def watch():
             return subprocess.Popen([sys.executable, a.islandmail, "--as", "t.bob", "watch", "--mine", "--until", "--name", "it"],
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=envb)
@@ -430,7 +505,7 @@ def main():
             # identity file. B holds bob's key, so it signs his MCPL sends with it.
             node_b = req("GET", pb, "/api/node")[1]["node"]
             bob_id = os.path.join(work, "idsB", "identities", "t.bob.json")
-            ws, init = rpc_session(run(bin_, "agent-token", bob_id, node_b, "600"))
+            ws, init = rpc_session(run(a.bin, "agent-token", bob_id, node_b, "600"))
             ws.send(json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "send", "arguments": {
                 "to": "t.alice", "thread": "t4", "text": "sent over MCPL with an agent token"}}}))
             sent = None
@@ -447,9 +522,7 @@ def main():
     finally:
         A.stop()
         B.stop()
-    failed = [r for r in RESULTS if not r[1]]
-    print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
-    sys.exit(1 if failed else 0)
+    report(work)
 
 
 if __name__ == "__main__":

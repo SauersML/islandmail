@@ -9,7 +9,6 @@ node (holding alice's key, as for an agent on MCPL) adds them to the room itself
 
   python3 tests/invite.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
 """
-import argparse
 import json
 import os
 import signal
@@ -18,8 +17,7 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from two_nodes import RESULTS, Node, check, client_module, free_port, run, wait_for, work_directory  # noqa: E402
+from two_nodes import Node, check, client_module, free_port, report, run, suite_args, wait_for
 
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
@@ -67,28 +65,23 @@ def forge(invite, seed, name=None, nonce=None):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True)
-    ap.add_argument("--islandmail", required=True)
-    ap.add_argument("--workdir", default=None)
-    a = ap.parse_args()
-    bin_, im = os.path.abspath(a.bin), os.path.abspath(a.islandmail)
-    work = work_directory(a.workdir)
+    a, work = suite_args("islandmail")
+    im = a.islandmail
 
     # Host A: a node set up the usual way (key, trust file, config), names "alice".
     adir = os.path.join(work, "a")
     os.makedirs(adir)
-    a_key = run(bin_, "keygen", os.path.join(adir, "node.seed"))
+    a_key = run(a.bin, "keygen", os.path.join(adir, "node.seed"))
     with open(os.path.join(adir, "node.seed")) as f:
         a_seed = bytes.fromhex(f.read().strip())
     a_udp, a_api = free_port(socket.SOCK_DGRAM), free_port()
-    network = run(bin_, "network-id")
+    network = run(a.bin, "network-id")
     a_trust = os.path.join(adir, "members.json")
     with open(a_trust, "w") as f:
         # The network's own relay (nothing listens there; the hosts reach each other directly on loopback).
         json.dump({"v": 1, "network": network, "seq": 1, "members": [], "relays": [RELAY],
                    "nodes": [{"name": "a", "key": a_key, "addrs": ["127.0.0.1:%d" % a_udp], "names": ["alice"]}]}, f)
-    node_a = Node(bin_, adir, "config", {"data_dir": "data", "api_listen": "127.0.0.1:%d" % a_api, "iroh_port": a_udp,
+    node_a = Node(a.bin, adir, "config", {"data_dir": "data", "api_listen": "127.0.0.1:%d" % a_api, "iroh_port": a_udp,
                                          "node_key_file": "node.seed", "members_file": "members.json", "sync_secs": 3,
                                          "identities_dir": os.path.join(work, "a", "client", "identities")})
     a_cfg = os.path.join(adir, "config.json")
@@ -114,7 +107,7 @@ def main():
 
     def join(host, invite, wait=60, *extra):
         cfg, udp, api = fresh[host]
-        return cl(host, "join", invite, "--config", cfg, "--bin", bin_, "--api", "127.0.0.1:%d" % api,
+        return cl(host, "join", invite, "--config", cfg, "--bin", a.bin, "--api", "127.0.0.1:%d" % api,
                   "--listen", "127.0.0.1:%d" % udp, "--wait", str(wait), *extra)
 
     def trust_of(host):
@@ -157,7 +150,7 @@ def main():
         rc, inv, err = cl("a", "invite", "--name", "bob", "--room", "plan", "--config", a_cfg)
         check("alice invites bob into alice/plan", rc == 0 and inv.startswith("im1"), err[-200:])
         check("the invite is one short line", "\n" not in inv and len(inv) <= 260 + RELAY_CHARS, "%d chars: %s" % (len(inv), inv))
-        some_key = run(bin_, "keygen", os.path.join(work, "some.seed"))
+        some_key = run(a.bin, "keygen", os.path.join(work, "some.seed"))
         rc, kbob, err = cl("a", "invite", "--name", "bob", "--key", some_key, "--room", "plan", "--config", a_cfg)
         check("bound to a node key it is a few characters longer", rc == 0 and len(kbob) <= len(inv) + 8,
               "%d chars" % len(kbob))
@@ -305,10 +298,10 @@ def main():
 
         # Key-bound, two names, and the room add made by A's node.
         d_cfg = fresh["d"][0]
-        rc, d_key, err = cl("d", "nodekey", "--config", d_cfg, "--bin", bin_)
+        rc, d_key, err = cl("d", "nodekey", "--config", d_cfg, "--bin", a.bin)
         check("a fresh host prints its node key before it has a node", rc == 0 and d_key.startswith("ed25519:")
               and not os.path.exists(d_cfg), (d_key + err)[-200:])
-        rc, again, err = cl("d", "nodekey", "--config", d_cfg, "--bin", bin_)
+        rc, again, err = cl("d", "nodekey", "--config", d_cfg, "--bin", a.bin)
         check("and the same key next time", again == d_key, again)
         rc, kinv, err = cl("a", "invite", "--name", "dora,dmitri", "--key", d_key, "--room", "plan", "--config", a_cfg)
         check("alice invites dora and dmitri into alice/plan for D's node key only", rc == 0 and kinv.startswith("im1")
@@ -352,9 +345,7 @@ def main():
                     os.kill(pid(h), signal.SIGTERM)
                 except OSError:
                     pass
-    failed = [r for r in RESULTS if not r[1]]
-    print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
-    sys.exit(1 if failed else 0)
+    report(work)
 
 
 if __name__ == "__main__":
