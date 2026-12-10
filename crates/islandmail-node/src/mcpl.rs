@@ -163,27 +163,16 @@ struct Conn {
     open: std::collections::HashSet<String>,
     registering: Option<String>,
     registered: bool,
+    /// Refresh the channels and the backlog once the replies already queued are sent (`featureSets/update`): the
+    /// room scan never holds up the reply the host waits for.
+    refresh: bool,
 }
 
 async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: oneshot::Receiver<()>) {
     let (mut sink, mut stream) = socket.split();
     let mut events = node.events.subscribe();
     let mut trust = node.trust.subscribe();
-    let mut c = Conn {
-        node,
-        who,
-        out: Vec::new(),
-        mcpl: false,
-        version: None,
-        grant: None,
-        ready: false,
-        pending: None,
-        closed: false,
-        channels: Default::default(),
-        open: Default::default(),
-        registering: None,
-        registered: false,
-    };
+    let mut c = Conn::new(node, who);
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     while !c.closed {
         tokio::select! {
@@ -213,18 +202,53 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
                 }
             },
         }
-        for frame in c.out.drain(..) {
-            if !matches!(frame, Message::Close(_)) && !c.node.active(&c.who) {
-                return;
+        loop {
+            for frame in c.out.drain(..) {
+                if !matches!(frame, Message::Close(_)) && !c.node.active(&c.who) {
+                    return;
+                }
+                if !matches!(tokio::time::timeout(Duration::from_secs(15), sink.send(frame)).await, Ok(Ok(()))) {
+                    return;
+                }
             }
-            if !matches!(tokio::time::timeout(Duration::from_secs(15), sink.send(frame)).await, Ok(Ok(()))) {
-                return;
+            if !std::mem::take(&mut c.refresh) {
+                break;
             }
+            c.after_grant();
         }
     }
 }
 
 impl Conn {
+    fn new(node: Arc<Node>, who: Caller) -> Conn {
+        Conn {
+            node,
+            who,
+            out: Vec::new(),
+            mcpl: false,
+            version: None,
+            grant: None,
+            ready: false,
+            pending: None,
+            closed: false,
+            channels: Default::default(),
+            open: Default::default(),
+            registering: None,
+            registered: false,
+            refresh: false,
+        }
+    }
+
+    /// What a new grant starts: the backlog it allows pushed, the rooms registered as channels.
+    fn after_grant(&mut self) {
+        if self.ready && self.push_allowed() {
+            self.flush_backlog();
+        }
+        if self.ready {
+            self.sync_channels();
+        }
+    }
+
     fn send(&mut self, v: Value) {
         self.out.push(Message::Text(v.to_string().into()));
     }
@@ -365,12 +389,7 @@ impl Conn {
                 }
                 tracing::info!("mcpl {}: featureSets/update grant {:?} -> {}", self.who.name, self.grant, r["mode"]);
                 reply(self, r);
-                if self.ready && self.push_allowed() {
-                    self.flush_backlog();
-                }
-                if self.ready {
-                    self.sync_channels();
-                }
+                self.refresh = true;
             }
             "channels/list" => {
                 let list: Vec<Value> = self.channels.values().cloned().collect();
@@ -824,6 +843,25 @@ pub fn readers_text(r: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host waits 15 s for its featureSets/update reply. The reply goes out before the room scan the new grant
+    /// starts (a slow store held it back past that), and the scan follows it.
+    #[test]
+    fn the_grant_reply_goes_out_before_the_room_scan() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let mut c = Conn::new(Arc::new(node), who);
+        c.mcpl = true;
+        c.ready = true;
+        c.frame(&json!({ "jsonrpc": "2.0", "id": 2, "method": "featureSets/update",
+                         "params": { "effectiveCapabilities": ["tools", "pushEvents", "channels"] } }).to_string());
+        let sent: Vec<Value> = c.out.drain(..).map(|m| match m { Message::Text(t) => serde_json::from_str(&t).unwrap(), _ => json!(null) }).collect();
+        assert_eq!(sent.len(), 1, "only the reply is queued: {sent:?}");
+        assert_eq!(sent[0]["id"], 2);
+        assert!(c.refresh && c.registering.is_none(), "no room scan yet");
+        c.after_grant();
+        assert!(c.registering.is_some(), "the channels are registered after the reply");
+    }
 
     #[test]
     fn socket_limits_count_only_live_receivers() {
