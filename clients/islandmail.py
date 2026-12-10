@@ -2913,7 +2913,7 @@ def cmd_identity_recover(a):
     if not a.as_ or os.path.exists(ident_path(a.as_)):
         ident = load_identity(a.as_, create=False)
     else:  # both keys lost with the host: a new identity file for the name, holding the recovery's key
-        ident = {"name": safe_name(a.as_), "sub": "agent:" + a.as_}
+        ident = {"name": safe_name(a.as_), "sub": "agent:" + a.as_, "networks": [network_of()]}
     state = kel_state(ident["name"])
     if state is None:
         raise Fail("%s has no key event log here: nothing to recover" % ident["name"])
@@ -2951,11 +2951,7 @@ def cmd_identity_vouch(a):
     shown = kel_tool(a, {"op": "show", "object": event})
     if shown.get("type") != "recovery":
         raise Fail("that is not a recovery event")
-    _, seed, key = node_seed(a.config)
-    ts = canon_ts()
-    statement = "islandmail-operator|v1|vouch|%s|%s|%s" % (key, ts, shown["digest"])
-    out = http("POST", MAIL + "/api/kel/vouches", {"event": event, "ts": ts,
-                                                   "sig": b64u(ed25519_sign(seed, statement.encode()))})
+    out = owner_step("vouch", a.config, shown["digest"], {"event": event}, path="kel/vouches")
     print("vouched for %s's recovery to %s; it takes effect at %s once enough witnesses vouch"
           % (out["name"], shown["key"], out["eff"]))
 
