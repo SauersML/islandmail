@@ -113,7 +113,7 @@ jobs:
           if [ -d "$RUNNER_TEMP/mail-test/Scripts" ]; then py="$RUNNER_TEMP/mail-test/Scripts/python"; else py="$RUNNER_TEMP/mail-test/bin/python"; fi
           "$py" -m pip install -r clients/requirements.txt 'websockets>=12,<17'
           mkdir -p "$RUNNER_TEMP/mail-tests"
-          TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs 4 --bin "$NODE_DIR/islandmail-node$EXE"
+          TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs 16 --bin "$NODE_DIR/islandmail-node$EXE"
       # A failed suite keeps its folder: its nodes' logs say why (a node that stopped, a dial that hung), which the
       # suite's own output does not.
       - name: Node logs of failed suites

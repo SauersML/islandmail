@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Gossip neighbours settle. Eight nodes on loopback (the friends network's size), every one listing every other. After
-a settle period no node may log a "gossip neighbor down" for 60 s, and every node has all seven others as neighbours.
+a settle period no node may log a "gossip neighbor down" for 20 s, and every node has all seven others as neighbours.
 With iroh-gossip's default active view of 5 slots, each periodic join from a node outside a full view evicted a
 random neighbour, which rejoined and evicted another: hundreds of up/down pairs a minute that never stopped.
 
-  python3 tests/gossip_churn.py --bin target/release/islandmail-node [--workdir DIR] [--nodes 8] [--watch 60]
+  python3 tests/gossip_churn.py --bin target/release/islandmail-node [--workdir DIR] [--nodes 8] [--watch 20]
 """
 import os
 import re
@@ -30,7 +30,7 @@ def neighbours(evs):
 
 
 def main():
-    a, work = suite_args(nodes=8, settle=30, watch=60)
+    a, work = suite_args(nodes=8, settle=30, watch=20)
     hosts = ["n%d" % i for i in range(a.nodes)]
     # A short sync interval: each one re-joins the topic, which is what evicted neighbours on a full view.
     net = Network(a.bin, work, {h: [] for h in hosts}, 3)

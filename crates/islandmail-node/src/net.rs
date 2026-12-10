@@ -1150,6 +1150,15 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The largest attachment the API takes (MAX_FILE) fits one sync answer: sealed, in base64, inside the JSON.
+    #[test]
+    fn a_largest_attachment_fits_one_sync_answer() {
+        let n = islandmail_core::crypto::blob_len(crate::node::MAX_FILE);
+        let resp = Resp { blob: Some(islandmail_core::b64u(&vec![0xa5u8; n])), ..Default::default() };
+        let bytes = serde_json::to_vec(&resp).unwrap();
+        assert!(bytes.len() <= MAX_RESP, "{} > {MAX_RESP}", bytes.len());
+    }
     use crate::node::{Node, Opts};
     use crate::store::Store;
     use islandmail_core::envelope::Draft;
