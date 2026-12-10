@@ -1414,9 +1414,9 @@ impl Node {
         if self.store.has_anchor(&a.day, &a.node, Some(&a.hash))? {
             return Ok(false);
         }
+        anyhow::ensure!(self.members.read().unwrap().is_node(&parse_key(&a.node)?), "anchor from a node that is not trusted");
         let network = self.members.read().unwrap().network.clone();
-        let (node, _) = a.verify(&network, now_ms)?;
-        anyhow::ensure!(self.members.read().unwrap().is_node(&node), "anchor from a node that is not trusted");
+        a.verify(&network, now_ms)?;
         let before = self.fixed_day(&a.day)?;
         if !self.store.put_anchor(a)? {
             return Ok(false);
@@ -3543,6 +3543,8 @@ pub(crate) mod tests {
             let outsider = Anchor::sign(&KeyPair::generate(SUITE_HYBRID).unwrap(), &net, &day, &real.hash, &real.ts);
             assert!(pod.take_anchor(&outsider, now).is_err(), "not a trust file node");
             assert!(pod.take_anchor(&real, now).unwrap());
+            let copy = Anchor { sig: real.sig.chars().rev().collect(), ..real.clone() };
+            assert!(!pod.take_anchor(&copy, now).unwrap(), "a copy of a held anchor is skipped before any verification");
             let other_key = KeyPair::generate(SUITE_HYBRID).unwrap().spec().to_text();
             assert!(pod.store.put_anchor(&Anchor { spec: other_key, hash: format!("0:{}", "1".repeat(64)), ..real }).is_err());
         }
@@ -3679,7 +3681,7 @@ pub(crate) mod tests {
         envelope_dated(writer, agent, name, text, cert, now_ts())
     }
 
-    fn envelope_dated(writer: &Node, agent: &Seed, name: &str, text: &str, cert: Option<Cert>, ts: String) -> Envelope {
+    pub(crate) fn envelope_dated(writer: &Node, agent: &Seed, name: &str, text: &str, cert: Option<Cert>, ts: String) -> Envelope {
         let list = writer.members.read().unwrap().clone();
         let salt = islandmail_core::random_bytes::<16>();
         let digest = islandmail_core::envelope::post_digest_meta(&salt, text, &[], "").unwrap();
