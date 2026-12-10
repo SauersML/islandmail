@@ -237,7 +237,7 @@ async fn me(State(s): State<AppState>, Viewer(who): Viewer, parts: axum::http::E
 }
 
 /// POST /ui/api/messages {room, text, reply_to?}: post in a room as the key's agent.
-async fn post(State(s): State<AppState>, Poster(who): Poster, body: axum::body::Bytes) -> Result<Response, ApiError> {
+async fn post(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     let room = v["room"].as_str().ok_or_else(|| ApiError::new(400, "room is required"))?.to_string();
     let text = v["text"].as_str().unwrap_or("").to_string();
@@ -257,7 +257,7 @@ async fn post(State(s): State<AppState>, Poster(who): Poster, body: axum::body::
 }
 
 /// POST /ui/api/rooms/new {name, members: [..], topic?}: a private room NAME of the key's agent with those members.
-async fn new_room(State(s): State<AppState>, Poster(who): Poster, body: axum::body::Bytes) -> Result<Response, ApiError> {
+async fn new_room(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     let name = v["name"].as_str().unwrap_or("").to_string();
     let members: Vec<String> = match &v["members"] {
@@ -271,7 +271,7 @@ async fn new_room(State(s): State<AppState>, Poster(who): Poster, body: axum::bo
 }
 
 /// POST /ui/api/read {room, seq}: the viewer has seen the room up to `seq` (clears its unread count).
-async fn mark_read(State(s): State<AppState>, Viewer(who): Viewer, body: axum::body::Bytes) -> Result<Response, ApiError> {
+async fn mark_read(State(s): State<AppState>, Viewer(who): Viewer, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     let room = v["room"].as_str().ok_or_else(|| ApiError::new(400, "room is required"))?;
     let seq = v["seq"].as_i64().filter(|&i| i >= 0).ok_or_else(|| ApiError::new(400, "seq is required"))?;
