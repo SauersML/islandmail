@@ -1168,8 +1168,18 @@ impl Node {
                 Ok(json!({ "room": room, "unknown": unknown }))
             }
             "add" => Ok(json!({ "note": self.room_add(who, room, &members)? })),
-            "remove" => self.room_send(who, room, json!({ "text": format!("removed {at}") }), Some(&Event::Remove { members }))
-                .map(|_| json!({})),
+            "remove" => {
+                // Authority before keys: who may remove others follows from the room's id (its creator), so a
+                // non-creator is refused as such even on a host that has not received the room's keys yet. Only a
+                // room known here to be open lets any member remove (as `room::check` does).
+                let creator = islandmail_core::room::creator_of(room).is_some_and(|c| islandmail_core::addr::same(c, &who.name));
+                let open = self.room_state(room).ok().flatten().is_some_and(|s| s.created && !s.private());
+                if !creator && !open && members.iter().any(|m| !islandmail_core::addr::same(m, &who.name)) {
+                    return Err(ApiError::new(403, "only the creator removes others; use leave"));
+                }
+                self.room_send(who, room, json!({ "text": format!("removed {at}") }), Some(&Event::Remove { members }))
+                    .map(|_| json!({}))
+            }
             "leave" => self.room_send(who, room, json!({ "text": "left the room" }), Some(&Event::Leave {})).map(|_| json!({})),
             "vouch" => {
                 if !islandmail_core::room::creator_of(room).is_some_and(|c| islandmail_core::addr::same(c, &who.name)) {
@@ -2764,6 +2774,20 @@ pub(crate) mod tests {
             writer,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_non_creator_is_refused_removing_others_before_the_rooms_keys_arrive() {
+        let (node, alice, writer, list, _rx) = setup();
+        // a.alice is listed in dana/x by an add readable here; the room's create (its keys) has not arrived.
+        let meta = r#"{"event":{"members":["a.alice"],"op":"add"},"room":"dana/x"}"#;
+        node.ingest(envelope_in(&writer, &list, &alice, "added @a.alice", now_ts(), meta, ("room:dana/x", "dana/x"))).unwrap();
+        let who = node.verify(&agent_token(&alice, &node.seed.public())).unwrap();
+        let e = node.room_op(&who, &json!({ "op": "remove", "room": "dana/x", "members": ["dana"] })).unwrap_err();
+        assert_eq!((e.status, e.message.as_str()), (403, "only the creator removes others; use leave"));
+        // Removing only herself is a leave: that one still waits for the keys, and says so.
+        let e = node.room_op(&who, &json!({ "op": "remove", "room": "dana/x", "members": ["a.alice"] })).unwrap_err();
+        assert!(e.message.contains("hasn't received the room's keys yet"), "{}", e.message);
     }
 
     #[test]

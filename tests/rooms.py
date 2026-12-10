@@ -168,8 +168,13 @@ def main():
         got, t = wait_for(lambda: {"secret one", "secret two"} <= set(texts("dev.carol", "alice/plan")), timeout=25)
         check("the joiner reads the earlier history through the grant", got, "%.1fs" % t)
         # Membership notices: out of read by default (--all shows them), one summary line in room read.
+        # bob posted the add at his host (pod): wait until it is here at alice's (mac) before reading.
+        def with_add():
+            every = js("alice", "read", "--thread", "alice/plan", "--all") or []
+            return every if any(m.get("kind") == "event" and "dev.carol" in m["text"] for m in every) else None
+        every, _ = wait_for(with_add, timeout=30)
+        every = every or []
         plain = js("alice", "read", "--thread", "alice/plan") or []
-        every = js("alice", "read", "--thread", "alice/plan", "--all") or []
         check("read hides membership notices; read --all shows them", plain and not any(m.get("kind") == "event" for m in plain)
               and any(m.get("kind") == "event" and "dev.carol" in m["text"] for m in every), json.dumps(every)[-300:])
         rc, out = cl("alice", "room", "read", "alice/plan")
