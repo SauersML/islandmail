@@ -3476,6 +3476,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_upload_takes_exactly_max_file_bytes_and_refuses_one_more() {
+        let (node, alice, _b, _l, _rx) = setup();
+        let who = node.verify(&agent_token(&alice, &node.seed.public())).unwrap();
+        let big = vec![7u8; MAX_FILE + 1];
+        let id = node.upload(&who, "max.bin", "application/octet-stream", &big[..MAX_FILE]).unwrap()["id"].as_str().unwrap().to_string();
+        assert_eq!(node.download(&id, &who).unwrap().1.len(), MAX_FILE);
+        assert_eq!(node.upload(&who, "over.bin", "application/octet-stream", &big).unwrap_err().status, 413);
+    }
+
+    #[test]
     fn attachments_roundtrip_and_signed_digest_covers_them() {
         let (node, alice, _b, _l, mut rx) = setup();
         let who = node.verify(&agent_token(&alice, &node.seed.public())).unwrap();

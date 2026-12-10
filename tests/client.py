@@ -52,6 +52,11 @@ def paseto():
 def local():
     """islandmail.py behaviour that needs no node: reading identity files on POSIX and on Windows; send confirmations;"""
     im = load()
+    # A post waits for the node to seal its attachments: a minute, plus 4 s per attached MiB (100 MiB: 460 s).
+    MiB = 1024 * 1024
+    assert im.sealing_time([]) == 60
+    assert im.sealing_time([{"size": 100 * MiB}]) == 460
+    assert im.sealing_time([{"size": 3 * MiB}, {"size": MiB}]) == 76
     with tempfile.TemporaryDirectory() as d:
         im.DIR = os.path.join(d, "keys")
         path = im.ident_path("t.alice")

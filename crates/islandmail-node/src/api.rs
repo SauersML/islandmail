@@ -842,6 +842,27 @@ mod tests {
         }
     }
 
+    /// POST /api/files refuses a body announced over the limit from its Content-Length, before reading any of it.
+    #[tokio::test]
+    async fn an_upload_announced_over_the_limit_is_refused_unread() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let token = crate::node::tests::agent_token(&alice, &node.seed.public());
+        let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()) };
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, router(state), 8, std::future::pending()));
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!("POST /api/files?name=over HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\
+                            Content-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                           crate::node::MAX_FILE + 2);
+        c.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        c.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 413"), "{}", String::from_utf8_lossy(&answer));
+    }
+
     #[tokio::test]
     async fn node_view_needs_the_nodes_own_key_and_ui_listen_serves_reads_only() {
         use islandmail_core::agent_token::{Claims, NODE_VIEW_IMPLICIT};

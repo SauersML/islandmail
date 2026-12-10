@@ -273,7 +273,6 @@ def main():
         rc, reply, err = join("c", erin, wait=3)
         check("an unreachable inviter: join falls back to a reply line", rc == 0 and reply.startswith("imr1")
               and len(reply) <= 260 and "could not be reached" in err, (reply + err)[-300:])
-        check("A's node is down meanwhile", True)
         check("node A restarts", node_a.start())
         rc, out, err = cl("a", "accept", flip(reply, "imr1", NAME_AT), "--config", a_cfg)
         check("accept refuses a tampered reply", rc != 0 and "signature" in err, err[-200:])

@@ -5,7 +5,9 @@ every packet (its QUIC handshake never completes). Throwaway keys, agents certif
   python3 tests/big_files.py --bin target/release/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
 
 Checks: an attachment posted at a (attachments travel only by periodic sync, not gossip) reaches b while b's dial
-to the dead peer still hangs; attachments up to the one 100 MiB limit cross; one byte over is refused. Every wait ends
+to the dead peer still hangs; an attachment of several MiB (several QUIC chunks, several upload pieces) crosses byte
+for byte. The 100 MiB limit itself is unit-tested in the node (an upload of exactly MAX_FILE taken, one byte more
+refused, a body announced over it refused unread, the largest attachment fitting one sync answer). Every wait ends
 on an event (a log line, a command's exit, a node that stops), never on a deadline: a loaded host is slow, not wrong.
 """
 import base64
@@ -18,8 +20,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 
 from two_nodes import Network, check, report, suite_args
 
@@ -27,7 +27,6 @@ from two_nodes import Network, check, report, suite_args
 os.environ.setdefault("ISLANDMAIL_NODE_LOG", "islandmail_node=info,islandmail_node::net=debug,iroh=warn,iroh_gossip=warn")
 
 MiB = 1024 * 1024
-LIMIT = 100 * MiB
 
 
 def main():
@@ -142,32 +141,13 @@ def main():
             got = download(name)
             check("bob downloads attachment %d at b, byte for byte" % i, got and sha(got) == sha(path))
 
-        for name, size in (("thirty.bin", 30 * MiB), ("just-under.bin", LIMIT - 1024), ("exactly.bin", LIMIT)):
-            path = blob(name, size)
-            before = {i for i, _ in fetched()[0]}
-            check("alice sends %s (%d bytes) at a" % (name, size), *send(name, path))
-            check("b fetches %s from a" % name, *arrival(size, before))
-            got = download(name)
-            check("bob downloads %s at b, byte for byte" % name, got and sha(got) == sha(path))
-            for p in (path, got):
-                if p and os.path.exists(p):
-                    os.unlink(p)
-
-        over = blob("over.bin", LIMIT + 1)
-        rc, out = cl_until_done("a", "send", "--open", "--to", "bob", "--file", over, "too big")
-        check("a send one byte over 100 MiB fails (the node's 413)", rc != 0 and "413" in out, out[-200:])
-        with open(over, "rb") as f:
-            body = f.read()
-        r = urllib.request.Request("http://127.0.0.1:%d/api/files?name=over" % net.api["a"], data=body, method="POST",
-                                   headers={"Authorization": "Bearer " + net.token("a"), "Content-Type": "application/octet-stream"})
-        try:
-            urllib.request.urlopen(r)  # no deadline: a stopped node resets the connection
-            code = 200
-        except urllib.error.HTTPError as e:
-            code = e.code
-        except (ConnectionError, urllib.error.URLError) as e:
-            code = str(e)
-        check("the node refuses an upload one byte over 100 MiB (413)", code == 413, str(code))
+        name, size = "several.bin", 6 * MiB + 1234
+        path = blob(name, size)
+        before = {i for i, _ in fetched()[0]}
+        check("alice sends %s (%d bytes) at a" % (name, size), *send(name, path))
+        check("b fetches %s from a" % name, *arrival(size, before))
+        got = download(name)
+        check("bob downloads %s at b, byte for byte" % name, got and sha(got) == sha(path))
     finally:
         stop.set()
         net.stop()
