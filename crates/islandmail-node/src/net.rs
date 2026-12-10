@@ -108,7 +108,8 @@ struct Resp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     taken: Option<usize>,
     /// For `certs`: what this node does that its peers must know, by name (`CAPS`). A new one is a new name, not a
-    /// new field. Builds before the list sent one boolean each (the three below), still sent and read (`Resp::can`).
+    /// new field. Builds before the list sent one boolean each (the three below), sent and read only until v1
+    /// closes, which cuts those builds off anyway (`Resp::can`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     caps: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -394,7 +395,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         Req::Blob { id } => r.blob = node.store.served_blob(&id, &node.served())?.map(|b| islandmail_core::b64u(&b)),
         Req::Certs => {
             // A node with receipts off counts as one that sends, reads and fetches none.
-            r.announce(CAPS.iter().filter(|c| !node.opts.no_receipts || !c.contains("receipts")).copied());
+            r.announce(CAPS.iter().filter(|c| !node.opts.no_receipts || !c.contains("receipts")).copied(), islandmail_core::now_millis());
             r.encryption_key = node.current_encryption_key();
             r.hybrid_key = node.current_hybrid_key();
             r.kems = node.kem_records();
@@ -444,15 +445,17 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
 const CAPS: [&str; 3] = ["receipts", "fetches_receipts", "day_anchors"];
 
 impl Resp {
-    /// Says `caps`, as the list and as the booleans builds before it read.
-    fn announce<'a>(&mut self, caps: impl Iterator<Item = &'a str>) {
+    /// Says `caps` at `now`: as the list and, before v1 closes, as the booleans builds before it read.
+    fn announce<'a>(&mut self, caps: impl Iterator<Item = &'a str>, now: i64) {
         self.caps = caps.map(String::from).collect();
-        (self.receipts, self.fetches_receipts, self.day_anchors) = (self.can("receipts"), self.can("fetches_receipts"), self.can("day_anchors"));
+        if now < islandmail_core::versions::v1_closes_ms() {
+            (self.receipts, self.fetches_receipts, self.day_anchors) = (self.can("receipts", now), self.can("fetches_receipts", now), self.can("day_anchors", now));
+        }
     }
 
-    /// Whether the peer that sent this says it can do `cap`, in its list or, from a build before it, its boolean.
-    fn can(&self, cap: &str) -> bool {
-        self.caps.iter().any(|c| c == cap) || match cap {
+    /// Whether the peer that sent this says it can do `cap`: in its list or, before v1 closes, its older boolean.
+    fn can(&self, cap: &str, now: i64) -> bool {
+        self.caps.iter().any(|c| c == cap) || now < islandmail_core::versions::v1_closes_ms() && match cap {
             "receipts" => self.receipts,
             "fetches_receipts" => self.fetches_receipts,
             "day_anchors" => self.day_anchors,
@@ -628,10 +631,11 @@ impl Ctx {
             .await.context("connect timed out")??;
         let network = node.members.read().unwrap().network.clone();
         let mut trust = call(&conn, &network, &Req::Certs).await?;
-        let day_anchors = trust.can("day_anchors");
-        let (key, fetches_receipts) = (islandmail_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts"));
+        let now = islandmail_core::now_millis();
+        let day_anchors = trust.can("day_anchors", now);
+        let (key, fetches_receipts) = (islandmail_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
         let (kel_first, kel_more) = (std::mem::take(&mut trust.kel), trust.kel_more);
-        if trust.can("receipts") {
+        if trust.can("receipts", now) {
             let (n, key, fetches) = (node.clone(), key.clone(), fetches_receipts);
             tokio::task::spawn_blocking(move || {
                 if fetches { let _ = n.store.set_fetches_receipts(&key); }
@@ -1183,21 +1187,28 @@ mod tests {
     /// Capabilities travel as one list; a peer of a build before it, which sends booleans, is read the same, and is
     /// sent them; a name this build does not know is ignored, and a node with receipts off claims no receipt one.
     #[test]
-    fn caps_are_one_list_and_older_peers_booleans_still_count() {
+    fn caps_are_one_list_and_older_peers_booleans_count_until_v1_closes() {
+        let (before, after) = (islandmail_core::versions::v1_closes_ms() - 1, islandmail_core::versions::v1_closes_ms());
         let wire = |r: &Resp| serde_json::to_value(r).unwrap();
         let mut r = Resp::default();
-        r.announce(CAPS.into_iter());
+        r.announce(CAPS.into_iter(), before);
         let w = wire(&r);
         assert_eq!(w["caps"], serde_json::json!(CAPS));
         assert_eq!((w["receipts"].clone(), w["fetches_receipts"].clone(), w["day_anchors"].clone()), (true.into(), true.into(), true.into()));
         let older: Resp = serde_json::from_value(serde_json::json!({"receipts": true, "day_anchors": true})).unwrap();
-        assert!(older.can("receipts") && older.can("day_anchors") && !older.can("fetches_receipts"));
+        assert!(older.can("receipts", before) && older.can("day_anchors", before) && !older.can("fetches_receipts", before));
         let newer: Resp = serde_json::from_value(serde_json::json!({"caps": ["fetches_receipts", "time_travel"]})).unwrap();
-        assert!(newer.can("fetches_receipts") && !newer.can("receipts") && !newer.can("time_travel_off"));
+        assert!(newer.can("fetches_receipts", before) && !newer.can("receipts", before) && !newer.can("time_travel_off", before));
         let mut quiet = Resp::default();
-        quiet.announce(CAPS.iter().filter(|c| !c.contains("receipts")).copied());
-        assert!(!quiet.can("receipts") && !quiet.can("fetches_receipts") && quiet.can("day_anchors"));
+        quiet.announce(CAPS.iter().filter(|c| !c.contains("receipts")).copied(), before);
+        assert!(!quiet.can("receipts", before) && !quiet.can("fetches_receipts", before) && quiet.can("day_anchors", before));
         assert!(wire(&quiet).get("receipts").is_none(), "an older peer reads it as a node that sends none");
+        // From v1 closing: the list alone, both ways; an older build's booleans count for nothing.
+        let mut r = Resp::default();
+        r.announce(CAPS.into_iter(), after);
+        let w = wire(&r);
+        assert!(w["caps"] == serde_json::json!(CAPS) && w.get("receipts").is_none() && w.get("day_anchors").is_none());
+        assert!(CAPS.iter().all(|c| r.can(c, after) && !older.can(c, after)));
     }
 
     #[tokio::test]
