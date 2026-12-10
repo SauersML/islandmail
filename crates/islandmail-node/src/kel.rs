@@ -235,20 +235,25 @@ impl Node {
         apply(view, list, base, certs, i64::MAX, &|s| s.signing_key().filter(|k| !k.is_hybrid()).map(|k| k.id()).into_iter().collect())
     }
 
-    /// The agents to check a message dated `ts_ms` against, arriving now: a log's current key from its time on, and an
-    /// earlier key for messages dated before a co-signed rotation replaced it, within relay_days of it. A key that was
-    /// killed, or replaced without its co-signature or by a recovery, is presumed stolen: whatever date its mail
-    /// carries, only what this node already holds counts.
-    pub(crate) fn kel_agents_at(&self, list: &MemberList, agents: Vec<Agent>, certs: &[Cert], ts_ms: i64) -> Vec<Agent> {
+    /// The agents to check a message dated `ts_ms` against, judged at `cut` (`Standing::revocation_cut`: when a
+    /// majority fixed its day, else now): a log's current key from its time on, and an earlier key for messages dated
+    /// before a co-signed rotation replaced it, within relay_days of it. A key that was killed, or replaced without its
+    /// co-signature or by a recovery, is presumed stolen from then on: whatever date its mail carries, it counts only
+    /// in a day fixed before that (day anchors), as a revocation does.
+    pub(crate) fn kel_agents_at(&self, list: &MemberList, agents: Vec<Agent>, certs: &[Cert], ts_ms: i64, cut: i64) -> Vec<Agent> {
         let view = self.kel.read().unwrap().clone();
         let now = islandmail_core::now_millis().max(0) as u64;
         let relay = self.relay_ms();
         let at = ts_ms.max(0) as u64;
         apply(&view, list, agents, certs, ts_ms, &|s| {
-            s.eras.iter().filter(|e| !e.key.is_hybrid() && e.killed.is_none()).filter(|e| match s.key_use(&e.key.id(), at) {
-                KeyUse::Current => true,
-                KeyUse::Earlier(Ended::CosignedRotation) => e.until.is_some_and(|(t, _)| now < t.saturating_add(relay)),
-                _ => false,
+            s.eras.iter().filter(|e| !e.key.is_hybrid()).filter(|e| {
+                let stolen = [e.killed, e.until.filter(|(_, how)| *how != Ended::CosignedRotation).map(|(t, _)| t)];
+                stolen.into_iter().flatten().min().is_none_or(|t| (cut as i128) < t as i128) && match s.key_use(&e.key.id(), at) {
+                    KeyUse::Current => true,
+                    KeyUse::Earlier(Ended::CosignedRotation) => e.until.is_some_and(|(t, _)| now < t.saturating_add(relay)),
+                    KeyUse::Earlier(_) => true,
+                    KeyUse::No => false,
+                }
             }).map(|e| e.key.id()).collect()
         })
     }
@@ -779,6 +784,12 @@ mod tests {
         // Backdated before the cutoff by whoever holds the key: refused too (a killed key writes nothing new).
         let backdated = envelope_at(&node.seed, &list, &alice, "backdated", islandmail_core::ts_from_millis(t0 as i64 - 7_200_000), "");
         assert!(node.ingest(backdated).is_err());
+        // Unless its day was fixed by a majority's anchors before the kill: then it was written before the theft.
+        let keys = |cut: i64| node.kel_agents_at(&list, list.agents(&[], &|_| None, 0), &[], t0 as i64 - 7_200_000, cut)
+            .iter().any(|a| a.key == alice.public());
+        assert!(keys(t0 as i64 - 7_000_000), "fixed before the kill's cutoff");
+        assert!(!keys(t0 as i64), "fixed after it");
+        assert!(!keys(i64::MAX), "not fixed (open, late or unknown)");
         // A kill by any other key is refused.
         let forged = Kill::sign(&KeyPair::ed25519(alice.clone()), &icp, t0, t0).unwrap();
         let mut forged = forged.encode();

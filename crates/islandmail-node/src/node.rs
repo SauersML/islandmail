@@ -646,7 +646,7 @@ impl Node {
             }
         }
         let at = members.agents(&certs, &|_| None, ts);
-        let at = self.kel_agents_at(members, at, &certs, ts);
+        let at = self.kel_agents_at(members, at, &certs, ts, cut);
         let v = env.verify_opened(o, members, &at)?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
         // Keep the carried certificate (best effort: a node at its certificate cap still delivers the mail).
