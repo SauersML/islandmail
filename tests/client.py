@@ -975,6 +975,36 @@ def pushes():
           "open conversation, then one headless turn; off ends the waiter)")
 
 
+def networks():
+    """An identity is for one network: new ones name it, and using it on another network fails until reuse is asked."""
+    im = load()
+    net_a, net_b = "A" * 43, "B" * 43
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = os.path.join(d, "keys")
+        ident = im.new_identity("t.alice", network=net_a)
+        assert im._read_identity("t.alice")["networks"] == [net_a]
+        im.other_network(ident, net_a)
+        try:
+            im.other_network(ident, net_b)
+            raise AssertionError("an identity for network A was used on network B")
+        except im.Fail as e:
+            assert "another network" in str(e) and "--reuse-identity" in str(e), e
+        im.other_network({"name": "t.old"}, net_b)  # made before per-network identities: any network
+        assert "networks" not in im.new_identity("t.nonet"), "no node to ask: the node's check covers it later"
+        # join checks before it spends the invite's nonce, so the refusal can be retried with --reuse-identity.
+        spent = []
+        im.read_invite = lambda exe, s: {"names": ["t.alice"], "network": net_b, "for_key_prefix": ""}
+        im.node_exe = lambda a: "islandmail-node"
+        im.owner_step = lambda *x, **k: spent.append(x)
+        args = type("A", (), {"config": os.path.join(d, "none.json"), "invite": "im1x", "reuse_identity": False})()
+        try:
+            im.cmd_join(args)
+            raise AssertionError("join reused an identity of another network")
+        except im.Fail as e:
+            assert "another network" in str(e) and not spent, (e, spent)
+    print("ok: identities are per network; join refuses reuse before spending the invite, unless asked")
+
+
 if __name__ == "__main__":
     paseto()
     local()
@@ -983,3 +1013,4 @@ if __name__ == "__main__":
     room_wake()
     antigravity()
     pushes()
+    networks()

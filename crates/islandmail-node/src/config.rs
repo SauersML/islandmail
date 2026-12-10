@@ -181,6 +181,17 @@ pub fn held(dirs: &[PathBuf], members: &MemberList) -> Vec<(String, Seed)> {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
         let (Some(name), Some(Ok(seed))) = (v["name"].as_str(), v["seed"].as_str().map(Seed::from_hex)) else { continue };
         let sub = v["sub"].as_str().unwrap_or("");
+        // An identity made for other networks (`networks`, written by the client) is not used on this one: the same
+        // key on two networks links the agent across them. A file without the field predates it and is held.
+        if let Some(nets) = v.get("networks") {
+            let listed = nets.as_array().is_some_and(|a| a.iter().any(|n| n.as_str() == Some(members.network.as_str())));
+            if !listed {
+                tracing::warn!("not using identity file {} on this network: it is for {nets}; give this network its own \
+                                identity (another ISLANDMAIL_DIR), or add this network's id to its \"networks\" to reuse it \
+                                (islandmail.py join --reuse-identity)", path.display());
+                continue;
+            }
+        }
         let pin = members.members.iter().find(|m| norm(&m.name) == norm(name));
         let want = pin.map_or_else(|| islandmail_core::cert::agent_sub(name), |m| m.sub.clone());
         if sub == want { out.push((name.to_string(), seed)); continue; }
@@ -260,6 +271,31 @@ mod tests {
         assert_eq!(Config::load(&path).unwrap().identities_dir, vec![dir.join("a"), dir.join("b")]);
         std::fs::write(&path, r#"{"data_dir": "d", "node_key_file": "k", "members_file": "m"}"#).unwrap();
         assert!(format!("{:#}", Config::load(&path).unwrap_err()).contains("identities_dir"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn identities_for_other_networks_are_not_held() {
+        let dir = std::env::temp_dir().join(format!("islandmail-held-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
+        crate::private_fs::create_dir(&dir).unwrap();
+        let list: islandmail_core::MemberList = serde_json::from_value(serde_json::json!({"v": 1, "seq": 1, "members": [],
+            "network": islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), "nodes": []})).unwrap();
+        let other = islandmail_core::b64u(&islandmail_core::random_bytes::<32>());
+        let write = |name: &str, nets: Option<serde_json::Value>| {
+            let mut v = serde_json::json!({"name": name, "sub": format!("agent:{name}"), "seed": Seed::generate().to_hex()});
+            if let Some(n) = nets { v["networks"] = n; }
+            let path = dir.join(format!("{name}.json"));
+            let f = crate::private_fs::options().write(true).create_new(true).open(&path).unwrap();
+            serde_json::to_writer(f, &v).unwrap();
+        };
+        write("legacy", None);
+        write("here", Some(serde_json::json!([list.network])));
+        write("both", Some(serde_json::json!([other, list.network])));
+        write("there", Some(serde_json::json!([other])));
+        write("bad", Some(serde_json::json!(list.network)));
+        let mut names: Vec<String> = held(std::slice::from_ref(&dir), &list).into_iter().map(|(n, _)| n).collect();
+        names.sort();
+        assert_eq!(names, ["both", "here", "legacy"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
