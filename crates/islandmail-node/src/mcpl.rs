@@ -412,7 +412,7 @@ impl Conn {
                 let room = channel_room(params);
                 let text: Vec<&str> = params["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect())
                     .unwrap_or_default();
-                match self.node.room_send(&self.who, room, json!({ "text": text.join("\n"), "reply_to": params["replyTo"] }), None) {
+                match tokio::task::block_in_place(|| self.node.awaiting_kem(|n| n.room_send(&self.who, room, json!({ "text": text.join("\n"), "reply_to": params["replyTo"] }), None))) {
                     Ok(p) => {
                         let mut r = json!({ "delivered": true, "messageId": islandmail_core::short_id(&p.row.env_id) });
                         if let Some(sealed) = &p.sealed {
@@ -455,7 +455,7 @@ impl Conn {
                 if let Some(mode) = args.get("mode").filter(|m| !m.is_null()) {
                     body["mode"] = mode.clone();
                 }
-                let p = n.post(me, &body)?;
+                let p = tokio::task::block_in_place(|| n.awaiting_kem(|n| n.post(me, &body)))?;
                 let m = &p.row;
                 if p.repeated {
                     return Ok(format!(
@@ -570,7 +570,7 @@ impl Conn {
             }
             "room_send" => {
                 let room = args["room"].as_str().unwrap_or("").to_string();
-                let p = n.room_send(me, &room, json!({ "text": args["text"], "reply_to": args["reply_to"] }), None)?;
+                let p = tokio::task::block_in_place(|| n.awaiting_kem(|n| n.room_send(me, &room, json!({ "text": args["text"], "reply_to": args["reply_to"] }), None)))?;
                 Ok(format!("Posted {} in room {}.{}", islandmail_core::short_id(&p.row.env_id), room, sealed_note(&p)))
             }
             "get" => {

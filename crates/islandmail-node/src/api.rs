@@ -442,32 +442,13 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
     Ok(json_resp(json!({ "messages": msgs, "more": more, "last_seq": s.node.store.last_id()? }), 200))
 }
 
-/// How long a post or a room add waits for a reader's ML-KEM key to arrive by sync before answering 503.
-const KEM_WAIT: Duration = Duration::from_secs(20);
-
-/// `blocking(f)`, tried again each second for up to KEM_WAIT (with a sync each time) while it fails for a reader's
-/// ML-KEM key that is not here yet (a network that just formed).
-async fn awaiting_kem<T: Send + 'static>(node: &Arc<Node>, f: impl Fn(&Node) -> Result<T, ApiError> + Clone + Send + 'static)
-                                         -> Result<T, ApiError> {
-    let deadline = tokio::time::Instant::now() + KEM_WAIT;
-    loop {
-        match blocking(node, f.clone()).await {
-            Err(e) if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) && tokio::time::Instant::now() < deadline => {
-                node.resync.notify_one();
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            other => return other,
-        }
-    }
-}
-
 async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let v = json_object(&headers, &body, 1024 * 1024)?;
-    let p = awaiting_kem(&s.node, move |n| match v["room"].as_str().filter(|_| v.get("to").is_none()) {
+    let p = blocking(&s.node, move |n| n.awaiting_kem(|n| match v["room"].as_str().filter(|_| v.get("to").is_none()) {
         // {room, text, files?, reply_to?}: a room post, where the room's plan decides recipients and mode.
         Some(room) => n.room_send(&who, room, v.clone(), None),
         None => n.post(&who, &v),
-    }).await?;
+    })).await?;
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
     if p.repeated {
         out["repeated"] = json!(true);
@@ -533,7 +514,7 @@ async fn room(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
 async fn room_ops(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     // An add waits, as a post does, for a new member's ML-KEM key to arrive by sync.
-    Ok(json_resp(awaiting_kem(&s.node, move |n| n.room_op(&who, &v)).await?, 200))
+    Ok(json_resp(blocking(&s.node, move |n| n.awaiting_kem(|n| n.room_op(&who, &v))).await?, 200))
 }
 
 /// POST /api/room-read {room, seq}: the caller has read the room up to local seq `seq`.
