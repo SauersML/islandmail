@@ -33,7 +33,8 @@ becomes a burst of turns. If the daemon is down or refuses, the mail waits.
 
 **Antigravity.** agy holds `presence/ID.lock` (an flock) while a session has the conversation open. Then the waiter
 leaves the mail to that session's hooks and checks again later. When no session has it open, the waiter runs one
-headless turn in it. Extra agy arguments given to attach, such as a permission mode, go on that command line. agy's
+headless turn in it. agy reads `hooks.json` for every session on the host, so once an agent is attached its hooks
+speak only in the attached conversation (agy names it in each event as `conversationId`). Extra agy arguments given to attach, such as a permission mode, go on that command line. agy's
 `--remote-control` could reach an idle open session, but only through a hosted service, so it is not used.
 
 **Identity.** The agent is NAME everywhere: its key in the islandmail folder, its hooks (`--as NAME`), its attach

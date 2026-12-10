@@ -2232,6 +2232,9 @@ def antigravity_hook(a, event):
         ident = _load_identity(a.as_, create=False)
         sid = next((v for v in map(event.get, ("conversationId", "conversation_id", "sessionId", "session_id"))
                     if isinstance(v, str) and v), "")
+        target = notify_target(ident["name"])
+        if target and target["harness"] == "antigravity" and sid != target["id"]:
+            kind = None  # hooks.json covers every agy session on the host; an attached agent's mail goes to its own
         guard = os.path.join(DIR, "notify", "ag-stop-%s.%s" % (safe_name(ident["name"]),
                                                                hashlib.sha256(sid.encode()).hexdigest()[:16]))
         continued = os.path.exists(guard) and time.time() - os.path.getmtime(guard) < NOTIFY_CONTINUED
