@@ -216,7 +216,8 @@ Witnesses are up to 7 node keys the agent names in each establishment event; the
   that hold the agent's seed (its home nodes) are fewer than `tr`, and fewer than `tv` when recovery is on. A rogue
   home node can then neither block a rotation away from it nor recover the identity to a key of its choosing.
 - Witness policy (what an honest witness node does): it receipts at most one rotation per `(aid, sn)`, none at an
-  `sn` where it vouched a recovery, and none while two rotations compete there (a fork is for operators to settle); it vouches a recovery at an `sn` where it receipted a rotation only when it holds
+  `sn` where it vouched a recovery, and none while two rotations compete there (a fork is for operators to settle), except past a fork with exactly one
+  receipted side, where it receipts the agent's next rotation (rule 3.i's "a receipted rotation follows it"); it vouches a recovery at an `sn` where it receipted a rotation only when it holds
   rotation-key duplicity proof for that `sn` (rule 3.i). It refuses to vouch when the recovery's `ts` is more than 5
   minutes from its clock, so `eff` is anchored to witness time.
 
@@ -293,14 +294,18 @@ resolves each bound log from its objects whenever trust changes (and every minut
 it follows from the same objects on every node. Per `(aid, sn)` at most two rotation candidates (two already prove
 duplicity) and two recovery candidates, and a recovery is stored and forwarded only once a vouch from a witness its
 predecessor names is here (so a stranger cannot fill the table with self-signed recoveries). A rotation or recovery is
-taken only after the event it follows, with valid K and R signatures and a reveal that meets the commitment; a kill only
-when signed by the key its event set. Objects are never replaced or deleted. At most 1024 objects per log, and only
-logs whose inception this host accepts.
+taken only after the event it follows, with valid K and R signatures and a reveal that meets the commitment, and a copy
+of it only for the signatures it adds that verify (P against the event it follows). A receipt or vouch is kept only
+from a witness the predecessor names, once per event, for at most two events per witness, kind and `sn`; a receipt
+only for a rotation held here. A kill is kept only when signed by the key its event set and lowering that event's
+cutoff, at most 4 per event. So nobody without a key of the log can add objects to it: the cap of 1024 objects per
+log is never reached by spam. Only logs whose inception this host accepts.
 
 **One log per name.** Rule 1 alone lets two logs start from the same key: whoever holds the current key can incept,
 so a thief who has the key before the agent incepts could start a log with a rotation key of their own. A host binds a
 name to the first acceptable inception it takes and refuses later ones for that name; the trust file's `Member.aid`
-decides instead where it is set (for a pinned agent, or after a dispute). Agents should incept soon after release A,
+decides instead where it is set (for a pinned agent, or after a dispute). A pin without `aid` for a key the log never
+had also decides: the operator re-pinned the name, and the old binding no longer speaks for it. Agents should incept soon after release A,
 from a key they have no reason to think leaked; an agent whose key may have leaked enrolls a new key instead.
 
 ## What a key state change does
@@ -342,8 +347,9 @@ the new key.
 **Node certificates** (`cert.rs`). A cert still binds `name` to the Ed25519 key id. For an agent with a KEL, a cert
 counts only for the KEL's current key; certs for earlier keys stop adding homes when the rotation is accepted. The home
 node issues the new cert itself (`certify_identities` with the new held seed). A kill also makes the home node issue
-its existing `Revocation` for the killed key, so pre-KEL nodes stop accepting it too; so does a rotation or recovery
-for the replaced key, dated at the event that replaced it (mail dated before it still verifies everywhere). Certify proofs for a hybrid key
+its existing `Revocation` for the killed key, so pre-KEL nodes stop accepting it too; so does a rotation without the
+old key's co-signature, or a recovery, for the replaced key, dated at that event. A co-signed rotation revokes nothing:
+the old key is not presumed stolen, and its mail keeps the relay window everywhere. Certify proofs for a hybrid key
 use the hybrid signature over the same statement.
 
 **Members lists.** `Member` gains optional `aid` (and `kel_sn`, the lowest `sn` this host will accept). With `aid`,

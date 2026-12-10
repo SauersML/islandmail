@@ -653,10 +653,16 @@ impl Ctx {
             anyhow::ensure!(kel.len() <= crate::kel::SYNC_PAGE, "oversize key event log page");
             let n = node.clone();
             tokio::task::spawn_blocking(move || {
+                let mut new = false;
                 for raw in &kel {
-                    let taken = islandmail_core::b64u_decode(raw).ok_or_else(|| anyhow::anyhow!("not base64url"))
-                        .and_then(|b| n.take_kel(&b, false));
-                    if let Err(e) = taken { tracing::debug!("sync: refused a key event log object: {e:#}"); }
+                    match islandmail_core::b64u_decode(raw).ok_or_else(|| anyhow::anyhow!("not base64url")).and_then(|b| n.store_kel(&b, false)) {
+                        Ok(taken) => new |= taken,
+                        Err(e) => tracing::debug!("sync: refused a key event log object: {e:#}"),
+                    }
+                }
+                if new {
+                    n.refresh();
+                    n.kel_duties();
                 }
             }).await?;
             pages += 1;
