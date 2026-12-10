@@ -2123,7 +2123,7 @@ impl Node {
     /// The parts of `who`'s audience a notice is sent for when they appear, as (item id, notice line): a certificate
     /// under its name (except this node's own for the agent's own key), a pin of its name with another key, a node
     /// this host trusts, a private room (not a DM) it is a member of.
-    fn audience_items(&self, who: &Caller) -> Result<Vec<(String, String)>, ApiError> {
+    fn audience_items(&self, who: &Caller, private: &[PrivateRoom]) -> Result<Vec<(String, String)>, ApiError> {
         let me = fmt_key(&self.me());
         let mut out = Vec::new();
         let agents = self.agents();
@@ -2156,11 +2156,14 @@ impl Node {
         }
         // Each other member of a private room the agent is in, unless the agent added it: a later add (who reads the
         // room's history too) is news to every member, being added is news to the one added.
-        for r in self.rooms(who)?.iter().filter(|r| r["kind"] == "private" && r["member"] == true) {
-            let id = one_line(r["id"].as_str().unwrap_or("?"));
-            let history = if r["history"] == "full" { " (its history too)" } else { "" };
-            for m in r["members"].as_array().into_iter().flatten().filter_map(|m| m.as_str()) {
-                let by = self.added_by(&id, &norm(m));
+        for (room, s, added_by) in private {
+            if !s.is_member(&who.name) || !self.store.sees_room(room, who)? {
+                continue;
+            }
+            let id = one_line(room);
+            let history = if s.history == islandmail_core::room::History::Full { " (its history too)" } else { "" };
+            for m in s.members.keys() {
+                let by = added_by.get(m).cloned().flatten();
                 if islandmail_core::addr::same(m, &who.name) || by.as_deref().is_some_and(|b| islandmail_core::addr::same(b, &who.name)) {
                     continue;
                 }
@@ -2168,6 +2171,17 @@ impl Node {
                 out.push((format!("room:{id}:{}", norm(m)), format!(
                     "{} reads your posts in the private room \"{id}\"{history}{by}.", one_line(m))));
             }
+        }
+        Ok(out)
+    }
+
+    /// The private rooms this node knows from the events it can read, each with who added each member (`added_by`).
+    fn private_rooms(&self) -> Result<Vec<PrivateRoom>, ApiError> {
+        let mut out = Vec::new();
+        for room in self.store.event_threads()? {
+            let Some(s) = self.room_state(&room)?.filter(|s| s.kind == islandmail_core::room::Kind::Private) else { continue };
+            let added_by = s.members.keys().map(|m| (m.clone(), self.added_by(&room, &norm(m)))).collect();
+            out.push((room, s, added_by));
         }
         Ok(out)
     }
@@ -2181,11 +2195,19 @@ impl Node {
             return;
         }
         let me = fmt_key(&self.me());
+        // The private rooms are folded once per check, not once per agent.
+        let private = match self.private_rooms() {
+            Ok(p) => p,
+            Err(e) => return tracing::warn!("readers: private rooms: {}", e.message),
+        };
         let mut ok = true;
         for who in self.local_agents() {
-            let told = self.audience_items(&who).and_then(|items| {
-                let summary = format!("Who can read your mail, as this node sees it now that you are here:\n{}", self.readers(&who)?["text"]
-                    .as_str().unwrap_or_default());
+            let told = self.audience_items(&who, &private).and_then(|items| {
+                // The summary (`readers` reads every room again) is only for the agent's first look.
+                let summary = if self.store.audience_seen(&who.name)? { String::new() } else {
+                    format!("Who can read your mail, as this node sees it now that you are here:\n{}", self.readers(&who)?["text"]
+                        .as_str().unwrap_or_default())
+                };
                 Ok(self.store.audience_notice(&who.name, &who.key, &me, &items, &summary)?)
             });
             match told {
@@ -2251,6 +2273,9 @@ fn short_key(key: &str) -> String {
 
 /// ",name,…," readers of a private envelope: the sender and the agents whose keys it signed as the audience, whatever
 /// `to` says.
+/// A private room (`Node::private_rooms`): its id, state, and who added each member.
+type PrivateRoom = (String, islandmail_core::room::State, HashMap<String, Option<String>>);
+
 pub fn readers_of(agents: &[Agent], h: &Header) -> String {
     reader_list(names_with_keys(agents, &h.audience), &h.from)
 }
