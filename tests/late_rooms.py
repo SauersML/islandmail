@@ -84,9 +84,13 @@ def main():
         check("alice adds s.carol", rc == 0, out[-200:])
         got, t = wait_for(lambda: usable("s.carol"), timeout=60)
         check("south, trusted after the room was made, has it with carol in it", got, "%.1fs" % t)
-        i = info("s.carol")
-        check("south folds the events from before it was trusted (alice made it, bob is in it)",
-              i.get("creator") == "alice" and {"alice", "n.bob", "s.carol"} <= set(i.get("members") or []), i)
+        # Usable means south has the create and carol's add; bob's earlier add comes by sync on its own: wait for it.
+        def folded():
+            i = info("s.carol")
+            return i.get("creator") == "alice" and {"alice", "n.bob", "s.carol"} <= set(i.get("members") or [])
+        got, t = wait_for(folded, timeout=60)
+        check("south folds the events from before it was trusted (alice made it, bob is in it)", got,
+              "%.1fs" % t if got else info("s.carol"))
         rc, out = cl("s.carol", "room", "send", room, "carol right after her add")
         check("carol posts right after her add", rc == 0, out[-200:])
 
