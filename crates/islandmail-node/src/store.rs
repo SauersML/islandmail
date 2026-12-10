@@ -1222,6 +1222,22 @@ impl Store {
         Ok(rows)
     }
 
+    /// The threads with a room event (the rooms that have a state).
+    pub fn event_threads(&self) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT DISTINCT thread FROM messages WHERE kind = 'event'")?;
+        let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Whether `viewer` sees a row of `thread` in its room (a room `room_rows` lists for it).
+    pub fn sees_room(&self, thread: &str, viewer: &Caller) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        let sql = format!("SELECT 1 FROM messages WHERE thread = ? AND {IN_ROOM} AND {}", visible_sql(viewer));
+        let seen = db.prepare(&sql)?.exists(params![thread, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key])?;
+        Ok(seen)
+    }
+
     pub fn room_events(&self, thread: &str) -> Result<Vec<(String, String, String, String)>> {
         let db = self.db.lock().unwrap();
         let mut st = db.prepare("SELECT env_id, ts, sender, meta FROM messages WHERE kind = 'event' AND thread = ? \
