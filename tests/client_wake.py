@@ -88,7 +88,7 @@ def main():
         check("node starts", node.start())
         check("two agents", cl("alice", "whoami")[0] == 0 and cl("s.peer", "whoami")[0] == 0)
         # Each new agent's node tells it once who can read its mail (thread readers); let that land before waking tests.
-        check("each agent gets its readers summary", wait_for(lambda: all("Who can read your mail as of now" in cl(n, "read", "--thread", "readers", "--peek")[1]
+        check("each agent gets its readers summary", wait_for(lambda: all("now that you are here" in cl(n, "read", "--thread", "readers", "--peek")[1]
                                                                           for n in ("alice", "s.peer")), timeout=30, every=1)[0])
 
         # read moves the default watch cursor; re-arming watch does not replay what was read.

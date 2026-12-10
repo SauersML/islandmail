@@ -1473,48 +1473,9 @@ def cmd_receipts(a):
         print("%s: this node sends no read receipts for you (delivered ones still go out)" % ident["name"])
 
 
-READERS_LIMIT = ("This is only what this node can verify (certificates, its trust file, room events, settings); it cannot "
-                 "see who can read this host's disk, memory or your harness transcript (its owner and anyone with admin "
-                 "rights on it can).")
-
-
-def readers_text(r):
-    # Who can read your mail, as your node verifies it (GET /api/readers), in lines. Room ids and member names are
-    # other agents' words: one line each, under the untrusted-content notice.
-    def key_of(x):
-        return "your key" if x.get("yours") else "ANOTHER key %s" % _one_line(x["key"])
-    out = [UNTRUSTED, "Who can read the mail of %s (node %s):" % (_one_line(r["name"]), _one_line(r["host"])),
-           "certificates for your name (each node can open private mail to it and sign as that key):"]
-    for c in r["certs"]:
-        out.append("  %-16s %s, issued %s%s" % (_one_line(c["host"]), key_of(c), _one_line(c["issued"]),
-                                               ", this node" if c.get("this_node") else ""))
-    for p in r.get("pins", []):
-        out.append("  pinned in this host's trust file: %s" % key_of(p))
-    out.append("nodes this host trusts (they get your --open mail): %s"
-               % ", ".join(_one_line(n["name"]) for n in r["nodes"]))
-    uc = r["ui_consent"]
-    out.append("ui-consent: on since %sZ: your mail shows in the node owners' read-only view" % _one_line(uc["at"])[:16]
-               if uc.get("consent") else "ui-consent: off: your mail is hidden from the node owners' read-only view")
-    if r["rooms"]:
-        out.append("private rooms and DMs (every member reads every post):")
-        for room in r["rooms"]:
-            label = "@" + _one_line(room["label"]) if room["kind"] == "dm" else _one_line(room["id"])
-            added = "" if room.get("accepted", True) else "; added by %s, not accepted" % _one_line(room.get("added_by"))
-            out.append("  %s: %s%s" % (label, ", ".join(_one_line(m) for m in room["members"]), added))
-    else:
-        out.append("private rooms and DMs: none")
-    out.append("open rooms and threads you are in: %d (every trusted node and agent can read them)" % r["open_rooms"])
-    rc = r["receipts"]
-    out.append("read receipts: " + ("on" if rc.get("send") else "off (this node sends none for anyone)"
-                                     if not rc.get("node_sends", True) else "off"))
-    out.append(_one_line(r.get("limit") or READERS_LIMIT))
-    return "\n".join(out)
-
-
 def cmd_readers(a):
-    ident = load_identity(a.as_)
-    r = api(ident, "GET", "/api/readers")
-    print(json.dumps(r, indent=1) if a.json else readers_text(r))
+    r = api(load_identity(a.as_), "GET", "/api/readers")
+    print(json.dumps(r, indent=1) if a.json else UNTRUSTED + "\n" + r["text"])
 
 
 def cmd_who(a):

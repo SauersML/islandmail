@@ -1697,24 +1697,31 @@ impl Store {
 
     /// A notice from this node to one of its agents: a local row (day "local") that is never offered to peers, shown
     /// as mail from "islandmail" to `to` only (private, audience `to_key`).
-    /// The audience items of `agent` that are new since the last call (`Node::check_audience`); items gone since are
-    /// forgotten, so one that comes back is new again. None: the agent's first look, now recorded as its baseline.
-    pub fn audience_news(&self, agent: &str, items: &[String]) -> Result<Option<Vec<String>>> {
+    /// Records `agent`'s audience items (id, line) and, in the same transaction, the notice that tells it what grew:
+    /// `summary` on its first look (its baseline), else the lines of the items new since the last call. Items gone
+    /// since are forgotten, so one that comes back is new again.
+    pub fn audience_notice(&self, agent: &str, to_key: &str, node_key: &str, items: &[(String, String)], summary: &str)
+                           -> Result<Option<Row>> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
-        let agent = norm(agent);
+        let name = norm(agent);
         let first = tx.execute("INSERT OR IGNORE INTO audience_since (agent, since) VALUES (?, ?)",
-                               params![agent, islandmail_core::now_millis()])? > 0;
+                               params![name, islandmail_core::now_millis()])? > 0;
         let mut new = Vec::new();
-        for item in items {
-            if tx.execute("INSERT OR IGNORE INTO audience (agent, item) VALUES (?, ?)", params![agent, item])? > 0 {
-                new.push(item.clone());
+        for (id, line) in items {
+            if tx.execute("INSERT OR IGNORE INTO audience (agent, item) VALUES (?, ?)", params![name, id])? > 0 {
+                new.push(format!("- {line}"));
             }
         }
+        let ids: Vec<&String> = items.iter().map(|i| &i.0).collect();
         tx.execute("DELETE FROM audience WHERE agent = ? AND item NOT IN (SELECT value FROM json_each(?))",
-                   params![agent, serde_json::to_string(items)?])?;
+                   params![name, serde_json::to_string(&ids)?])?;
+        let text = if first { summary.to_string() } else if new.is_empty() { return Ok(None) } else {
+            format!("Who can read your mail grew:\n{}\nAll of it now: islandmail readers.", new.join("\n"))
+        };
+        let row = Self::notice_in(&tx, node_key, agent, to_key, "readers", &text)?;
         tx.commit()?;
-        Ok((!first).then_some(new))
+        Ok(row)
     }
 
     /// The local id of the latest room membership event stored (0: none).
@@ -1724,7 +1731,10 @@ impl Store {
     }
 
     pub fn insert_notice(&self, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str) -> Result<Option<Row>> {
-        let db = self.db.lock().unwrap();
+        Self::notice_in(&self.db.lock().unwrap(), node_key, to, to_key, thread, text)
+    }
+
+    fn notice_in(db: &Connection, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str) -> Result<Option<Row>> {
         let now = islandmail_core::now_millis();
         let env_id = blake3::hash(&islandmail_core::random_bytes::<32>()).to_hex().to_string();
         db.execute(
@@ -1732,7 +1742,7 @@ impl Store {
              received, audience, kind) VALUES (?, 'local', ?, 'islandmail', 'node:islandmail', ?, ?, 'private', ?, ?, '[]', ?, ?, ?, 'mail')",
             params![env_id, islandmail_core::ts_from_millis(now), to, thread, text, format!(",{},", norm(to)),
                     json!({ "node": node_key }).to_string(), now, json!([to_key]).to_string()])?;
-        row_by(&db, "env_id = ?", params![MAX_TEXT, env_id])
+        row_by(db, "env_id = ?", params![MAX_TEXT, env_id])
     }
 }
 

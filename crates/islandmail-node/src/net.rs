@@ -579,8 +579,6 @@ impl Ctx {
         } else {
             self.apply_trust(trust, crate::store::MAX_SYNC_CERTS).await?;
         }
-        // Readers notices start for agents here only now: what this first exchange brought is not news.
-        node.note_trust_synced();
         let theirs = call(&conn, &network, &Req::Days).await?.days;
         let n2 = node.clone();
         let mine = tokio::task::spawn_blocking(move || n2.store.served_day_hashes(&n2.served())).await??;
