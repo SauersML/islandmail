@@ -261,8 +261,8 @@ running machine. Run a node only on a host you trust with the mail of every agen
   mail was already in a day a majority of nodes had fixed before the revocation; the node certifies that key no more.
 - **Day anchors.** Each node signs (Ed25519 + ML-DSA-65) the hash of every closed day's envelope ids. Once a majority of
   the trust file's nodes signed the same hash, the day is fixed: mail that turns up for it later is marked late (kept,
-  relayed and shown with `late`), and a revoked certificate counts for none of it. A trusted node holding a revoked
-  key can no longer backdate, and if Ed25519 is ever broken, a forgery dated into a fixed day still shows as late.
+  relayed and shown with `late`). A trusted node holding a revoked key can no longer backdate, and if Ed25519 is ever
+  broken, a forgery dated into a fixed day still shows as late.
   This takes effect once more than half of the nodes run a release with anchors; a colluding majority can still fix
   any history. See [docs/day-anchors.md](docs/day-anchors.md).
 - **Key pre-rotation (design, not built yet).** [docs/identity-rotation.md](docs/identity-rotation.md) plans a per-agent

@@ -14,6 +14,9 @@ pub const DOMAIN: &str = "islandmail/day-anchor/v1";
 const DAY_MS: i64 = 86_400_000;
 /// A day is anchored no sooner than this after it ends, so mail written just before midnight has reached every node.
 pub const SETTLE_MS: i64 = 3_600_000;
+/// A node anchors each of the last DAYS days once; an anchor signed later than that after its day is refused, so no
+/// node can fill hosts with anchors for days long past.
+pub const DAYS: i64 = 7;
 
 /// What a node signs for one day: `node`, `day`, the day `hash` ("n:blake3hex", `DayHasher`) and when (`ts`). The
 /// network is bound in the signature only.
@@ -86,7 +89,9 @@ impl Anchor {
     pub fn verify(&self, network: &str, now_ms: i64) -> Result<(PublicKey, KeySpec)> {
         ensure!(self.v == 1, "unknown anchor version {}", self.v);
         let ts = parse_ts(&self.ts).context("bad anchor time")?;
-        ensure!(ts >= day_end_ms(&self.day)? + SETTLE_MS, "anchor signed before its day settled");
+        let end = day_end_ms(&self.day)?;
+        ensure!(ts >= end + SETTLE_MS, "anchor signed before its day settled");
+        ensure!(ts <= end + DAYS * DAY_MS, "anchor signed more than {DAYS} days after its day");
         ensure!(ts <= now_ms + crate::envelope::FUTURE_SKEW_MS, "anchor dated in the future");
         ensure!(is_hash(&self.hash), "bad anchor hash");
         let node = parse_key(&self.node)?;
@@ -97,6 +102,16 @@ impl Anchor {
                 "bad anchor signature");
         Ok((node, spec))
     }
+}
+
+/// What a host holds of a day's anchors, as (node, hash) pairs: peers send each other a day's anchors only when this
+/// differs, so equivocation and earlier signing times reach every host without resending what it has.
+pub fn digest(anchors: &[Anchor]) -> String {
+    let mut pairs: Vec<String> = anchors.iter().map(|a| format!("{} {}", a.node, a.hash)).collect();
+    pairs.sort();
+    let mut h = DayHasher::default();
+    pairs.iter().for_each(|p| h.add(p));
+    h.finish()
 }
 
 /// A day's fixed hash and when a majority first held it.
@@ -175,6 +190,8 @@ mod tests {
         assert!(Anchor { sig: b64u(&sig), ..a.clone() }.verify(NET, now).is_err());
         assert!(Anchor::sign(&k, NET, DAY, &a.hash, &at(0)).verify(NET, now).is_err(), "signed before the day settled");
         assert!(Anchor::sign(&k, NET, DAY, &a.hash, &at(5)).verify(NET, now).is_err(), "dated in the future");
+        let late = Anchor::sign(&k, NET, DAY, &a.hash, &at(DAYS * 24 + 1));
+        assert!(late.verify(NET, now + DAYS * DAY_MS).is_err(), "signed too long after its day");
     }
 
     #[test]
