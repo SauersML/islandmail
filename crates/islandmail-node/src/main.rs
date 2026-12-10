@@ -26,7 +26,7 @@ async fn main() -> Result<()> {
         }
         Some("pubkey") if args.len() == 2 => fmt_key(&config::read_seed(Path::new(&args[1]))?.public()),
         Some("network-id") if args.len() == 1 => islandmail_core::b64u(&islandmail_core::random_bytes::<32>()),
-        Some("agent-token") if args.len() == 3 || args.len() == 4 => {
+        Some("agent-token") if (3..=5).contains(&args.len()) => {
             // An islandmail.py identity file ({name, sub, seed}); refused if other users could read it.
             let path = Path::new(&args[1]);
             let v: serde_json::Value = serde_json::from_str(&config::read_private(path)?).context("identity file is not JSON")?;
@@ -42,7 +42,7 @@ async fn main() -> Result<()> {
             if !(1..=islandmail_core::agent_token::MAX_LIFETIME_S).contains(&ttl) {
                 bail!("TTL_SECS must be 1 to {}", islandmail_core::agent_token::MAX_LIFETIME_S);
             }
-            islandmail_core::agent_token::mint(&seed, name, sub, &node, islandmail_core::now_millis(), ttl)
+            islandmail_core::agent_token::mint(&seed, args.get(4).map(String::as_str), name, sub, &node, islandmail_core::now_millis(), ttl)
         }
         Some("invite-info") if args.len() == 2 => invite::info(&args[1]).map_err(anyhow::Error::msg)?.to_string(),
         Some("revoke") if args.len() == 3 => return revoke(Path::new(&args[1]), &args[2]),
@@ -69,8 +69,8 @@ fn revoke(path: &Path, name: &str) -> Result<()> {
     let cfg = config::Config::load(path)?;
     let seed = config::read_seed(&cfg.node_key_file)?;
     let ts = islandmail_core::now_ts();
-    let st = node::revoke_statement(name, &fmt_key(&seed.public()), &ts);
-    let body = serde_json::json!({ "name": name, "ts": ts, "sig": islandmail_core::b64u(&seed.sign(st.as_bytes())) }).to_string();
+    let st = islandmail_core::statement(node::REVOKE_REQUEST, Some(&cfg.members()?.network), &[name, &fmt_key(&seed.public()), &ts]);
+    let body = serde_json::json!({ "name": name, "ts": ts, "sig": islandmail_core::b64u(&seed.sign(&st)) }).to_string();
     let addr = cfg.api_listen.replace("localhost:", "127.0.0.1:");
     let mut conn = std::net::TcpStream::connect(&addr).with_context(|| format!("connecting to the node at {addr} (is it running?)"))?;
     write!(conn, "POST /api/revocations HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
@@ -147,6 +147,7 @@ async fn run(path: &Path) -> Result<()> {
         relay_days: cfg.relay_days,
         send_delay_s: cfg.send_delay_s.min(crate::node::MAX_SEND_DELAY_S),
         envelope_v2_only: cfg.v2_only(),
+        network_bound: cfg.network_bound(),
     };
     store.bind_roster(&seed.public(), &members)?;
     let node = Arc::new(node::Node::new(store, members, seed, opts, out_tx));

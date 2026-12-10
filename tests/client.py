@@ -121,6 +121,14 @@ def local():
                 captured.setdefault("proof", info["proof"])
             elif mode["proof"] == "replay":
                 info["proof"] = captured["proof"]
+            elif mode["proof"] in ("bound", "bound-v1-sig"):
+                # A node with network binding: the proof covers its network; a v1 signature alone is not enough.
+                net = "N" * 43
+                info.update(network=net, versions={"network_bound": True})
+                sig = lambda st: im.b64u(im.ed25519_sign(mode["seed"], st))
+                info["proof"] = ({"ts": ts, "bound": sig(im.statement("islandmail-node-proof", net, nonce, ts))}
+                                 if mode["proof"] == "bound" else
+                                 {"ts": ts, "sig": sig(im.statement("islandmail-node-proof", None, nonce, ts))})
             elif mode["proof"] == "garbage":
                 info["proof"] = {"ts": ts, "sig": im.b64u(os.urandom(64))}
             body = json.dumps(info).encode()
@@ -156,6 +164,11 @@ def local():
             assert e and "does not prove it holds the node key" in e, (how, e)
         e = info_fails(seed=real_seed, claim=REAL, proof="good")
         assert e is None, e
+        assert info_fails(seed=real_seed, claim=REAL, proof="bound") is None
+        e = info_fails(seed=real_seed, claim=REAL, proof="bound-v1-sig")
+        assert e and "does not prove" in e, e
+        assert im.statement("d", None, "a", "b") == b"d|v1|a|b"
+        assert im.statement("d", "n", "a") == im.pae(b"d", b"n", b"a")
         # A server with a key of its own (and a good proof for it) at a URL this client knows.
         e = info_fails(seed=other_seed, claim=key_of(other_seed), proof="good")
         assert e and "not %s" % REAL in e and "nodes.json" in e, e

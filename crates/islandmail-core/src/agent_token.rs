@@ -13,16 +13,21 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::keys::{fmt_key, parse_key, PublicKey, Seed};
-use crate::members::{self, Agent};
+use crate::members::{self, Agent, MemberList};
 use crate::paseto;
 
-pub const IMPLICIT: &[u8] = b"islandmail-auth-v1";
+pub const IMPLICIT: &str = "islandmail-auth-v1";
 pub const MAX_TOKEN: usize = 8192;
 pub const MAX_LIFETIME_S: i64 = 86_400;
 pub const DEFAULT_LIFETIME_S: i64 = 3_600;
 pub const SKEW_S: i64 = 300;
 /// Node view tokens: signed by a node's own key (never an agent's), so this separates them from its other signatures.
-pub const NODE_VIEW_IMPLICIT: &[u8] = b"islandmail-node-view-v1";
+pub const NODE_VIEW_IMPLICIT: &str = "islandmail-node-view-v1";
+
+/// The implicit assertion: `crate::signed(domain, network)`, or for v1 the bare domain.
+pub fn implicit(domain: &str, network: Option<&str>) -> Vec<u8> {
+    network.map_or_else(|| domain.as_bytes().to_vec(), |n| crate::signed(domain, n, &[]))
+}
 pub const NODE_VIEW_MAX_LIFETIME_S: i64 = 12 * 3600;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -76,7 +81,7 @@ fn valid_jti(j: &str) -> bool {
 }
 
 /// Mints a token for `node`. `lifetime_s` is clamped to 1 s .. 24 h.
-pub fn mint(seed: &Seed, name: &str, sub: &str, node: &PublicKey, now_ms: i64, lifetime_s: i64) -> String {
+pub fn mint(seed: &Seed, network: Option<&str>, name: &str, sub: &str, node: &PublicKey, now_ms: i64, lifetime_s: i64) -> String {
     let life = lifetime_s.clamp(1, MAX_LIFETIME_S);
     let c = Claims {
         sub: sub.into(),
@@ -87,12 +92,12 @@ pub fn mint(seed: &Seed, name: &str, sub: &str, node: &PublicKey, now_ms: i64, l
         nbf: None,
         jti: crate::b64u(&crate::random_bytes::<18>()),
     };
-    paseto::sign(seed, &serde_json::to_vec(&c).expect("claims serialize"), IMPLICIT)
+    paseto::sign(seed, &serde_json::to_vec(&c).expect("claims serialize"), &implicit(IMPLICIT, network))
 }
 
 /// Checks a token presented to the node whose key is `node`, now: format, the signer is the member's key on the list
 /// (name and sub both match), audience is this node, times, jti shape. The caller still has to check the jti is new.
-pub fn verify(token: &str, agents: &[Agent], node: &PublicKey, now_ms: i64) -> Result<Checked, Refusal> {
+pub fn verify(token: &str, agents: &[Agent], node: &PublicKey, now_ms: i64, list: &MemberList) -> Result<Checked, Refusal> {
     if token.len() > MAX_TOKEN {
         return Err(bad("token too long"));
     }
@@ -110,8 +115,8 @@ pub fn verify(token: &str, agents: &[Agent], node: &PublicKey, now_ms: i64) -> R
             trunc(&unverified.name, 80))));
     }
     let mut last = String::new();
-    let (m, msg) = candidates.into_iter()
-        .find_map(|a| paseto::verify(token, &a.key, IMPLICIT).map_err(|e| last = e.to_string()).ok().map(|msg| (a, msg)))
+    let (m, msg) = candidates.into_iter().flat_map(|a| list.forms().map(move |n| (a, n)))
+        .find_map(|(a, n)| paseto::verify(token, &a.key, &implicit(IMPLICIT, n)).map_err(|e| last = e.to_string()).ok().map(|msg| (a, msg)))
         .ok_or_else(|| bad(format!("{last} (agent tokens are signed by the agent's pinned or certified key)")))?;
     let c: Claims = serde_json::from_slice(&msg).map_err(|_| bad("claims are not the expected JSON"))?;
     // The agent's sub, exactly: a renamed or re-enrolled agent's old token is not this agent's.
@@ -124,12 +129,12 @@ pub fn verify(token: &str, agents: &[Agent], node: &PublicKey, now_ms: i64) -> R
 
 /// Checks a node view token (`islandmail.py ui --node`): the claims of an agent token, signed by the node's own key
 /// under NODE_VIEW_IMPLICIT, for at most 12 h. It opens a read-only view of all the mail that node holds.
-pub fn verify_node(token: &str, node: &PublicKey, now_ms: i64) -> Result<Checked, Refusal> {
+pub fn verify_node(token: &str, node: &PublicKey, now_ms: i64, list: &MemberList) -> Result<Checked, Refusal> {
     if token.len() > MAX_TOKEN {
         return Err(bad("token too long"));
     }
-    let msg = paseto::verify(token, node, NODE_VIEW_IMPLICIT)
-        .map_err(|e| bad(format!("{e} (a node view token is signed by this node's own key)")))?;
+    let msg = list.forms().find_map(|n| paseto::verify(token, node, &implicit(NODE_VIEW_IMPLICIT, n)).ok())
+        .ok_or_else(|| bad("signature does not verify (a node view token is signed by this node's own key)"))?;
     let c: Claims = serde_json::from_slice(&msg).map_err(|_| bad("claims are not the expected JSON"))?;
     let exp_ms = check_claims(&c, node, now_ms, NODE_VIEW_MAX_LIFETIME_S)?;
     Ok(Checked { key: fmt_key(node), name: c.name, sub: c.sub, jti: c.jti, exp_ms })
@@ -177,8 +182,31 @@ mod tests {
 
     const NOW: i64 = 1_800_000_000_000;
 
+    fn net() -> MemberList {
+        list(&[], &[&Seed::generate()])
+    }
+
+    #[test]
+    fn tokens_bind_the_network() {
+        let (alice, node) = (Seed::generate(), Seed::generate());
+        let mut l = list(&[("a.alice", &alice)], &[&node]);
+        let agents = l.agents(&[], &|_| None, 0);
+        let other = net();
+        let t = mint(&alice, Some(&l.network), "a.alice", "agent:a.alice@test", &node.public(), NOW, 60);
+        assert!(verify(&t, &agents, &node.public(), NOW, &l).is_ok());
+        assert!(verify(&t, &agents, &node.public(), NOW, &other).is_err(), "a token for another network");
+        let c = claims("x", &node, NOW, NOW + 60_000);
+        let view = |n: Option<&str>| paseto::sign(&node, &serde_json::to_vec(&c).unwrap(), &implicit(NODE_VIEW_IMPLICIT, n));
+        assert!(verify_node(&view(Some(&l.network)), &node.public(), NOW, &l).is_ok());
+        assert!(verify_node(&view(Some(&other.network)), &node.public(), NOW, &l).is_err());
+        let v1 = mint(&alice, None, "a.alice", "agent:a.alice@test", &node.public(), NOW, 60);
+        assert!(verify(&v1, &agents, &node.public(), NOW, &l).is_ok() && verify_node(&view(None), &node.public(), NOW, &l).is_ok());
+        l.network_bound_only = true;
+        assert!(verify(&v1, &agents, &node.public(), NOW, &l).is_err() && verify_node(&view(None), &node.public(), NOW, &l).is_err());
+    }
+
     fn mint_claims(seed: &Seed, c: &Claims) -> String {
-        paseto::sign(seed, &serde_json::to_vec(c).unwrap(), IMPLICIT)
+        paseto::sign(seed, &serde_json::to_vec(c).unwrap(), IMPLICIT.as_bytes())
     }
 
     /// The agents of a trust file pinning `pins`, with `nodes` as its nodes.
@@ -202,16 +230,16 @@ mod tests {
     fn valid_token_is_accepted() {
         let (alice, node) = (Seed::generate(), Seed::generate());
         let l = agents(&[("a.alice", &alice)], &[&node]);
-        let t = mint(&alice, "a.alice", "agent:a.alice@test", &node.public(), NOW, DEFAULT_LIFETIME_S);
-        let c = verify(&t, &l, &node.public(), NOW).unwrap();
+        let t = mint(&alice, None, "a.alice", "agent:a.alice@test", &node.public(), NOW, DEFAULT_LIFETIME_S);
+        let c = verify(&t, &l, &node.public(), NOW, &net()).unwrap();
         assert_eq!((c.name.as_str(), c.sub.as_str(), c.exp_ms), ("a.alice", "agent:a.alice@test", NOW + 3_600_000));
         assert!(valid_jti(&c.jti));
         // Names compare case-insensitively; the listed spelling is returned.
         let t = mint_claims(&alice, &Claims { name: "A.Alice".into(), ..claims("a.alice", &node, NOW, NOW + 60_000) });
-        assert_eq!(verify(&t, &l, &node.public(), NOW).unwrap().name, "a.alice");
+        assert_eq!(verify(&t, &l, &node.public(), NOW, &net()).unwrap().name, "a.alice");
         // Two mints differ (fresh jti each time).
-        let t2 = mint(&alice, "a.alice", "agent:a.alice@test", &node.public(), NOW, 60);
-        assert_ne!(verify(&t2, &l, &node.public(), NOW).unwrap().jti, c.jti);
+        let t2 = mint(&alice, None, "a.alice", "agent:a.alice@test", &node.public(), NOW, 60);
+        assert_ne!(verify(&t2, &l, &node.public(), NOW, &net()).unwrap().jti, c.jti);
     }
 
     #[test]
@@ -219,25 +247,25 @@ mod tests {
         let (alice, mallory, node) = (Seed::generate(), Seed::generate(), Seed::generate());
         let l = agents(&[("a.alice", &alice), ("a.mallory", &mallory)], &[&node]);
         // Mallory (a member) signs a token claiming alice's name.
-        let t = mint(&mallory, "a.alice", "agent:a.alice@test", &node.public(), NOW, 60);
-        assert!(matches!(verify(&t, &l, &node.public(), NOW), Err(Refusal::Bad(e)) if e.contains("signature")));
+        let t = mint(&mallory, None, "a.alice", "agent:a.alice@test", &node.public(), NOW, 60);
+        assert!(matches!(verify(&t, &l, &node.public(), NOW, &net()), Err(Refusal::Bad(e)) if e.contains("signature")));
     }
 
     #[test]
     fn name_not_on_list_or_other_sub_is_refused() {
         let (alice, eve, node) = (Seed::generate(), Seed::generate(), Seed::generate());
         let l = agents(&[("a.alice", &alice)], &[&node]);
-        let t = mint(&eve, "a.eve", "agent:a.eve@test", &node.public(), NOW, 60);
-        assert!(matches!(verify(&t, &l, &node.public(), NOW), Err(Refusal::NotMember(_))));
-        let t = mint(&alice, "a.alice", "agent:someone-else@test", &node.public(), NOW, 60);
-        assert!(matches!(verify(&t, &l, &node.public(), NOW), Err(Refusal::NotMember(_))));
+        let t = mint(&eve, None, "a.eve", "agent:a.eve@test", &node.public(), NOW, 60);
+        assert!(matches!(verify(&t, &l, &node.public(), NOW, &net()), Err(Refusal::NotMember(_))));
+        let t = mint(&alice, None, "a.alice", "agent:someone-else@test", &node.public(), NOW, 60);
+        assert!(matches!(verify(&t, &l, &node.public(), NOW, &net()), Err(Refusal::NotMember(_))));
     }
 
     #[test]
     fn times_are_enforced() {
         let (alice, node) = (Seed::generate(), Seed::generate());
         let l = agents(&[("a.alice", &alice)], &[&node]);
-        let v = |c: Claims| verify(&mint_claims(&alice, &c), &l, &node.public(), NOW);
+        let v = |c: Claims| verify(&mint_claims(&alice, &c), &l, &node.public(), NOW, &net());
         let err = |c: Claims| match v(c) {
             Err(Refusal::Bad(e)) => e,
             other => panic!("expected a refusal, got {other:?}"),
@@ -255,26 +283,26 @@ mod tests {
         c.exp = "tomorrow".into();
         assert!(err(c).contains("RFC 3339"));
         // mint() clamps the lifetime, so it never makes a token the verifier refuses for length.
-        let t = mint(&alice, "a.alice", "agent:a.alice@test", &node.public(), NOW, 10 * 86_400);
-        assert_eq!(verify(&t, &l, &node.public(), NOW).unwrap().exp_ms, NOW + 86_400_000);
+        let t = mint(&alice, None, "a.alice", "agent:a.alice@test", &node.public(), NOW, 10 * 86_400);
+        assert_eq!(verify(&t, &l, &node.public(), NOW, &net()).unwrap().exp_ms, NOW + 86_400_000);
     }
 
     #[test]
     fn wrong_audience_is_refused() {
         let (alice, node, other_node) = (Seed::generate(), Seed::generate(), Seed::generate());
         let l = agents(&[("a.alice", &alice)], &[&node, &other_node]);
-        let t = mint(&alice, "a.alice", "agent:a.alice@test", &other_node.public(), NOW, 60);
-        assert!(matches!(verify(&t, &l, &node.public(), NOW), Err(Refusal::Bad(e)) if e.contains("another node")));
+        let t = mint(&alice, None, "a.alice", "agent:a.alice@test", &other_node.public(), NOW, 60);
+        assert!(matches!(verify(&t, &l, &node.public(), NOW, &net()), Err(Refusal::Bad(e)) if e.contains("another node")));
         let mut c = claims("a.alice", &node, NOW, NOW + 60_000);
         c.aud = "mail".into();
-        assert!(matches!(verify(&mint_claims(&alice, &c), &l, &node.public(), NOW), Err(Refusal::Bad(e)) if e.contains("aud")));
+        assert!(matches!(verify(&mint_claims(&alice, &c), &l, &node.public(), NOW, &net()), Err(Refusal::Bad(e)) if e.contains("aud")));
     }
 
     #[test]
     fn tampered_or_foreign_tokens_are_refused() {
         let (alice, node) = (Seed::generate(), Seed::generate());
         let l = agents(&[("a.alice", &alice)], &[&node]);
-        let good = mint(&alice, "a.alice", "agent:a.alice@test", &node.public(), NOW, 60);
+        let good = mint(&alice, None, "a.alice", "agent:a.alice@test", &node.public(), NOW, 60);
         // Re-encode different claims under the real signature.
         let raw = crate::b64u_decode(good.strip_prefix(paseto::HEADER).unwrap()).unwrap();
         let sig = &raw[raw.len() - 64..];
@@ -283,19 +311,19 @@ mod tests {
         let mut body = serde_json::to_vec(&c).unwrap();
         body.extend_from_slice(sig);
         let tampered = format!("{}{}", paseto::HEADER, crate::b64u(&body));
-        assert!(matches!(verify(&tampered, &l, &node.public(), NOW), Err(Refusal::Bad(e)) if e.contains("signature")));
+        assert!(matches!(verify(&tampered, &l, &node.public(), NOW, &net()), Err(Refusal::Bad(e)) if e.contains("signature")));
         // A footer, or the same claims signed without the implicit assertion: refused.
         let msg = serde_json::to_vec(&claims("a.alice", &node, NOW, NOW + 60_000)).unwrap();
-        assert!(verify(&format!("{}.e30", paseto::sign(&alice, &msg, IMPLICIT)), &l, &node.public(), NOW).is_err());
-        assert!(verify(&paseto::sign(&alice, &msg, b""), &l, &node.public(), NOW).is_err());
+        assert!(verify(&format!("{}.e30", paseto::sign(&alice, &msg, IMPLICIT.as_bytes())), &l, &node.public(), NOW, &net()).is_err());
+        assert!(verify(&paseto::sign(&alice, &msg, b""), &l, &node.public(), NOW, &net()).is_err());
         // Bad jti, garbage, and an aid1 token are refused without panicking.
         let mut c = claims("a.alice", &node, NOW, NOW + 60_000);
         c.jti = "short".into();
-        assert!(verify(&mint_claims(&alice, &c), &l, &node.public(), NOW).is_err());
+        assert!(verify(&mint_claims(&alice, &c), &l, &node.public(), NOW, &net()).is_err());
         for junk in ["", "v4.public.", "v4.public.AAAA", "v4.public.!!!", "aid1.x.y", &"v4.public.A".repeat(2000)] {
-            assert!(verify(junk, &l, &node.public(), NOW).is_err(), "{junk:.40}");
+            assert!(verify(junk, &l, &node.public(), NOW, &net()).is_err(), "{junk:.40}");
         }
-        if let Err(e) = verify(&tampered, &l, &node.public(), NOW) {
+        if let Err(e) = verify(&tampered, &l, &node.public(), NOW, &net()) {
             assert!(!e.to_string().contains(&tampered[10..40]));
         }
     }
@@ -305,15 +333,15 @@ mod tests {
         let (node, other, alice) = (Seed::generate(), Seed::generate(), Seed::generate());
         let sign = |s: &Seed, c: &Claims, i: &[u8]| paseto::sign(s, &serde_json::to_vec(c).unwrap(), i);
         let c = claims("node", &node, NOW, NOW + 12 * 3_600_000);
-        assert_eq!(verify_node(&sign(&node, &c, NODE_VIEW_IMPLICIT), &node.public(), NOW).unwrap().exp_ms, NOW + 12 * 3_600_000);
+        assert_eq!(verify_node(&sign(&node, &c, NODE_VIEW_IMPLICIT.as_bytes()), &node.public(), NOW, &net()).unwrap().exp_ms, NOW + 12 * 3_600_000);
         // Another key (a node or an agent), an agent token's implicit assertion, or another node's aud: refused.
-        for (s, i) in [(&other, NODE_VIEW_IMPLICIT), (&alice, NODE_VIEW_IMPLICIT), (&node, IMPLICIT), (&node, b"" as &[u8])] {
-            assert!(verify_node(&sign(s, &c, i), &node.public(), NOW).is_err());
+        for (s, i) in [(&other, NODE_VIEW_IMPLICIT.as_bytes()), (&alice, NODE_VIEW_IMPLICIT.as_bytes()), (&node, IMPLICIT.as_bytes()), (&node, b"" as &[u8])] {
+            assert!(verify_node(&sign(s, &c, i), &node.public(), NOW, &net()).is_err());
         }
         let theirs = claims("node", &other, NOW, NOW + 60_000);
-        assert!(matches!(verify_node(&sign(&node, &theirs, NODE_VIEW_IMPLICIT), &node.public(), NOW),
+        assert!(matches!(verify_node(&sign(&node, &theirs, NODE_VIEW_IMPLICIT.as_bytes()), &node.public(), NOW, &net()),
                          Err(Refusal::Bad(e)) if e.contains("another node")));
-        let err = |c: Claims| verify_node(&sign(&node, &c, NODE_VIEW_IMPLICIT), &node.public(), NOW).unwrap_err().to_string();
+        let err = |c: Claims| verify_node(&sign(&node, &c, NODE_VIEW_IMPLICIT.as_bytes()), &node.public(), NOW, &net()).unwrap_err().to_string();
         assert_eq!(err(claims("node", &node, NOW, NOW + 12 * 3_600_000 + 1000)), "token lifetime is over 12 h");
         assert_eq!(err(claims("node", &node, NOW - 7_200_000, NOW - 1)), "expired");
     }
@@ -325,22 +353,22 @@ mod tests {
         l.nodes[0].names = vec!["a.".into()];
         l.nodes[1].names = vec!["a.bob".into()];
         let ts = crate::ts_from_millis(NOW);
-        let certs = [crate::Cert::issue(&home, "a.bob", &bob.public(), &ts),
-                     crate::Cert::issue(&second, "a.bob", &bob.public(), &ts)];
+        let certs = [crate::Cert::issue(&home, None, "a.bob", &bob.public(), &ts),
+                     crate::Cert::issue(&second, None, "a.bob", &bob.public(), &ts)];
         let agents = l.agents(&certs, &|_| None, NOW);
         assert_eq!(agents.len(), 1, "one agent with two homes");
         assert_eq!(agents[0].homes.len(), 2);
-        let tok = |n: &Seed| mint(&bob, "a.bob", "agent:a.bob", &n.public(), NOW, 60);
-        assert_eq!(verify(&tok(&home), &agents, &home.public(), NOW).unwrap().name, "a.bob");
-        assert_eq!(verify(&tok(&second), &agents, &second.public(), NOW).unwrap().name, "a.bob");
-        assert!(matches!(verify(&tok(&other), &agents, &other.public(), NOW), Err(Refusal::NotMember(_))),
+        let tok = |n: &Seed| mint(&bob, None, "a.bob", "agent:a.bob", &n.public(), NOW, 60);
+        assert_eq!(verify(&tok(&home), &agents, &home.public(), NOW, &net()).unwrap().name, "a.bob");
+        assert_eq!(verify(&tok(&second), &agents, &second.public(), NOW, &net()).unwrap().name, "a.bob");
+        assert!(matches!(verify(&tok(&other), &agents, &other.public(), NOW, &net()), Err(Refusal::NotMember(_))),
                 "a trusted node that did not certify the agent does not sign it in");
         // Revoked by its home: no longer signs in there; the second home still vouches.
         let revoked = |c: &crate::Cert| (c.node == fmt_key(&home.public())).then_some(NOW - 1);
         let agents = l.agents(&certs, &revoked, NOW);
-        assert!(matches!(verify(&tok(&home), &agents, &home.public(), NOW), Err(Refusal::NotMember(_))));
-        assert!(verify(&tok(&second), &agents, &second.public(), NOW).is_ok());
-        let wrong_sub = mint(&bob, "a.bob", "agent:a.bob@x", &second.public(), NOW, 60);
-        assert!(matches!(verify(&wrong_sub, &agents, &second.public(), NOW), Err(Refusal::NotMember(_))));
+        assert!(matches!(verify(&tok(&home), &agents, &home.public(), NOW, &net()), Err(Refusal::NotMember(_))));
+        assert!(verify(&tok(&second), &agents, &second.public(), NOW, &net()).is_ok());
+        let wrong_sub = mint(&bob, None, "a.bob", "agent:a.bob@x", &second.public(), NOW, 60);
+        assert!(matches!(verify(&wrong_sub, &agents, &second.public(), NOW, &net()), Err(Refusal::NotMember(_))));
     }
 }

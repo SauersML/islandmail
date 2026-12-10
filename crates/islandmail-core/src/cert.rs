@@ -3,18 +3,23 @@
 //! the node accepts those agents with no per-agent pin. A node signs a certificate only for a key that proved itself
 //! (an issuance proof signed by the agent key), and can later revoke a key it certified.
 
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, ensure, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{self, fmt_key, parse_key, PublicKey, Seed};
-use crate::{b64u, b64u_decode, parse_ts};
+use crate::{b64u, b64u_decode, parse_ts, MemberList};
 
 pub const VERSION: u32 = 1;
+/// Bound to one network (`crate::signed`).
+pub const VERSION_BOUND: u32 = 2;
 /// How far an issuance proof's timestamp may be from the node's clock.
 pub const CERTIFY_SKEW_MS: i64 = 300_000;
 
-const CERT_CONTEXT: &[u8] = b"islandmail/agent-cert/v1\n";
-const REVOKE_CONTEXT: &[u8] = b"islandmail/agent-revoke/v1\n";
+const CERT: &str = "islandmail/agent-cert";
+const REVOKE: &str = "islandmail/agent-revoke";
+/// The domain of the statement an agent signs to ask its local node for a certificate (`crate::statement`), with
+/// fields name, key, node, ts.
+pub const CERTIFY: &str = "islandmail-certify";
 
 /// An agent name: 1-48 of [A-Za-z0-9._-], starting with a letter, digit or '_', not ending with '.', not a reserved
 /// word: "all" (everyone), "islandmail" (the node's own notices), "room" (room addresses).
@@ -51,11 +56,6 @@ pub fn agent_sub(name: &str) -> String {
     format!("agent:{name}")
 }
 
-/// What an agent signs to ask its local node for a certificate.
-pub fn certify_statement(name: &str, key: &str, node: &str, ts: &str) -> String {
-    format!("islandmail-certify|v1|{name}|{key}|{node}|{ts}")
-}
-
 fn canonical_sig(sig: &str) -> Result<[u8; 64]> {
     let b = b64u_decode(sig).ok_or_else(|| anyhow!("signature is not base64url"))?;
     ensure!(b64u(&b) == sig, "signature is not canonical base64url");
@@ -70,15 +70,16 @@ pub(crate) fn canonical_key(key: &str) -> Result<PublicKey> {
 
 /// Checks an issuance request `{name, key, ts, sig}` for the node `node`: valid name, canonical key, a timestamp within
 /// 5 minutes of `now_ms`, and the key's signature over the certify statement. Returns the agent key.
-pub fn check_issuance(name: &str, key: &str, ts: &str, sig: &str, node: &PublicKey, now_ms: i64) -> Result<PublicKey> {
+pub fn check_issuance(name: &str, key: &str, ts: &str, sig: &str, node: &PublicKey, now_ms: i64, list: &MemberList)
+                      -> Result<PublicKey> {
     ensure!(valid_name(name), "invalid agent name");
     let k = canonical_key(key)?;
     keys::x25519_public(&k)?;
     let t = parse_ts(ts).ok_or_else(|| anyhow!("ts must be YYYY-MM-DDTHH:MM:SS.mmmZ"))?;
     ensure!((t - now_ms).abs() <= CERTIFY_SKEW_MS, "ts is more than 5 minutes from the node's clock");
     let s = canonical_sig(sig)?;
-    let st = certify_statement(name, key, &fmt_key(node), ts);
-    ensure!(keys::verify(&k, st.as_bytes(), &s), "the proof is not signed by that key");
+    ensure!(list.signed_by(&k, &s, |n| crate::statement(CERTIFY, n, &[name, key, &fmt_key(node), ts])).is_some(),
+            "the proof is not signed by that key");
     Ok(k)
 }
 
@@ -106,42 +107,51 @@ pub struct Revocation {
     pub sig: String,
 }
 
-fn signed_json<T: Serialize>(context: &[u8], v: &T) -> Vec<u8> {
-    let mut out = context.to_vec();
-    out.extend(serde_json::to_vec(v).expect("json"));
-    out
+/// `crate::signed` over the JSON for `network`, or the v1 bytes `domain/v1\n` || JSON.
+fn signed_json<T: Serialize>(domain: &str, network: Option<&str>, v: &T) -> Vec<u8> {
+    let json = serde_json::to_vec(v).expect("json");
+    match network {
+        Some(n) => crate::signed(&format!("{domain}/v2"), n, &[&json]),
+        None => [format!("{domain}/v1\n").as_bytes(), &json].concat(),
+    }
 }
 
-fn check_signed(v: u32, name: &str, key: &str, node: &str, ts: &str, sig: &str, msg: &[u8]) -> Result<()> {
-    ensure!(v == VERSION, "unsupported certificate version {v}");
+#[allow(clippy::too_many_arguments)]
+fn check_signed(v: u32, name: &str, key: &str, node: &str, ts: &str, sig: &str, bytes: impl Fn(Option<&str>) -> Vec<u8>,
+                list: &MemberList) -> Result<()> {
+    ensure!(v == VERSION || v == VERSION_BOUND, "unsupported certificate version {v}");
     ensure!(valid_name(name), "invalid agent name in certificate");
     canonical_key(key)?;
     let n = canonical_key(node)?;
     ensure!(parse_ts(ts).is_some(), "bad certificate timestamp");
     let s = canonical_sig(sig)?;
-    if !keys::verify(&n, msg, &s) {
-        bail!("certificate signature does not verify");
-    }
+    let bound = list.signed_by(&n, &s, bytes).ok_or_else(|| anyhow!("certificate signature does not verify"))?;
+    ensure!(bound == (v == VERSION_BOUND), "certificate version does not match its signature");
     Ok(())
 }
 
 impl Cert {
-    pub fn issue(node: &Seed, name: &str, key: &PublicKey, issued: &str) -> Cert {
-        let mut c = Cert { v: VERSION, name: name.into(), key: fmt_key(key), node: fmt_key(&node.public()),
-                           issued: issued.into(), sig: String::new() };
-        c.sig = b64u(&node.sign(&c.signing_bytes()));
+    /// Bound to `network` (v2), or with None v1, the only kind builds before network binding read.
+    pub fn issue(node: &Seed, network: Option<&str>, name: &str, key: &PublicKey, issued: &str) -> Cert {
+        let mut c = Cert { v: if network.is_some() { VERSION_BOUND } else { VERSION }, name: name.into(), key: fmt_key(key),
+                           node: fmt_key(&node.public()), issued: issued.into(), sig: String::new() };
+        c.sig = b64u(&node.sign(&c.signing_bytes(network)));
         c
     }
 
-    pub fn signing_bytes(&self) -> Vec<u8> {
-        signed_json(CERT_CONTEXT, &Cert { sig: String::new(), ..self.clone() })
+    pub fn signing_bytes(&self, network: Option<&str>) -> Vec<u8> {
+        signed_json(CERT, network, &Cert { sig: String::new(), ..self.clone() })
     }
 
-    /// Shape and the issuing node's signature. Whether this host trusts the node for the name is the trust file's
-    /// call (`MemberList::accepts`), and revocation is the store's.
-    pub fn check(&self) -> Result<()> {
+    pub fn bound(&self) -> bool {
+        self.v == VERSION_BOUND
+    }
+
+    /// Shape and the issuing node's signature, in a form `list` takes. Whether this host trusts the node for the name
+    /// is the trust file's call (`MemberList::accepts`), and revocation is the store's.
+    pub fn check(&self, list: &MemberList) -> Result<()> {
         keys::x25519_public(&self.agent_key()?)?;
-        check_signed(self.v, &self.name, &self.key, &self.node, &self.issued, &self.sig, &self.signing_bytes())
+        check_signed(self.v, &self.name, &self.key, &self.node, &self.issued, &self.sig, |n| self.signing_bytes(n), list)
     }
 
     /// The agent timestamps mail on its own clock. Allow the same skew as its enrollment proof.
@@ -159,19 +169,19 @@ impl Cert {
 }
 
 impl Revocation {
-    pub fn sign(node: &Seed, name: &str, key: &PublicKey, ts: &str) -> Revocation {
-        let mut r = Revocation { v: VERSION, name: name.into(), key: fmt_key(key), node: fmt_key(&node.public()),
-                                 ts: ts.into(), sig: String::new() };
-        r.sig = b64u(&node.sign(&r.signing_bytes()));
+    pub fn sign(node: &Seed, network: Option<&str>, name: &str, key: &PublicKey, ts: &str) -> Revocation {
+        let mut r = Revocation { v: if network.is_some() { VERSION_BOUND } else { VERSION }, name: name.into(),
+                                 key: fmt_key(key), node: fmt_key(&node.public()), ts: ts.into(), sig: String::new() };
+        r.sig = b64u(&node.sign(&r.signing_bytes(network)));
         r
     }
 
-    pub fn signing_bytes(&self) -> Vec<u8> {
-        signed_json(REVOKE_CONTEXT, &Revocation { sig: String::new(), ..self.clone() })
+    pub fn signing_bytes(&self, network: Option<&str>) -> Vec<u8> {
+        signed_json(REVOKE, network, &Revocation { sig: String::new(), ..self.clone() })
     }
 
-    pub fn check(&self) -> Result<()> {
-        check_signed(self.v, &self.name, &self.key, &self.node, &self.ts, &self.sig, &self.signing_bytes())
+    pub fn check(&self, list: &MemberList) -> Result<()> {
+        check_signed(self.v, &self.name, &self.key, &self.node, &self.ts, &self.sig, |n| self.signing_bytes(n), list)
     }
 
     pub fn ts_ms(&self) -> i64 {
@@ -206,39 +216,64 @@ mod tests {
     fn issuance_proof() {
         let node = Seed::generate();
         let agent = Seed::generate();
+        let mut l = crate::members::tests::list(&[], &[&node]);
         let now = crate::now_millis();
         let ts = crate::ts_from_millis(now);
         let key = fmt_key(&agent.public());
-        let sig = b64u(&agent.sign(certify_statement("a.bob", &key, &fmt_key(&node.public()), &ts).as_bytes()));
-        assert_eq!(check_issuance("a.bob", &key, &ts, &sig, &node.public(), now).unwrap(), agent.public());
+        let proof = |net: Option<&str>| b64u(&agent.sign(&crate::statement(CERTIFY, net, &["a.bob", &key, &fmt_key(&node.public()), &ts])));
+        let (sig, v1) = (proof(Some(&l.network)), proof(None));
+        let check = |sig: &str, l: &MemberList| check_issuance("a.bob", &key, &ts, sig, &node.public(), now, l);
+        assert_eq!(check(&sig, &l).unwrap(), agent.public());
+        assert!(check(&proof(Some("another")), &l).is_err(), "a proof for another network");
         // Another node, another name, a stale time, someone else's key, a non-canonical signature.
-        assert!(check_issuance("a.bob", &key, &ts, &sig, &Seed::generate().public(), now).is_err());
-        assert!(check_issuance("a.sue", &key, &ts, &sig, &node.public(), now).is_err());
-        assert!(check_issuance("a.bob", &key, &ts, &sig, &node.public(), now + 400_000).is_err());
-        assert!(check_issuance("a.bob", &fmt_key(&node.public()), &ts, &sig, &node.public(), now).is_err());
-        assert!(check_issuance("a.bob", &key, &ts, &format!("{sig}="), &node.public(), now).is_err());
-        assert!(check_issuance("all", &key, &ts, &sig, &node.public(), now).is_err());
+        assert!(check_issuance("a.bob", &key, &ts, &sig, &Seed::generate().public(), now, &l).is_err());
+        assert!(check_issuance("a.sue", &key, &ts, &sig, &node.public(), now, &l).is_err());
+        assert!(check_issuance("a.bob", &key, &ts, &sig, &node.public(), now + 400_000, &l).is_err());
+        assert!(check_issuance("a.bob", &fmt_key(&node.public()), &ts, &sig, &node.public(), now, &l).is_err());
+        assert!(check_issuance("a.bob", &key, &ts, &format!("{sig}="), &node.public(), now, &l).is_err());
+        assert!(check_issuance("all", &key, &ts, &sig, &node.public(), now, &l).is_err());
+        // A v1 proof (older client) is taken until network_bound_only.
+        assert!(check(&v1, &l).is_ok());
+        l.network_bound_only = true;
+        assert!(check(&v1, &l).is_err() && check(&sig, &l).is_ok());
     }
 
     #[test]
-    fn certs_and_revocations_are_signed_by_their_node() {
+    fn certs_and_revocations_are_signed_by_their_node_for_one_network() {
         let node = Seed::generate();
         let agent = Seed::generate();
-        let c = Cert::issue(&node, "a.bob", &agent.public(), &crate::now_ts());
-        c.check().unwrap();
-        assert_eq!(c.agent_key().unwrap(), agent.public());
-        let mut forged = c.clone();
-        forged.name = "a.sue".into();
-        assert!(forged.check().is_err());
-        let mut moved = c.clone();
-        moved.node = fmt_key(&Seed::generate().public());
-        assert!(moved.check().is_err());
-        let r = Revocation::sign(&node, "a.bob", &agent.public(), &crate::now_ts());
-        r.check().unwrap();
-        assert!(r.revokes(&c));
-        let other = Cert::issue(&Seed::generate(), "a.bob", &agent.public(), &crate::now_ts());
-        assert!(!r.revokes(&other), "a revocation counts only against its own node's certificate");
-        let json = serde_json::to_string(&c).unwrap();
-        assert_eq!(serde_json::from_str::<Cert>(&json).unwrap(), c);
+        let mut l = crate::members::tests::list(&[], &[&node]);
+        let mut other = l.clone();
+        other.network = b64u(&crate::random_bytes::<32>());
+        let ts = crate::now_ts();
+        for net in [Some(l.network.clone()), None] {
+            let c = Cert::issue(&node, net.as_deref(), "a.bob", &agent.public(), &ts);
+            assert_eq!(c.bound(), net.is_some());
+            c.check(&l).unwrap();
+            assert_eq!(c.check(&other).is_ok(), net.is_none(), "a bound certificate is refused on another network");
+            assert_eq!(c.agent_key().unwrap(), agent.public());
+            let mut forged = c.clone();
+            forged.name = "a.sue".into();
+            assert!(forged.check(&l).is_err());
+            let mut moved = c.clone();
+            moved.node = fmt_key(&Seed::generate().public());
+            assert!(moved.check(&l).is_err());
+            let relabelled = Cert { v: if c.bound() { VERSION } else { VERSION_BOUND }, ..c.clone() };
+            assert!(relabelled.check(&l).is_err());
+            let r = Revocation::sign(&node, net.as_deref(), "a.bob", &agent.public(), &ts);
+            r.check(&l).unwrap();
+            assert_eq!(r.check(&other).is_ok(), net.is_none());
+            assert!(r.revokes(&c));
+            let other_node = Cert::issue(&Seed::generate(), None, "a.bob", &agent.public(), &ts);
+            assert!(!r.revokes(&other_node), "a revocation counts only against its own node's certificate");
+            // Same JSON fields in both versions: older builds parse a v2 one and refuse only it.
+            let json = serde_json::to_string(&c).unwrap();
+            assert_eq!(serde_json::from_str::<Cert>(&json).unwrap(), c);
+        }
+        l.network_bound_only = true;
+        assert!(Cert::issue(&node, None, "a.bob", &agent.public(), &ts).check(&l).is_err());
+        assert!(Revocation::sign(&node, None, "a.bob", &agent.public(), &ts).check(&l).is_err());
+        assert_eq!(Cert::issue(&node, None, "a.bob", &agent.public(), &ts).signing_bytes(None)[..25],
+                   *b"islandmail/agent-cert/v1\n", "v1 bytes unchanged");
     }
 }

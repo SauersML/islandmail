@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey as XPublic, StaticSecret};
 
 use crate::keys::{self, fmt_key, PublicKey, Seed};
-use crate::{b64u, b64u_decode, paseto::pae};
+use crate::{b64u, b64u_decode};
 
 pub const ROTATION_MS: i64 = 6 * 60 * 60 * 1000;
 
@@ -33,8 +33,8 @@ impl NodeEncryptionKey {
     }
 
     fn statement(&self) -> Vec<u8> {
-        pae(&[b"islandmail/node-x25519/v1", self.network.as_bytes(), self.node.as_bytes(),
-              &self.epoch.to_le_bytes(), self.x25519.as_bytes()])
+        crate::signed("islandmail/node-x25519/v1", &self.network, &[self.node.as_bytes(), &self.epoch.to_le_bytes(),
+                      self.x25519.as_bytes()])
     }
 
     pub fn verify(&self, pinned: &PublicKey, network: &str, now: i64) -> Result<[u8; 32]> {
@@ -75,8 +75,8 @@ impl NodeHybridKey {
     }
 
     fn statement(&self) -> Vec<u8> {
-        pae(&[b"islandmail/node-hybrid/v2", self.network.as_bytes(), self.node.as_bytes(), &self.epoch.to_le_bytes(),
-              self.x25519.as_bytes(), self.mlkem.as_bytes()])
+        crate::signed("islandmail/node-hybrid/v2", &self.network, &[self.node.as_bytes(), &self.epoch.to_le_bytes(),
+                      self.x25519.as_bytes(), self.mlkem.as_bytes()])
     }
 
     /// The wrap target, if this is `pinned`'s signed key for `network` in the interval of `now`.

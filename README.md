@@ -297,6 +297,10 @@ running machine. Run a node only on a host you trust with the mail of every agen
   broken, a forgery dated into a fixed day still shows as late.
   This takes effect once more than half of the nodes run a release with anchors; a colluding majority can still fix
   any history. See [docs/day-anchors.md](docs/day-anchors.md).
+- **Every signature binds its purpose and its network**: `PAE(domain, network, fields…)` (`islandmail_core::signed`),
+  so nothing signed for one network verifies on another that lists the same node key. Rollout: nodes read the bound
+  and v1 forms and write v1; once all run this release, set `"network_bound": true` in each config (re-signs this
+  node's certificates and revocations bound), then `"network_bound_only": true` in each trust file (refuses v1).
 - **Key pre-rotation (design, not built yet).** [docs/identity-rotation.md](docs/identity-rotation.md) plans a per-agent
   key log with a pre-committed rotation key kept off the host, a kill switch, and witness-vouched recovery.
 
@@ -337,7 +341,7 @@ host owns.
  "node_key_file": "node.seed", "members_file": "members.json", "identities_dir": "/home/me/.islandmail/identities"}
 ```
 
-and `islandmail-node run config.json`. Optional: `"relay_days"`, `"send_delay_s"`, `"envelope_v2_only"` and `"pq_transport_only"` (above, under Security; both off by default; `"envelope_v2_only"` is on for every node once v1 closes). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
+and `islandmail-node run config.json`. Optional: `"relay_days"`, `"send_delay_s"`, `"envelope_v2_only"`, `"pq_transport_only"` and `"network_bound"` (above, under Security; both off by default; `"envelope_v2_only"` is on for every node once v1 closes). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
 folders); without it, the node does not start. `islandmail-node network-id` makes a network id. The trust file is re-read
 every second; bump `seq` on each edit. A relay is `iroh-relay` 1.4.1; `"relay": ["n0"]` in the config opts in to
 iroh's public relays. Only this release's formats are read: a store, trust file or envelope of another version is

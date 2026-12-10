@@ -156,6 +156,8 @@ pub struct Opts {
     /// ML-KEM key; such mail waits for the key, then is refused (503). Off by default while networks still mix
     /// releases: a v2 writer then seals v1 for an audience with a reader whose ML-KEM key it lacks.
     pub envelope_v2_only: bool,
+    /// Config "network_bound": sign for this network (`islandmail_core::signed`); None: `versions::WRITE_NETWORK_BOUND`.
+    pub network_bound: Option<bool>,
 }
 
 /// A file reference {id, name, type, size, key} and the plaintext, when the blob is on this node.
@@ -406,8 +408,9 @@ impl Node {
     /// and a writer gets the key of a reader whose node it does not sync with (a vouched agent's home) through the
     /// nodes between them.
     pub fn kem_records(&self) -> Vec<islandmail_core::kem::IdentityKem> {
-        let mut out = vec![self.seed.kem_record()];
-        out.extend(self.held().iter().map(|(_, s)| s.kem_record()));
+        let bound = self.bound_network(&self.members.read().unwrap());
+        let mut out = vec![self.seed.kem_record(bound.as_deref())];
+        out.extend(self.held().iter().map(|(_, s)| s.kem_record(bound.as_deref())));
         let mut seen: HashSet<String> = out.iter().map(|r| r.key.clone()).collect();
         let mut known: Vec<String> = self.known_identities().iter().map(fmt_key).filter(|k| !seen.contains(k)).collect();
         known.sort();
@@ -538,7 +541,7 @@ impl Node {
                     else { self.held().into_iter().map(|(_, s)| s).find(|s| s.public() == *key) };
         let kem = match local {
             Some(seed) => Some(seed.kem().public()),
-            None => self.store.identity_kem(key)?,
+            None => self.store.identity_kem(key, &self.members.read().unwrap())?,
         };
         Ok(Target { x, kem })
     }
@@ -664,6 +667,7 @@ impl Node {
         *cur = list.clone();
         drop(cur);
         self.refresh();
+        self.rebind();
         for m in &list.members {
             let _ = self.store.seen(&m.name, &m.sub, 0);
         }
@@ -679,7 +683,7 @@ impl Node {
         use islandmail_core::agent_token::Refusal;
         let checked = {
             let roster = self.roster.read().unwrap();
-            islandmail_core::agent_token::verify(token, &roster, &self.seed.public(), now)
+            islandmail_core::agent_token::verify(token, &roster, &self.seed.public(), now, &self.members.read().unwrap())
         };
         let c = checked.map_err(|r| match r {
             Refusal::NotMember(s) => ApiError::new(403, format!(
@@ -697,7 +701,7 @@ impl Node {
     /// A node view token (`islandmail.py ui --node`), signed with this node's own key: single use, like agent tokens.
     pub fn verify_node(&self, token: &str) -> Result<Caller, ApiError> {
         let now = now_millis();
-        let c = islandmail_core::agent_token::verify_node(token, &self.seed.public(), now)
+        let c = islandmail_core::agent_token::verify_node(token, &self.seed.public(), now, &self.members.read().unwrap())
             .map_err(|r| ApiError::new(401, format!("token refused: {r}")))?;
         if !self.store.use_token(NODE_VIEW, &c.jti, c.exp_ms, now)? {
             return Err(ApiError::new(401, "token refused: already used"));
@@ -732,7 +736,7 @@ impl Node {
         let f = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("");
         let (name, key) = (f("name"), f("key"));
         let me = self.me();
-        let k = islandmail_core::cert::check_issuance(name, key, f("ts"), f("sig"), &me, now_millis())
+        let k = islandmail_core::cert::check_issuance(name, key, f("ts"), f("sig"), &me, now_millis(), &self.members.read().unwrap())
             .map_err(|e| ApiError::new(400, format!("certificate request refused: {e}")))?;
 
         // Whether this node holds the key, re-reading identities_dir before the issuance lock (a reload certifies new
@@ -775,7 +779,7 @@ impl Node {
                  identities_dir first (the client's ISLANDMAIL_DIR/identities must be one of them)")));
         }
         self.rate("node", "certificate", 60)?;
-        let cert = Cert::issue(&self.seed, name, &k, &now_ts());
+        let cert = Cert::issue(&self.seed, self.bound_network(&list).as_deref(), name, &k, &now_ts());
         self.store.put_cert(&cert)?;
         self.refresh();
         let _ = self.trust_out.send(json!({ "cert": cert }).to_string());
@@ -785,19 +789,20 @@ impl Node {
 
 
     /// POST /api/revocations: the host owner (holding the node key) revokes this node's certificates for a name.
-    /// Body {name, ts, sig}: sig is the node key's signature over `revoke_statement`.
+    /// Body {name, ts, sig}: sig is the node key's statement `REVOKE_REQUEST` over name, node key, ts.
     pub fn revoke(&self, body: &Value) -> Result<Vec<Revocation>, ApiError> {
         let f = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("");
         let (name, ts) = (f("name"), f("ts"));
         let me = self.me();
         let t = islandmail_core::parse_ts(ts).ok_or_else(|| ApiError::new(400, "ts must be YYYY-MM-DDTHH:MM:SS.mmmZ"))?;
         let sig = islandmail_core::b64u_decode(f("sig")).unwrap_or_default();
-        if (t - now_millis()).abs() > 300_000
-            || !islandmail_core::keys::verify(&me, revoke_statement(name, &fmt_key(&me), ts).as_bytes(), &sig) {
+        let list = self.members.read().unwrap().clone();
+        let req = |n: Option<&str>| islandmail_core::statement(REVOKE_REQUEST, n, &[name, &fmt_key(&me), ts]);
+        if (t - now_millis()).abs() > 300_000 || list.signed_by(&me, &sig, req).is_none() {
             return Err(ApiError::new(401, "revocation requests are signed by this node's key (islandmail-node revoke CONFIG NAME)"));
         }
         let _guard = self.issuance.lock().unwrap();
-        let out = self.store.revoke_local(&self.seed, name, t)?
+        let out = self.store.revoke_local(&self.seed, self.bound_network(&list).as_deref(), name, t)?
             .ok_or_else(|| ApiError::new(409, "revocation request already used or superseded"))?;
         for r in &out {
             let _ = self.trust_out.send(json!({ "revocation": r }).to_string());
@@ -816,9 +821,45 @@ impl Node {
         Ok(new)
     }
 
+    /// The network this node signs for, or None while it still signs v1 (older builds refuse network-bound objects).
+    pub fn bound_network(&self, list: &MemberList) -> Option<String> {
+        (list.network_bound_only || self.opts.network_bound.unwrap_or(islandmail_core::versions::WRITE_NETWORK_BOUND))
+            .then(|| list.network.clone())
+    }
+
+    /// Once this node signs bound, re-signs its v1 certificates and revocations for its network (same names, keys and
+    /// times), so peers replace their v1 copies before `network_bound_only` refuses them.
+    pub fn rebind(&self) {
+        let list = self.members.read().unwrap().clone();
+        let Some(net) = self.bound_network(&list) else { return };
+        let me = fmt_key(&self.me());
+        let rebound = (|| -> Result<Vec<Value>> {
+            let mut out = Vec::new();
+            for c in self.store.v1_trust::<Cert>("certs", &me)? {
+                let b = Cert::issue(&self.seed, Some(&net), &c.name, &c.agent_key()?, &c.issued);
+                self.store.put_cert(&b)?;
+                out.push(json!({ "cert": b }));
+            }
+            for r in self.store.v1_trust::<Revocation>("revocations", &me)? {
+                let b = Revocation::sign(&self.seed, Some(&net), &r.name, &parse_key(&r.key)?, &r.ts);
+                self.store.put_revocation(&b)?;
+                out.push(json!({ "revocation": b }));
+            }
+            Ok(out)
+        })();
+        match rebound {
+            Ok(out) if !out.is_empty() => {
+                self.refresh();
+                out.iter().for_each(|m| { let _ = self.trust_out.send(m.to_string()); });
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("re-signing certificates for this network: {e:#}"),
+        }
+    }
+
     /// A revocation from a peer: kept if signed by a node on the trust file. Ok(true) when new here.
     pub fn take_revocation(&self, r: &Revocation) -> Result<bool> {
-        r.check()?;
+        r.check(&self.members.read().unwrap())?;
         anyhow::ensure!(self.members.read().unwrap().is_node(&parse_key(&r.node)?), "revocation from a node that is not trusted");
         let new = self.store.put_revocation(r)?;
         if new { self.refresh(); }
@@ -828,13 +869,16 @@ impl Node {
     /// Held identities (identities_dir) in this node's names get a certificate at startup, so the node can sign for
     /// them.
     pub fn certify_identities(&self) {
+        self.rebind();
         let me = self.me();
-        let Some(mine) = self.members.read().unwrap().node_by_key(&me).cloned() else { return };
+        let list = self.members.read().unwrap().clone();
+        let Some(mine) = list.node_by_key(&me).cloned() else { return };
         for (name, seed) in &self.held() {
             if !mine.covers(name) || !islandmail_core::cert::valid_name(name) { continue; }
             let key = fmt_key(&seed.public());
             let ts = now_ts();
-            let sig = islandmail_core::b64u(&seed.sign(islandmail_core::cert::certify_statement(name, &key, &fmt_key(&me), &ts).as_bytes()));
+            let st = islandmail_core::statement(islandmail_core::cert::CERTIFY, Some(&list.network), &[name, &key, &fmt_key(&me), &ts]);
+            let sig = islandmail_core::b64u(&seed.sign(&st));
             match self.certify(&json!({ "name": name, "key": key, "ts": ts, "sig": sig })) {
                 Ok((201, _)) => tracing::info!("certified held identity {name}"),
                 Ok(_) => {}
@@ -1118,13 +1162,14 @@ impl Node {
                 attest,
                 recipients: &recipients,
             };
-        let env = if hybrid {
+        let mut env = if hybrid {
             let targets: Vec<Target> = targets.into_iter().map(|w| w.target).collect();
             Envelope::seal_hybrid(draft, &self.seed, &targets)?
         } else {
             let targets: Vec<[u8; 32]> = targets.iter().map(|w| w.target.x).collect();
             Envelope::seal_to(draft, &self.seed, &targets)?
         };
+        env.sign(&self.seed, self.bound_network(&self.members.read().unwrap()).as_deref());
         // Refuse to write what no other node would accept (e.g. this node is not on the member list).
         let (v, o) = env
             .verify_by(&members, &agents, now_millis(), &self.opening_keys(env.ts_ms()))
@@ -1415,7 +1460,7 @@ impl Node {
             return Ok(None);
         }
         let members = self.members.read().unwrap().clone();
-        env.check_frame(now_millis())?;
+        env.check_frame(&members, now_millis())?;
         let standing = self.standing(&env)?;
         let writer = parse_key(&env.node)?;
         let bytes = env.ciphertext.len() + env.keys.iter().map(|w| w.t.len() + w.k.len() + w.c.len()).sum::<usize>();
@@ -2274,9 +2319,8 @@ fn grantable(o: &Opened, thread: &str) -> Option<bool> {
 
 /// ",name1,name2," of the member names a private envelope is for: the sender and every member `to` addresses.
 /// What the host owner signs with the node key to revoke this node's certificates for `name`.
-pub fn revoke_statement(name: &str, node: &str, ts: &str) -> String {
-    format!("islandmail-revoke-request|v1|{name}|{node}|{ts}")
-}
+/// The domain of the host owner's revocation request (`islandmail_core::statement` over name, node key, ts).
+pub const REVOKE_REQUEST: &str = "islandmail-revoke-request";
 
 /* Input validation */
 
@@ -2840,7 +2884,7 @@ pub(crate) mod tests {
 
     pub(crate) fn setup() -> (Node, Seed, Seed, MemberList, mpsc::Receiver<Envelope>) {
         let (node_a, node_b, alice) = (Seed::generate(), Seed::generate(), Seed::generate());
-        let list = MemberList {
+        let list = MemberList { network_bound_only: false,
             v: 1,
             network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()),
             seq: 1,
@@ -2867,7 +2911,7 @@ pub(crate) mod tests {
     /// What sync brings a node before it writes v2: the signed ML-KEM records of these identities.
     fn knows(node: &Node, seeds: &[&Seed]) {
         for s in seeds {
-            node.store.put_identity_kem(&s.kem_record()).unwrap();
+            node.store.put_identity_kem(&s.kem_record(None), false).unwrap();
         }
     }
 
@@ -3285,7 +3329,7 @@ pub(crate) mod tests {
         node.reload_members(&list).unwrap();
         let after = node.post(&who, &post).unwrap();
         assert!(!after.repeated);
-        let bob = node.verify(&islandmail_core::agent_token::mint(&bob, "a.bob", "agent:bob", &node.me(), now_millis(), 60)).unwrap();
+        let bob = node.verify(&islandmail_core::agent_token::mint(&bob, None, "a.bob", "agent:bob", &node.me(), now_millis(), 60)).unwrap();
         assert!(!before.row.visible_to(&bob) && after.row.visible_to(&bob));
         assert_eq!(node.post(&who, &post).unwrap().row.env_id, after.row.env_id);
     }
@@ -3385,7 +3429,7 @@ pub(crate) mod tests {
     }
 
     fn agent_token(seed: &Seed, aud: &islandmail_core::keys::PublicKey) -> String {
-        islandmail_core::agent_token::mint(seed, "a.alice", "agent:alice@t", aud, now_millis(), 600)
+        islandmail_core::agent_token::mint(seed, None, "a.alice", "agent:alice@t", aud, now_millis(), 600)
     }
 
     #[test]
@@ -3402,7 +3446,7 @@ pub(crate) mod tests {
         let forged = node.verify(&agent_token(&Seed::generate(), &me)).err().unwrap();
         assert!(forged.status == 401 && forged.message.contains("signature"), "{}", forged.message);
         let eve = Seed::generate();
-        let stranger = islandmail_core::agent_token::mint(&eve, "a.eve", "agent:eve@t", &me, now_millis(), 600);
+        let stranger = islandmail_core::agent_token::mint(&eve, None, "a.eve", "agent:eve@t", &me, now_millis(), 600);
         assert_eq!(node.verify(&stranger).err().unwrap().status, 403, "not on the member list");
 
         // The node signs with alice's key; the envelope carries no token.
@@ -3423,7 +3467,7 @@ pub(crate) mod tests {
     fn homes() -> (Node, Node, Seed, MemberList) {
         let (mac, pod, ops) = (Seed::generate(), Seed::generate(), Seed::generate());
         let names = [vec!["dana".to_string(), "h.".into()], vec!["dana".into()], vec!["ops.".into()]];
-        let list = MemberList {
+        let list = MemberList { network_bound_only: false,
             v: 1,
             network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()),
             seq: 1,
@@ -3447,18 +3491,20 @@ pub(crate) mod tests {
 
     fn proof(agent: &Seed, name: &str, node: &Node) -> Value {
         let (key, ts) = (fmt_key(&agent.public()), now_ts());
-        let st = islandmail_core::cert::certify_statement(name, &key, &fmt_key(&node.seed.public()), &ts);
-        json!({ "name": name, "key": key, "ts": ts, "sig": islandmail_core::b64u(&agent.sign(st.as_bytes())) })
+        let net = node.members.read().unwrap().network.clone();
+        let st = islandmail_core::statement(islandmail_core::cert::CERTIFY, Some(&net), &[name, &key, &fmt_key(&node.seed.public()), &ts]);
+        json!({ "name": name, "key": key, "ts": ts, "sig": islandmail_core::b64u(&agent.sign(&st)) })
     }
 
     fn token(agent: &Seed, name: &str, node: &Node) -> String {
-        islandmail_core::agent_token::mint(agent, name, &format!("agent:{name}"), &node.seed.public(), now_millis(), 600)
+        islandmail_core::agent_token::mint(agent, None, name, &format!("agent:{name}"), &node.seed.public(), now_millis(), 600)
     }
 
     fn revoke_request(node: &Node, name: &str) -> Value {
         let ts = now_ts();
-        let st = revoke_statement(name, &fmt_key(&node.seed.public()), &ts);
-        json!({ "name": name, "ts": ts, "sig": islandmail_core::b64u(&node.seed.sign(st.as_bytes())) })
+        let net = node.members.read().unwrap().network.clone();
+        let st = islandmail_core::statement(REVOKE_REQUEST, Some(&net), &[name, &fmt_key(&node.seed.public()), &ts]);
+        json!({ "name": name, "ts": ts, "sig": islandmail_core::b64u(&node.seed.sign(&st)) })
     }
 
     fn status<T>(r: Result<T, ApiError>) -> u16 {
@@ -3584,7 +3630,7 @@ pub(crate) mod tests {
         let (mac, pod, ops, list) = homes();
         let dana = Seed::generate();
         // A trusted node squatting on dana's key under a name of its own does not block the mac's cert.
-        let squat = Cert::issue(&ops, "ops.dana", &dana.public(), &now_ts());
+        let squat = Cert::issue(&ops, None, "ops.dana", &dana.public(), &now_ts());
         assert!(list.accepts(&squat));
         assert!(mac.take_cert(&squat).unwrap());
         hold(&mac, "dana", &dana);
@@ -3592,15 +3638,69 @@ pub(crate) mod tests {
         assert!(mac.verify(&token(&dana, "dana", &mac)).is_ok());
         assert_eq!(mac.store.certs_at(None, i64::MAX).unwrap().len(), 2);
         // Out of namespace, or from an untrusted node: refused, never stored.
-        assert!(pod.take_cert(&Cert::issue(&ops, "dana", &Seed::generate().public(), &now_ts())).is_err());
-        assert!(pod.take_cert(&Cert::issue(&Seed::generate(), "ops.x", &Seed::generate().public(), &now_ts())).is_err());
+        assert!(pod.take_cert(&Cert::issue(&ops, None, "dana", &Seed::generate().public(), &now_ts())).is_err());
+        assert!(pod.take_cert(&Cert::issue(&Seed::generate(), None, "ops.x", &Seed::generate().public(), &now_ts())).is_err());
         assert!(pod.store.certs_at(None, i64::MAX).unwrap().is_empty());
         // No trusted node can crowd out the others: at most MAX_CERTS_PER_NODE from each.
         for i in 0..crate::store::MAX_CERTS_PER_NODE {
-            pod.store.put_cert(&Cert::issue(&ops, &format!("ops.a{i}"), &Seed::generate().public(), &now_ts())).unwrap();
+            pod.store.put_cert(&Cert::issue(&ops, None, &format!("ops.a{i}"), &Seed::generate().public(), &now_ts())).unwrap();
         }
-        assert!(pod.take_cert(&Cert::issue(&ops, "ops.more", &Seed::generate().public(), &now_ts())).is_err());
-        assert!(pod.take_cert(&Cert::issue(&mac.seed, "dana", &dana.public(), &now_ts())).unwrap());
+        assert!(pod.take_cert(&Cert::issue(&ops, None, "ops.more", &Seed::generate().public(), &now_ts())).is_err());
+        assert!(pod.take_cert(&Cert::issue(&mac.seed, None, "dana", &dana.public(), &now_ts())).unwrap());
+    }
+
+    /// A node keeps one network; its certificates, revocations, key records and request statements verify on no
+    /// other network whose trust file lists the same node keys.
+    #[test]
+    fn network_bound_signatures_upgrade_in_place_and_do_not_replay() {
+        let (mut mac, pod, _, list) = homes();
+        let dana = Seed::generate();
+        hold(&mac, "dana", &dana);
+        let (_, c) = mac.certify(&proof(&dana, "dana", &mac)).unwrap();
+        let v1: Cert = serde_json::from_value(c["cert"].clone()).unwrap();
+        assert!(!v1.bound(), "this release writes v1 by default");
+        assert!(pod.take_cert(&v1).unwrap());
+        let erin = Seed::generate();
+        hold(&mac, "h.erin", &erin);
+        mac.certify(&proof(&erin, "h.erin", &mac)).unwrap();
+        let old = mac.revoke(&revoke_request(&mac, "h.erin")).unwrap().remove(0);
+        assert!(pod.take_revocation(&old).unwrap());
+        mac.opts.network_bound = Some(true);
+        mac.rebind();
+        let (st, c) = mac.certify(&proof(&dana, "dana", &mac)).unwrap();
+        let v2: Cert = serde_json::from_value(c["cert"].clone()).unwrap();
+        assert!(st == 200 && v2.bound() && v2.issued == v1.issued, "re-signed bound, keeping the issue time");
+        assert!(mac.store.v1_trust::<Revocation>("revocations", &old.node).unwrap().is_empty());
+        let rebound = mac.store.sync_trust(Some(&old.node), 10).unwrap().1.into_iter().find(|r| r.key == old.key).unwrap();
+        assert!(rebound.v == islandmail_core::cert::VERSION_BOUND && rebound.ts == old.ts, "revocations are re-signed too");
+        assert!(pod.take_revocation(&rebound).unwrap() && !pod.take_revocation(&old).unwrap());
+        assert_eq!(pod.store.revoked_at(&old.node, &old.key).unwrap(), Some(old.ts_ms()));
+        assert!(pod.take_cert(&v2).unwrap() && !pod.take_cert(&v1).unwrap());
+        assert_eq!(pod.store.cert(&v2.node, &v2.key).unwrap().unwrap(), v2, "bound replaces v1, never the reverse");
+        let record = mac.kem_records().into_iter().find(|r| r.key == v2.key).unwrap();
+        assert!(record.verify(&list).unwrap().2);
+        pod.store.put_identity_kem(&dana.kem_record(None), false).unwrap();
+        pod.store.put_identity_kem(&record, true).unwrap();
+        assert_eq!(pod.store.identity_kem_records(std::slice::from_ref(&v2.key)).unwrap(), std::slice::from_ref(&record));
+
+        let forked = MemberList { network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), ..list.clone() };
+        assert!(!forked.accepts(&v2) && forked.accepts(&v1), "v1 replays: what network_bound_only closes");
+        assert!(record.verify(&forked).is_err());
+        let revoked = mac.revoke(&revoke_request(&mac, "dana")).unwrap();
+        assert!(revoked[0].v == islandmail_core::cert::VERSION_BOUND && revoked[0].check(&forked).is_err());
+        assert!(pod.take_revocation(&revoked[0]).unwrap());
+
+        let ts = now_ts();
+        let v1_req = islandmail_core::statement(REVOKE_REQUEST, None, &["dana", &fmt_key(&pod.seed.public()), &ts]);
+        let body = json!({ "name": "dana", "ts": ts, "sig": islandmail_core::b64u(&pod.seed.sign(&v1_req)) });
+        assert!(pod.revoke(&body).is_ok());
+        let strict = MemberList { seq: list.seq + 1, network_bound_only: true, ..list.clone() };
+        assert!(pod.reload_members(&strict).unwrap());
+        assert_eq!(status(pod.revoke(&body)), 401);
+        let x = Seed::generate();
+        pod.store.put_identity_kem(&x.kem_record(None), false).unwrap();
+        assert!(pod.store.identity_kem(&x.public(), &strict).unwrap().is_none(), "a v1 key record counts as none, not an error");
+        assert!(pod.bound_network(&strict).is_some(), "network_bound_only also makes the node sign bound");
     }
 
     #[test]
@@ -3614,7 +3714,7 @@ pub(crate) mod tests {
         let before = mac.post(&who, &json!({"to": "all", "mode": "members", "text": "before"})).unwrap();
         let env_before: Envelope = serde_json::from_str(&mac.store.envelopes(std::slice::from_ref(&before.row.env_id)).unwrap()[0]).unwrap();
         // Another node's revocation of the same key does not touch the mac's cert.
-        let foreign = Revocation::sign(&ops, "dana", &dana.public(), &now_ts());
+        let foreign = Revocation::sign(&ops, None, "dana", &dana.public(), &now_ts());
         assert!(mac.take_revocation(&foreign).unwrap());
         assert!(mac.active(&who));
         assert!(mac.verify(&token(&dana, "dana", &mac)).is_ok());
@@ -3661,7 +3761,7 @@ pub(crate) mod tests {
             let agents: Vec<(Seed, Cert)> = [("dana", 0), ("h.bob", 0), ("ops.olga", 2)].into_iter().map(|(name, by)| {
                 let agent = Seed::generate();
                 hold(&nodes[by], name, &agent);
-                let cert = Cert::issue(&nodes[by].seed, name, &agent.public(), &issued);
+                let cert = Cert::issue(&nodes[by].seed, None, name, &agent.public(), &issued);
                 (agent, cert)
             }).collect();
             for n in &nodes {
@@ -3923,7 +4023,7 @@ pub(crate) mod tests {
             let revoked = mac.revoke(&revoke_request(&mac, "dana")).unwrap();
             pod.take_revocation(&revoked[0]).unwrap();
             anchor(&[&mac, &pod], &[&mac, &pod, &ops], now_millis());
-            let r = Revocation::check(&revoked[0]).map(|_| islandmail_core::parse_ts(&revoked[0].ts).unwrap()).unwrap();
+            let r = revoked[0].check(&mac.members.read().unwrap()).map(|_| islandmail_core::parse_ts(&revoked[0].ts).unwrap()).unwrap();
             assert!(pod.fixed_day(&day_of(d)).unwrap().unwrap().at_ms >= r, "fixed after the revocation");
             assert!(pod.stored_cut(&honest) < r, "it arrived before the revocation");
         }
@@ -4077,8 +4177,8 @@ pub(crate) mod tests {
         assert!(e.message.contains("no ML-KEM key for node pod"), "{}", e.message);
         // The pod's identity record (sync `certs`) is enough to bootstrap: a hybrid wrap to its long-lived identity.
         for r in pod.kem_records() {
-            r.verify().unwrap();
-            mac.store.put_identity_kem(&r).unwrap();
+            let bound = r.verify(&mac.members.read().unwrap()).unwrap().2;
+            mac.store.put_identity_kem(&r, bound).unwrap();
         }
         let p = mac.post(&bob, &msg).unwrap();
         let sealed = p.sealed.clone().unwrap();
@@ -4384,7 +4484,7 @@ pub(crate) mod tests {
     fn a_v2_envelopes_key_travels_only_in_a_v2_grant() {
         let (mac, pod, _, bob) = sealed_net();
         for r in pod.kem_records() {
-            mac.store.put_identity_kem(&r).unwrap();
+            mac.store.put_identity_kem(&r, false).unwrap();
         }
         let m = stored(&mac, &mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "pq"})).unwrap());
         assert_eq!(m.v, islandmail_core::envelope::V2);
@@ -4467,8 +4567,8 @@ pub(crate) mod tests {
         assert!(told("dana").len() == 2 && told("dana")[1].contains("now trusts node lab"), "{:?}", told("dana"));
 
         // A sync bringing several certificates at once: one notice listing them, the backdated impostor included.
-        let squat = Cert::issue(&pod.seed, "dana", &evil.public(), "2020-01-01T00:00:00.000Z");
-        assert!(mac.take_cert(&Cert::issue(&pod.seed, "dana", &dana.public(), &now_ts())).unwrap());
+        let squat = Cert::issue(&pod.seed, None, "dana", &evil.public(), "2020-01-01T00:00:00.000Z");
+        assert!(mac.take_cert(&Cert::issue(&pod.seed, None, "dana", &dana.public(), &now_ts())).unwrap());
         assert!(mac.take_cert(&squat).unwrap());
         check();
         let t = told("dana");
