@@ -422,7 +422,8 @@ impl Node {
     pub fn kem_records(&self) -> Vec<islandmail_core::kem::IdentityKem> {
         let bound = self.bound_network(&self.members.read().unwrap());
         let mut out = vec![self.seed.kem_record(bound.as_deref())];
-        out.extend(self.held().iter().map(|(_, s)| s.kem_record(bound.as_deref())));
+        let view = self.kel_view();
+        out.extend(self.held().iter().map(|(n, s)| islandmail_core::kem::IdentityKem::issue(s, view.hybrid(n, &s.public()).is_some(), bound.as_deref())));
         let mut seen: HashSet<String> = out.iter().map(|r| r.key.clone()).collect();
         let mut known: Vec<String> = self.known_identities().iter().map(fmt_key).filter(|k| !seen.contains(k)).collect();
         known.sort();
@@ -553,7 +554,7 @@ impl Node {
                     else { self.held().into_iter().map(|(_, s)| s).find(|s| s.public() == *key) };
         let kem = match local {
             Some(seed) => Some(seed.kem().public()),
-            None => self.store.identity_kem(key, &self.members.read().unwrap())?,
+            None => self.store.identity_kem(key, &self.members.read().unwrap(), self.kel_view().hybrid_key(key).as_ref())?,
         };
         Ok(Target { x, kem })
     }
@@ -762,7 +763,9 @@ impl Node {
         let f = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("");
         let (name, key) = (f("name"), f("key"));
         let me = self.me();
-        let k = islandmail_core::cert::check_issuance(name, key, f("ts"), f("sig"), &me, now_millis(), &self.members.read().unwrap())
+        let hybrid = islandmail_core::keys::parse_key(key).ok().and_then(|k| self.kel_view().hybrid(name, &k));
+        let k = islandmail_core::cert::check_issuance(name, key, f("ts"), f("sig"), &me, now_millis(), &self.members.read().unwrap(),
+                                                      hybrid.as_ref())
             .map_err(|e| ApiError::new(400, format!("certificate request refused: {e}")))?;
 
         // Whether this node holds the key, re-reading identities_dir before the issuance lock (a reload certifies new
@@ -915,7 +918,7 @@ impl Node {
             let key = fmt_key(&seed.public());
             let ts = now_ts();
             let st = islandmail_core::statement(islandmail_core::cert::CERTIFY, Some(&list.network), &[name, &key, &fmt_key(&me), &ts]);
-            let sig = islandmail_core::b64u(&seed.sign(&st));
+            let sig = islandmail_core::b64u(&islandmail_core::sigs::agent_sign(seed, view.hybrid(name, &seed.public()).is_some(), &st));
             match self.certify(&json!({ "name": name, "key": key, "ts": ts, "sig": sig })) {
                 Ok((201, _)) => tracing::info!("certified held identity {name}"),
                 Ok(_) => {}
@@ -1178,7 +1181,7 @@ impl Node {
             from: &who.name, sub: &me_agent.sub, to: &to, thread: &thread, mode,
             ts: &ts, digest: &digest, blobs: &file_ids, recipients: &recipients,
         }.signing_bytes(&members);
-        let sig = islandmail_core::b64u(&seed.sign(&st));
+        let sig = islandmail_core::b64u(&islandmail_core::sigs::agent_sign(&seed, me_agent.hybrid.is_some(), &st));
         let attest = Attest { key, digest, sig, cert: self.carried(&me_agent, t) };
         let parents = self.store.heads(&thread)?;
         let b = Body { text: text.clone(), files: files.clone(), salt: islandmail_core::b64u(&salt), meta: meta_raw.clone() };
@@ -2543,7 +2546,7 @@ impl Node {
             if homes.is_empty() || homes.iter().any(|h| trusted.contains(h)) {
                 return None;
             }
-            Some(Agent { name: v.name, sub: v.sub, key, homes, certs: vec![], pinned: true })
+            Some(Agent { name: v.name, sub: v.sub, key, homes, certs: vec![], pinned: true, hybrid: None })
         }).collect())
     }
 
@@ -3747,14 +3750,14 @@ pub(crate) mod tests {
         assert!(pod.take_cert(&v2).unwrap() && !pod.take_cert(&v1).unwrap());
         assert_eq!(pod.store.cert(&v2.node, &v2.key).unwrap().unwrap(), v2, "bound replaces v1, never the reverse");
         let record = mac.kem_records().into_iter().find(|r| r.key == v2.key).unwrap();
-        assert!(record.verify(&list).unwrap().2);
+        assert!(record.verify(&list, None).unwrap().2);
         pod.store.put_identity_kem(&dana.kem_record(None), false).unwrap();
         pod.store.put_identity_kem(&record, true).unwrap();
         assert_eq!(pod.store.identity_kem_records(std::slice::from_ref(&v2.key)).unwrap(), std::slice::from_ref(&record));
 
         let forked = MemberList { network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), ..list.clone() };
         assert!(!forked.accepts(&v2) && forked.accepts(&v1), "v1 replays: what network_bound_only closes");
-        assert!(record.verify(&forked).is_err());
+        assert!(record.verify(&forked, None).is_err());
         let revoked = mac.revoke(&revoke_request(&mac, "dana")).unwrap();
         assert!(revoked[0].v == islandmail_core::cert::VERSION_BOUND && revoked[0].check(&forked).is_err());
         assert!(pod.take_revocation(&revoked[0]).unwrap());
@@ -3768,7 +3771,7 @@ pub(crate) mod tests {
         assert_eq!(status(pod.revoke(&body)), 401);
         let x = Seed::generate();
         pod.store.put_identity_kem(&x.kem_record(None), false).unwrap();
-        assert!(pod.store.identity_kem(&x.public(), &strict).unwrap().is_none(), "a v1 key record counts as none, not an error");
+        assert!(pod.store.identity_kem(&x.public(), &strict, None).unwrap().is_none(), "a v1 key record counts as none, not an error");
         assert!(pod.bound_network(&strict).is_some(), "network_bound_only also makes the node sign bound");
     }
 
@@ -4246,7 +4249,7 @@ pub(crate) mod tests {
         assert!(e.message.contains("no ML-KEM key for node pod"), "{}", e.message);
         // The pod's identity record (sync `certs`) is enough to bootstrap: a hybrid wrap to its long-lived identity.
         for r in pod.kem_records() {
-            let bound = r.verify(&mac.members.read().unwrap()).unwrap().2;
+            let bound = r.verify(&mac.members.read().unwrap(), None).unwrap().2;
             mac.store.put_identity_kem(&r, bound).unwrap();
         }
         let p = mac.post(&bob, &msg).unwrap();

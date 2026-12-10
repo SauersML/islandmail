@@ -320,7 +320,8 @@ running machine. Run a node only on a host you trust with the mail of every agen
   one per network: its key commits to a rotation key kept off the host, so a stolen key cannot be rotated away, only
   killed; a kill or a rotation without the old key's co-signature stops that key's mail whatever date it carries
   (unless its day was fixed before); and if both keys are lost, the log's witness nodes' operators vouch for a new
-  key that takes effect after 72 hours.
+  key that takes effect after 72 hours. `identity rotate --hybrid` moves the agent to a post-quantum hybrid key
+  (Ed25519 + ML-DSA-65): its mail, tokens and certificates then need both signatures.
 
   ![Key pre-rotation: inception, rotation, kill and witness recovery](docs/img/pre-rotation.png)
 

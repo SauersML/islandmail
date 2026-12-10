@@ -1060,15 +1060,15 @@ impl Store {
     }
 
     /// The ML-KEM key an identity published, if this node has its record.
-    pub fn identity_kem(&self, key: &islandmail_core::keys::PublicKey, list: &islandmail_core::MemberList)
-                        -> Result<Option<islandmail_core::kem::KemPublic>> {
+    pub fn identity_kem(&self, key: &islandmail_core::keys::PublicKey, list: &islandmail_core::MemberList,
+                        hybrid: Option<&islandmail_core::sigs::KeySpec>) -> Result<Option<islandmail_core::kem::KemPublic>> {
         let db = self.db.lock().unwrap();
         let record: Option<String> = db.query_row("SELECT record FROM identity_kems WHERE key = ?",
             [islandmail_core::keys::fmt_key(key)], |row| row.get(0)).optional()?;
         drop(db);
         let Some(record) = record else { return Ok(None) };
         // A v1 record once the trust file takes only bound ones counts as no record (its identity re-issues it bound).
-        let Ok((signer, ek, _)) = serde_json::from_str::<islandmail_core::kem::IdentityKem>(&record)?.verify(list) else { return Ok(None) };
+        let Ok((signer, ek, _)) = serde_json::from_str::<islandmail_core::kem::IdentityKem>(&record)?.verify(list, hybrid) else { return Ok(None) };
         anyhow::ensure!(signer == *key, "stored ML-KEM key record is for another key");
         Ok(Some(ek))
     }

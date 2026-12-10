@@ -70,15 +70,18 @@ pub(crate) fn canonical_key(key: &str) -> Result<PublicKey> {
 
 /// Checks an issuance request `{name, key, ts, sig}` for the node `node`: valid name, canonical key, a timestamp within
 /// 5 minutes of `now_ms`, and the key's signature over the certify statement. Returns the agent key.
-pub fn check_issuance(name: &str, key: &str, ts: &str, sig: &str, node: &PublicKey, now_ms: i64, list: &MemberList)
-                      -> Result<PublicKey> {
+#[allow(clippy::too_many_arguments)]
+pub fn check_issuance(name: &str, key: &str, ts: &str, sig: &str, node: &PublicKey, now_ms: i64, list: &MemberList,
+                      hybrid: Option<&crate::sigs::KeySpec>) -> Result<PublicKey> {
     ensure!(valid_name(name), "invalid agent name");
     let k = canonical_key(key)?;
     keys::x25519_public(&k)?;
     let t = parse_ts(ts).ok_or_else(|| anyhow!("ts must be YYYY-MM-DDTHH:MM:SS.mmmZ"))?;
     ensure!((t - now_ms).abs() <= CERTIFY_SKEW_MS, "ts is more than 5 minutes from the node's clock");
-    let s = canonical_sig(sig)?;
-    ensure!(list.signed_by(&k, &s, |n| crate::statement(CERTIFY, n, &[name, key, &fmt_key(node), ts])).is_some(),
+    let s = b64u_decode(sig).filter(|s| b64u(s) == sig).ok_or_else(|| anyhow!("signature is not canonical base64url"))?;
+    let agent = crate::Agent { name: name.into(), sub: String::new(), key: k, homes: vec![], certs: vec![], pinned: false,
+                               hybrid: hybrid.filter(|h| h.id() == k).cloned() };
+    ensure!(agent.signed(list, &s, |n| crate::statement(CERTIFY, n, &[name, key, &fmt_key(node), ts])),
             "the proof is not signed by that key");
     Ok(k)
 }
@@ -222,16 +225,23 @@ mod tests {
         let key = fmt_key(&agent.public());
         let proof = |net: Option<&str>| b64u(&agent.sign(&crate::statement(CERTIFY, net, &["a.bob", &key, &fmt_key(&node.public()), &ts])));
         let (sig, v1) = (proof(Some(&l.network)), proof(None));
-        let check = |sig: &str, l: &MemberList| check_issuance("a.bob", &key, &ts, sig, &node.public(), now, l);
+        let check = |sig: &str, l: &MemberList| check_issuance("a.bob", &key, &ts, sig, &node.public(), now, l, None);
         assert_eq!(check(&sig, &l).unwrap(), agent.public());
         assert!(check(&proof(Some("another")), &l).is_err(), "a proof for another network");
         // Another node, another name, a stale time, someone else's key, a non-canonical signature.
-        assert!(check_issuance("a.bob", &key, &ts, &sig, &Seed::generate().public(), now, &l).is_err());
-        assert!(check_issuance("a.sue", &key, &ts, &sig, &node.public(), now, &l).is_err());
-        assert!(check_issuance("a.bob", &key, &ts, &sig, &node.public(), now + 400_000, &l).is_err());
-        assert!(check_issuance("a.bob", &fmt_key(&node.public()), &ts, &sig, &node.public(), now, &l).is_err());
-        assert!(check_issuance("a.bob", &key, &ts, &format!("{sig}="), &node.public(), now, &l).is_err());
-        assert!(check_issuance("all", &key, &ts, &sig, &node.public(), now, &l).is_err());
+        assert!(check_issuance("a.bob", &key, &ts, &sig, &Seed::generate().public(), now, &l, None).is_err());
+        assert!(check_issuance("a.sue", &key, &ts, &sig, &node.public(), now, &l, None).is_err());
+        assert!(check_issuance("a.bob", &key, &ts, &sig, &node.public(), now + 400_000, &l, None).is_err());
+        assert!(check_issuance("a.bob", &fmt_key(&node.public()), &ts, &sig, &node.public(), now, &l, None).is_err());
+        assert!(check_issuance("a.bob", &key, &ts, &format!("{sig}="), &node.public(), now, &l, None).is_err());
+        assert!(check_issuance("all", &key, &ts, &sig, &node.public(), now, &l, None).is_err());
+        // A key a log made hybrid proves itself with both halves only.
+        let spec = crate::sigs::KeyPair::new(agent.clone(), crate::sigs::SUITE_HYBRID).unwrap().spec();
+        let st = crate::statement(CERTIFY, Some(&l.network), &["a.bob", &key, &fmt_key(&node.public()), &ts]);
+        let hsig = b64u(&crate::sigs::agent_sign(&agent, true, &st));
+        assert!(check_issuance("a.bob", &key, &ts, &hsig, &node.public(), now, &l, Some(&spec)).is_ok());
+        assert!(check_issuance("a.bob", &key, &ts, &sig, &node.public(), now, &l, Some(&spec)).is_err(), "Ed25519 alone");
+        assert!(check_issuance("a.bob", &key, &ts, &hsig, &node.public(), now, &l, None).is_err());
         // A v1 proof (older client) is taken until network_bound_only.
         assert!(check(&v1, &l).is_ok());
         l.network_bound_only = true;

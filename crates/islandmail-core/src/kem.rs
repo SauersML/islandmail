@@ -134,7 +134,7 @@ impl Seed {
 
     /// The signed record of this identity's ML-KEM key, for peers to wrap to it: bound to `network`, or v1.
     pub fn kem_record(&self, network: Option<&str>) -> IdentityKem {
-        IdentityKem::issue(self, network)
+        IdentityKem::issue(self, false, network)
     }
 }
 
@@ -151,9 +151,10 @@ pub struct IdentityKem {
 }
 
 impl IdentityKem {
-    pub fn issue(seed: &Seed, network: Option<&str>) -> Self {
+    /// Signed by the seed's Ed25519 key, or by its hybrid key when its key event log made it hybrid.
+    pub fn issue(seed: &Seed, hybrid: bool, network: Option<&str>) -> Self {
         let mut r = IdentityKem { key: fmt_key(&seed.public()), mlkem: b64u(seed.kem().public().bytes()), sig: String::new() };
-        r.sig = b64u(&seed.sign(&r.bytes(network)));
+        r.sig = b64u(&crate::sigs::agent_sign(seed, hybrid, &r.bytes(network)));
         r
     }
 
@@ -166,7 +167,8 @@ impl IdentityKem {
 
     /// The signer, its key, and whether the record is bound to `list`'s network, if it is canonical and signed by
     /// `key` in a form `list` takes.
-    pub fn verify(&self, list: &crate::MemberList) -> Result<(PublicKey, KemPublic, bool)> {
+    /// `hybrid`: the key's full form when a key event log made it hybrid (then only a hybrid signature counts).
+    pub fn verify(&self, list: &crate::MemberList, hybrid: Option<&crate::sigs::KeySpec>) -> Result<(PublicKey, KemPublic, bool)> {
         let key = parse_key(&self.key)?;
         if fmt_key(&key) != self.key {
             bail!("noncanonical identity key");
@@ -177,7 +179,10 @@ impl IdentityKem {
         }
         let ek = KemPublic::from_bytes(&raw)?;
         let sig = b64u_decode(&self.sig).ok_or_else(|| anyhow!("bad ML-KEM key signature"))?;
-        let bound = list.signed_by(&key, &sig, |n| self.bytes(n)).ok_or_else(|| anyhow!("ML-KEM key signature does not verify"))?;
+        let bound = match hybrid.filter(|h| h.id() == key) {
+            Some(spec) => list.forms().find(|n| spec.verify(crate::sigs::AGENT_TAG, &self.bytes(*n), &sig)).map(|n| n.is_some()),
+            None => list.signed_by(&key, &sig, |n| self.bytes(n)),
+        }.ok_or_else(|| anyhow!("ML-KEM key signature does not verify"))?;
         Ok((key, ek, bound))
     }
 }
@@ -278,21 +283,25 @@ mod tests {
         assert_ne!(seed.kem().public(), Seed::generate().kem().public());
         let mut l = crate::members::tests::list(&[], &[&Seed::generate()]);
         let r = seed.kem_record(Some(&l.network));
-        assert_eq!(r.verify(&l).unwrap(), (seed.public(), seed.kem().public(), true));
+        assert_eq!(r.verify(&l, None).unwrap(), (seed.public(), seed.kem().public(), true));
         // Another identity's key under this one's name, or a changed key, does not verify.
         let mut forged = Seed::generate().kem_record(Some(&l.network));
         forged.key = r.key.clone();
-        assert!(forged.verify(&l).is_err());
+        assert!(forged.verify(&l, None).is_err());
         let mut changed = r.clone();
         changed.mlkem = b64u(Seed::generate().kem().public().bytes());
-        assert!(changed.verify(&l).is_err());
+        assert!(changed.verify(&l, None).is_err());
         // Bound to one network: refused on another. v1: taken until network_bound_only.
         let mut other = l.clone();
         other.network = b64u(&crate::random_bytes::<32>());
-        assert!(r.verify(&other).is_err());
-        assert!(!seed.kem_record(None).verify(&l).unwrap().2);
+        assert!(r.verify(&other, None).is_err());
+        assert!(!seed.kem_record(None).verify(&l, None).unwrap().2);
         l.network_bound_only = true;
-        assert!(seed.kem_record(None).verify(&l).is_err() && r.verify(&l).is_ok());
+        assert!(seed.kem_record(None).verify(&l, None).is_err() && r.verify(&l, None).is_ok());
+        // A key a log made hybrid: only a hybrid-signed record counts.
+        let spec = crate::sigs::KeyPair::new(seed.clone(), crate::sigs::SUITE_HYBRID).unwrap().spec();
+        let h = IdentityKem::issue(&seed, true, Some(&l.network));
+        assert!(h.verify(&l, Some(&spec)).is_ok() && r.verify(&l, Some(&spec)).is_err() && h.verify(&l, None).is_err());
         assert!(KemPublic::from_bytes(&[0u8; 100]).is_err());
     }
 }

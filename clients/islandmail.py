@@ -129,7 +129,19 @@ def agent_token(ident, node_key, ttl=REQUEST_TTL, network=None):
     claims = {"sub": ident["sub"], "name": ident["name"], "aud": node_key, "iat": _rfc3339(now),
               "exp": _rfc3339(now + ttl), "jti": b64u(os.urandom(18))}
     msg = json.dumps(claims, separators=(",", ":")).encode()
+    if ident.get("suite") == "hyb65":  # a v4h token: both halves, signed through the node binary (it has ML-DSA)
+        header = b"v4h.public."
+        sig = agent_sign(ident, pae(header, msg, b"", implicit(AGENT_TOKEN_IMPLICIT, network)))
+        return header.decode() + b64u(msg + sig)
     return paseto_v4_public_sign(bytes.fromhex(ident["seed"]), msg, b"", implicit(AGENT_TOKEN_IMPLICIT, network))
+
+
+def agent_sign(ident, msg):
+    # The identity's signature over msg: Ed25519, or both halves of a hybrid key (islandmail-node kel sign).
+    if ident.get("suite") != "hyb65":
+        return ed25519_sign(bytes.fromhex(ident["seed"]), msg)
+    sig = kel_tool(None, {"op": "sign", "seed": ident["seed"], "msg": b64u(msg)})["sig"]
+    return base64.urlsafe_b64decode(sig + "=" * (-len(sig) % 4))
 
 
 class Fail(Exception):
@@ -396,7 +408,7 @@ def certify(ident):
     seed = bytes.fromhex(ident["seed"])
     kid = "ed25519:" + b64u(ed25519_public(seed))
     st = statement("islandmail-certify", bound_network(node_info()), ident["name"], kid, key, ts)
-    body = {"name": ident["name"], "key": kid, "ts": ts, "sig": b64u(ed25519_sign(seed, st))}
+    body = {"name": ident["name"], "key": kid, "ts": ts, "sig": b64u(agent_sign(ident, st))}
     return http("POST", MAIL + "/api/agents", body)["cert"]
 
 
@@ -601,7 +613,7 @@ def key_left_log(ident, error):
         state = kel_state(ident["name"])
     except Fail:
         return ""
-    if not state or state.get("signing") == ident["id"]:
+    if not state or state.get("signing_id") == ident["id"]:
         return ""
     last = state["eras"][-1]
     what = ("its key was killed" if last.get("killed") else "it is frozen (its rotation key signed twice)"
@@ -955,7 +967,7 @@ def owner_step(action, config, arg, body, timeout=60, path=None):
 
 
 def node_exe(a):
-    exe = a.bin or shutil.which("islandmail-node")
+    exe = getattr(a, "bin", None) or shutil.which("islandmail-node")
     if not exe:
         raise Fail("islandmail-node is not on PATH: build it (cargo build --release -p islandmail-node) and pass --bin PATH")
     return exe
@@ -2700,10 +2712,10 @@ def settle_rotation(ident):
     if not p:
         return False
     state = kel_state(ident["name"])
-    if not state or state["sn"] < p["sn"] or state.get("key") != p["id"]:
+    if not state or state["sn"] < p["sn"] or state.get("id") != p["id"]:
         return False
     ident["previous"] = [{"seed": ident["seed"], "id": ident["id"]}]
-    ident.update(seed=p["seed"], id=p["id"])
+    ident.update(seed=p["seed"], id=p["id"], suite=p.get("suite", "ed25519"))
     del ident["pending"]
     remember_log(ident, state)
     save_identity(ident)
@@ -2808,7 +2820,9 @@ def cmd_identity_rotate(a):
     else:
         path, commitment = new_rotation_key(a, ident["name"], a.next_out)
     new_seed = os.urandom(32).hex()
-    new_id = kel_tool(a, {"op": "key", "seed": new_seed})["key"]
+    # Suites never go down along a log: after a hybrid key, the new key is hybrid too.
+    suite = "hyb65" if a.hybrid or state["key"].startswith("hyb65:") else "ed25519"
+    new_id = kel_tool(a, {"op": "key", "seed": new_seed, "suite": suite})["id"]
     # The revealed key is the one the log committed to; whoever holds it adds the R signature (sign-rotation).
     reveal = None
     local = [kf for kf in ([a.rotation_key] if a.rotation_key else []) if kf]
@@ -2820,13 +2834,13 @@ def cmd_identity_rotate(a):
             raise Fail("name the rotation key: --reveal KEY (identity show prints the committed one's hash; the "
                        "standby's file has the key) or --rotation-key FILE")
         reveal = a.reveal
-    req = {"op": "rotate", "head": state["head"], "seed": new_seed, "reveal": reveal, "next": commitment,
+    req = {"op": "rotate", "head": state["head"], "seed": new_seed, "suite": suite, "reveal": reveal, "next": commitment,
            "witnesses": witness_keys(a, state["witnesses"])}
     if not a.compromised:
         req["prior_seed"] = ident["seed"]  # co-signed: mail the old key signed before now still lands, for relay_days
     ev = kel_tool(a, req)["event"]
     # The node holds the new key from now on, so it signs and opens with it the moment the rotation stands.
-    ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of()}
+    ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "suite": suite}
     save_identity(ident)
     if path:
         print("next rotation key: %s\nmove it off this host" % path)
@@ -2928,13 +2942,16 @@ def cmd_identity_recover(a):
     else:
         path, commitment = new_rotation_key(a, ident["name"], a.next_out)
     new_seed = os.urandom(32).hex()
-    new_id = kel_tool(a, {"op": "key", "seed": new_seed})["key"]
-    ev = kel_tool(a, {"op": "recover", "head": state["head"], "seed": new_seed, "next": commitment,
+    # Suites never go down along a log: after a hybrid key, the new key is hybrid too.
+    suite = "hyb65" if a.hybrid or state["key"].startswith("hyb65:") else "ed25519"
+    new_id = kel_tool(a, {"op": "key", "seed": new_seed, "suite": suite})["id"]
+    ev = kel_tool(a, {"op": "recover", "head": state["head"], "seed": new_seed, "suite": suite, "next": commitment,
                       "witnesses": state["witnesses"]})["event"]
     if "seed" in ident:
-        ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "recovery": True}
+        ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "recovery": True,
+                            "suite": suite}
     else:
-        ident.update(seed=new_seed, id=new_id)
+        ident.update(seed=new_seed, id=new_id, suite=suite)
     save_identity(ident)
     if a.out:
         write_private(os.path.abspath(a.out), ev + "\n")
@@ -2963,8 +2980,8 @@ def cmd_identity_kill(a):
         raise Fail("%s has no key event log here: nothing to kill" % ident["name"])
     check_log(ident, state)
     other_networks(ident)
-    if state["key"] != ident["id"]:
-        raise Fail("the log's current key is %s, not this identity's %s" % (state["key"], ident["id"]))
+    if state["id"] != ident["id"]:
+        raise Fail("the log's current key is %s, not this identity's %s" % (state["id"], ident["id"]))
     req = {"op": "kill", "event": state["head"], "seed": ident["seed"]}
     if a.since:
         req["cutoff"] = int(datetime.datetime.strptime(a.since, "%Y-%m-%dT%H:%M:%SZ")
@@ -3165,6 +3182,8 @@ def main():
     binarg(p)
     p.set_defaults(fn=cmd_identity_incept)
     p = isub.add_parser("rotate", help="a new key; the rotation key adds its signature (here with --rotation-key, else on the standby)")
+    p.add_argument("--hybrid", action="store_true", help="the new key is post-quantum hybrid (Ed25519 + ML-DSA-65): "
+                   "it then signs through islandmail-node, and only nodes with key event logs verify it")
     p.add_argument("--reveal", metavar="KEY", help="the rotation key being used (its public key; the standby's file names it)")
     p.add_argument("--rotation-key", metavar="FILE", help="the rotation key file, when it is here: sign and submit now")
     p.add_argument("--next", metavar="COMMITMENT", help="the following rotation key, made on the standby (identity next)")
@@ -3188,6 +3207,7 @@ def main():
     p.add_argument("--wait", type=float, default=30)
     p.set_defaults(fn=cmd_identity_submit)
     p = isub.add_parser("recover", help="both keys lost: a new key, vouched by the witnesses' operators, after 72 hours")
+    p.add_argument("--hybrid", action="store_true", help="the new key is post-quantum hybrid (Ed25519 + ML-DSA-65)")
     p.add_argument("--next", metavar="COMMITMENT", help="the new rotation key, made on the standby (identity next)")
     p.add_argument("--next-out", help="no standby: write the new rotation key to this file")
     p.add_argument("--out", help="write the event for the operators to this file")

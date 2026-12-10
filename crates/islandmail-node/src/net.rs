@@ -654,7 +654,8 @@ impl Ctx {
         // Only records of identities this node may wrap to: a member node minting identities cannot fill the table.
         let known = node.known_identities();
         for record in trust.kems.iter().take(MAX_KEMS) {
-            let checked = record.verify(&node.members.read().unwrap()).and_then(|(key, _, bound)| {
+            let hybrid = islandmail_core::keys::parse_key(&record.key).ok().and_then(|k| node.kel_view().hybrid_key(&k));
+            let checked = record.verify(&node.members.read().unwrap(), hybrid.as_ref()).and_then(|(key, _, bound)| {
                 anyhow::ensure!(known.contains(&key), "not an identity this node knows");
                 node.store.put_identity_kem(record, bound)
             });
@@ -1441,7 +1442,7 @@ mod tests {
         let hybrid = reply.hybrid_key.context("peer did not publish a hybrid encryption key")?;
         let target = hybrid.verify(remote.id().as_bytes(), &network, islandmail_core::now_millis())?;
         assert_eq!(islandmail_core::b64u(&target.x), record.x25519, "the same epoch X25519 key in both records");
-        let published: Vec<_> = reply.kems.iter().map(|r| r.verify(&hosts[0].1.node.members.read().unwrap()).map(|(k, ..)| k)).collect::<Result<_>>()?;
+        let published: Vec<_> = reply.kems.iter().map(|r| r.verify(&hosts[0].1.node.members.read().unwrap(), None).map(|(k, ..)| k)).collect::<Result<_>>()?;
         assert!(published.contains(&reader.seed.public()) && published.contains(&agents[1].public()));
         let certs = reply.certs;
         assert!(certs.iter().any(|c| c.name == "a1"));

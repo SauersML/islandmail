@@ -140,10 +140,20 @@ impl KelView {
         self.states.get(&norm(name))
     }
 
-    /// The key that signs for `name` now, if a log speaks for it: None when the log has none (frozen, dead, killed,
-    /// or a hybrid key this release cannot use yet), Some(None) wrapped in the outer Some.
+    /// The key that signs for `name` now, if a log speaks for it: None when the log has none (frozen, dead or
+    /// killed), Some(None) wrapped in the outer Some.
     pub fn signing_key(&self, name: &str) -> Option<Option<PublicKey>> {
-        self.of(name).map(|s| s.signing_key().filter(|k| !k.is_hybrid()).map(|k| k.id()))
+        self.of(name).map(|s| s.signing_key().map(|k| k.id()))
+    }
+
+    /// The full key for `key` in whichever log has it, when that log made it hybrid.
+    pub fn hybrid_key(&self, key: &PublicKey) -> Option<islandmail_core::sigs::KeySpec> {
+        self.states.values().find_map(|s| s.era(key)).map(|e| e.key.clone()).filter(|k| k.is_hybrid())
+    }
+
+    /// The full key of `name`'s log for `key`, when the log made it hybrid: it signs only with both halves.
+    pub fn hybrid(&self, name: &str, key: &PublicKey) -> Option<islandmail_core::sigs::KeySpec> {
+        self.of(name).and_then(|s| s.era(key)).map(|e| e.key.clone()).filter(|k| k.is_hybrid())
     }
 }
 
@@ -165,7 +175,7 @@ fn agent_for(list: &MemberList, s: &State, k: PublicKey, certs: &[Cert], at_ms: 
     }
     let (homes, certs) = group.into_iter().unzip();
     Some(Agent { name: pin.map_or_else(|| s.name.clone(), |m| m.name.clone()), sub: s.sub.clone(), key: k, homes, certs,
-                 pinned: pin.is_some() })
+                 pinned: pin.is_some(), hybrid: s.era(&k).map(|e| e.key.clone()).filter(|k| k.is_hybrid()) })
 }
 
 /// The agents a log speaks for, at `at_ms`: entries for the log's earlier keys go, and the key allowed at that time
@@ -176,6 +186,10 @@ pub fn apply(view: &KelView, list: &MemberList, mut agents: Vec<Agent>, certs: &
         let era_keys: HashSet<PublicKey> = s.eras.iter().map(|e| e.key.id()).collect();
         let keep = allowed(s);
         agents.retain(|a| !(same(&a.name, &s.name) && era_keys.contains(&a.key) && !keep.contains(&a.key)));
+        // A key the log made hybrid signs only with both halves, however the agent entry came about.
+        for a in agents.iter_mut().filter(|a| same(&a.name, &s.name) && keep.contains(&a.key)) {
+            a.hybrid = s.era(&a.key).map(|e| e.key.clone()).filter(|k| k.is_hybrid());
+        }
         for k in keep {
             if agents.iter().any(|a| same(&a.name, &s.name) && a.key == k) { continue; }
             // The log's key for a pinned name: the pin entry with this key (its homes from certificates for it).
@@ -232,7 +246,7 @@ impl Node {
 
     /// The roster under the logs: each name a log speaks for keeps only the log's signing key.
     pub(crate) fn kel_roster(&self, view: &KelView, list: &MemberList, base: Vec<Agent>, certs: &[Cert]) -> Vec<Agent> {
-        apply(view, list, base, certs, i64::MAX, &|s| s.signing_key().filter(|k| !k.is_hybrid()).map(|k| k.id()).into_iter().collect())
+        apply(view, list, base, certs, i64::MAX, &|s| s.signing_key().map(|k| k.id()).into_iter().collect())
     }
 
     /// The agents to check a message dated `ts_ms` against, judged at `cut` (`Standing::revocation_cut`: when a
@@ -246,7 +260,7 @@ impl Node {
         let relay = self.relay_ms();
         let at = ts_ms.max(0) as u64;
         apply(&view, list, agents, certs, ts_ms, &|s| {
-            s.eras.iter().filter(|e| !e.key.is_hybrid()).filter(|e| {
+            s.eras.iter().filter(|e| {
                 let stolen = [e.killed, e.until.filter(|(_, how)| *how != Ended::CosignedRotation).map(|(t, _)| t)];
                 stolen.into_iter().flatten().min().is_none_or(|t| (cut as i128) < t as i128) && match s.key_use(&e.key.id(), at) {
                     KeyUse::Current => true,
@@ -568,7 +582,8 @@ impl Node {
         Ok(Some(json!({
             "name": s.name, "sub": s.sub, "aid": kel::fmt_aid(&s.aid), "sn": s.sn, "digest": b64u(&s.digest),
             "key": s.key.to_text(), "next": b64u(&s.next), "status": format!("{:?}", s.status).to_lowercase(),
-            "signing": s.signing_key().map(|k| k.to_text()),
+            "signing": s.signing_key().map(|k| k.to_text()), "id": fmt_key(&s.key.id()),
+            "signing_id": s.signing_key().map(|k| fmt_key(&k.id())),
             "witnesses": s.witnesses.nodes.iter().map(fmt_key).collect::<Vec<_>>(), "tr": s.witnesses.tr, "tv": s.witnesses.tv,
             "pending_recovery": s.pending_recovery.map(|t| islandmail_core::ts_from_millis(t as i64)),
             "eras": s.eras.iter().map(|e| json!({
@@ -689,24 +704,37 @@ pub fn describe(o: &Object) -> Value {
 pub fn command(input: &str) -> Result<Value> {
     let v: Value = serde_json::from_str(input).map_err(|e| anyhow!("expected one JSON request on stdin: {e}"))?;
     let now = islandmail_core::now_millis().max(0) as u64;
-    let keypair = |k: &str| -> Result<islandmail_core::sigs::KeyPair> { Ok(islandmail_core::sigs::KeyPair::ed25519(seed_of(&v, k)?)) };
+    // A seed as the key of the given suite (an existing key's suite comes from the event that names it).
+    let keypair_as = |k: &str, of: &islandmail_core::sigs::KeySpec| islandmail_core::sigs::KeyPair::new(seed_of(&v, k)?, of.suite());
+    // The new current key of a rotation or recovery, and `key`'s: hybrid when "suite" is "hyb65".
+    let suite = match v["suite"].as_str() {
+        None | Some("ed25519") => islandmail_core::sigs::SUITE_ED25519,
+        Some("hyb65") => islandmail_core::sigs::SUITE_HYBRID,
+        Some(s) => bail!("unknown suite {s:?} (ed25519, hyb65)"),
+    };
+    let new_key = |k: &str| islandmail_core::sigs::KeyPair::new(seed_of(&v, k)?, suite);
     Ok(match arg(&v, "op")? {
         "key" => {
-            let spec = keypair("seed")?.spec();
-            json!({ "key": spec.to_text(), "commitment": b64u(&kel::commitment(&spec)) })
+            let spec = new_key("seed")?.spec();
+            json!({ "key": spec.to_text(), "id": fmt_key(&spec.id()), "commitment": b64u(&kel::commitment(&spec)) })
+        }
+        "sign" => {
+            // An agent signature by a hybrid key (tokens, certify proofs): the client has no ML-DSA of its own.
+            let msg = islandmail_core::b64u_decode(arg(&v, "msg")?).ok_or_else(|| anyhow!("\"msg\" is not base64url"))?;
+            json!({ "sig": b64u(&islandmail_core::sigs::agent_sign(&seed_of(&v, "seed")?, true, &msg)) })
         }
         "incept" => {
-            let k = keypair("seed")?;
+            let k = islandmail_core::sigs::KeyPair::ed25519(seed_of(&v, "seed")?);
             let mut e = Event::inception(network_bytes(arg(&v, "network")?)?, arg(&v, "name")?, arg(&v, "sub")?, &k.spec(), digest_of(&v, "next")?, witnesses_of(&v)?, now)?;
             e.sign(kel::ROLE_KEY, &k);
             json!({ "event": b64u(&e.encode()), "aid": kel::fmt_aid(&e.aid) })
         }
         "rotate" => {
             let head = event_of(&v, "head")?;
-            let k = keypair("seed")?;
+            let k = new_key("seed")?;
             let reveal = islandmail_core::sigs::KeySpec::from_text(arg(&v, "reveal")?)?;
             ensure!(kel::commitment(&reveal) == *head.next(), "that is not the rotation key the log committed to");
-            let prior = v.get("prior_seed").filter(|s| !s.is_null()).map(|_| keypair("prior_seed")).transpose()?;
+            let prior = v.get("prior_seed").filter(|s| !s.is_null()).map(|_| keypair_as("prior_seed", head.key())).transpose()?;
             if let Some(p) = &prior {
                 ensure!(p.spec() == *head.key(), "prior_seed is not the key the log's last event set");
             }
@@ -722,8 +750,8 @@ pub fn command(input: &str) -> Result<Value> {
         }
         "sign-rotation" => {
             let mut e = event_of(&v, "event")?;
-            let r = keypair("seed")?;
             let Payload::Rotation { reveal, .. } = &e.payload else { bail!("not a rotation") };
+            let r = keypair_as("seed", reveal)?;
             ensure!(*reveal == r.spec(), "this seed is not the key the rotation reveals");
             e.sign(kel::ROLE_REVEAL, &r);
             e.check_signatures()?;
@@ -731,7 +759,7 @@ pub fn command(input: &str) -> Result<Value> {
         }
         "recover" => {
             let head = event_of(&v, "head")?;
-            let k = keypair("seed")?;
+            let k = new_key("seed")?;
             let mut e = Event { net: head.net, aid: head.aid, sn: head.sn + 1, prev: head.digest(), ts: now,
                                 payload: Payload::Recovery { key: k.spec(), next: digest_of(&v, "next")?,
                                                              witnesses: witnesses_of(&v)?, eff: now + kel::RECOVERY_WAIT_MS },
@@ -742,7 +770,7 @@ pub fn command(input: &str) -> Result<Value> {
         "kill" => {
             let e = event_of(&v, "event")?;
             let cutoff = v["cutoff"].as_u64().unwrap_or(now).min(now);
-            let k = kel::Kill::sign(&keypair("seed")?, &e, now, cutoff)?;
+            let k = kel::Kill::sign(&keypair_as("seed", e.key())?, &e, now, cutoff)?;
             json!({ "kill": b64u(&k.encode()) })
         }
         "show" => describe(&Object::decode(&islandmail_core::b64u_decode(arg(&v, "object")?).ok_or_else(|| anyhow!("not base64url"))?)?),
@@ -1108,5 +1136,49 @@ mod tests {
         node.refresh();
         assert!(node.kel_view().of("a.alice").is_none());
         node.verify(&agent_token(&fresh, &node.seed.public())).unwrap();
+    }
+
+    #[test]
+    fn after_a_rotation_to_a_hybrid_key_every_agent_signature_needs_both_halves() {
+        let (mac, pod, _ops, _list) = homes();
+        let dana = Seed::generate();
+        hold(&mac, "dana", &dana);
+        mac.certify_identities();
+        pod.take_cert(&mac.store.cert(&fmt_key(&mac.me()), &fmt_key(&dana.public())).unwrap().unwrap()).unwrap();
+        let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let icp = incept(&mac, "dana", "agent:dana", &dana, &r1, Witnesses::default());
+        mac.take_kel(&icp.encode(), true).unwrap();
+        pod.take_kel(&icp.encode(), true).unwrap();
+        // Rotation to a hybrid key (Ed25519 + ML-DSA-65), co-signed.
+        let hyb = KeyPair::new(k1.clone(), islandmail_core::sigs::SUITE_HYBRID).unwrap();
+        let mut rot = Event { net: icp.net, aid: icp.aid, sn: 1, prev: icp.digest(), ts: now(),
+                              payload: Payload::Rotation { reveal: KeyPair::ed25519(r1.clone()).spec(), key: hyb.spec(),
+                                                           next: commitment(&KeyPair::ed25519(r2.clone()).spec()),
+                                                           witnesses: Witnesses::default(), cosigned: true },
+                              sigs: vec![] };
+        rot.sign(ROLE_KEY, &hyb);
+        rot.sign(ROLE_REVEAL, &KeyPair::ed25519(r1.clone()));
+        rot.sign(ROLE_PRIOR, &KeyPair::ed25519(dana.clone()));
+        hold(&mac, "dana", &k1);
+        mac.take_kel(&rot.encode(), true).unwrap();
+        pod.take_kel(&rot.encode(), true).unwrap();
+        // The home node certifies it with a hybrid proof; the certificate carries the agent's home to pod.
+        mac.certify_identities();
+        let cert = mac.store.cert(&fmt_key(&mac.me()), &fmt_key(&k1.public())).unwrap().expect("certified the hybrid key");
+        pod.take_cert(&cert).unwrap();
+        // Tokens: only v4h.
+        let tok = |hybrid| islandmail_core::agent_token::mint_as(&k1, hybrid, None, "dana", "agent:dana", &mac.me(), now() as i64, 600);
+        let who = mac.verify(&tok(true)).unwrap();
+        assert!(mac.verify(&tok(false)).is_err(), "the Ed25519 half alone");
+        // Mail: the home node signs with both halves; another node verifies it, and refuses an Ed25519-only copy.
+        let posted = mac.post(&who, &json!({ "to": "all", "text": "post-quantum hello" })).unwrap();
+        let raw = mac.store.envelopes(std::slice::from_ref(&posted.row.env_id)).unwrap().remove(0);
+        let env: islandmail_core::Envelope = serde_json::from_str(&raw).unwrap();
+        assert!(pod.ingest(env).unwrap().is_some(), "pod verifies the hybrid sender signature");
+        // Its ML-KEM key record is hybrid-signed, and pod takes only that form for the key.
+        let rec = mac.kem_records().into_iter().find(|r| r.key == fmt_key(&k1.public())).unwrap();
+        let list = pod.members.read().unwrap().clone();
+        let spec = pod.kel_view().hybrid_key(&k1.public());
+        assert!(rec.verify(&list, spec.as_ref()).is_ok() && k1.kem_record(None).verify(&list, spec.as_ref()).is_err());
     }
 }
