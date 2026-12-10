@@ -54,7 +54,7 @@ fuzz_target!(|data: &[u8]| {
     if e.v >= 2 {
         e.id = e.id_v2();
     }
-    e.sig = b64u(&world::node_b().sign(&e.signing_bytes()));
+    e.sig = b64u(&world::node_b().sign(&e.signing_bytes(Some(&l.network))));
     let checked = e.check(&l, NOW).is_ok();
     let _ = e.wraps();
     for key in &keys {
@@ -70,7 +70,7 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(e.open_with(&o.ck).unwrap().header, o.header);
     }
     let again: Envelope = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
-    assert_eq!(again.signing_bytes(), e.signing_bytes());
+    assert_eq!(again.signing_bytes(Some(&l.network)), e.signing_bytes(Some(&l.network)));
     // The unmodified envelope opens for both of its recipients and for no one else.
     if data.is_empty() {
         assert!(base.content_key_by(&keys[..1]).unwrap().is_some() && base.content_key_by(&keys[1..2]).unwrap().is_some());

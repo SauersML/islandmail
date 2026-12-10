@@ -170,13 +170,38 @@ def main():
         rc, out, err = cl("a", "identity", "show")
         check("identity show prints the log", rc == 0 and "sn 2" in out and "live" in out, out + err)
 
+        # Post-quantum: a rotation to a hybrid key (Ed25519 + ML-DSA-65). Tokens, certify proofs and mail then carry
+        # both halves (the client signs through islandmail-node), and every node verifies both.
+        next3h = os.path.join(offhost, "alice-next-3h.json")
+        rc, out, err = cl("a", "identity", "rotate", "--hybrid", "--rotation-key", next3, "--next-out", next3h, "--wait", "60")
+        check("alice rotates to a hybrid key", rc == 0 and "rotated to" in out and ident().get("suite") == "hyb65", out + err)
+        next3 = next3h
+        check("the log's key is hybrid on every node", wait_for(lambda: all((state(h) or {}).get("signing", "").startswith("hyb65:")
+                                                                         for h in hosts), timeout=30)[0])
+        rc, out, err = cl("a", "whoami")
+        check("alice signs in with a v4h token", rc == 0, err[-300:])
+        rc, out, err = cl("a", "send", "--to", "bob", "hybrid hello")
+        check("alice writes with both halves", rc == 0, err[-200:])
+
+        def bob_reads(text):
+            rc, out, _ = cl("b", "read", "--json", "--latest", "20")
+            return rc == 0 and any(m.get("text") == text for m in json.loads(out))
+        check("bob reads it at b (the hybrid signature verified there)", wait_for(lambda: bob_reads("hybrid hello"), timeout=40, every=0.5)[0])
+        i = ident()
+        i["suite"] = "ed25519"
+        write_private_json(ident_path, i)
+        rc, out, err = cl("a", "whoami")
+        check("a classical token by the hybrid key is refused", rc != 0, err[-200:])
+        i["suite"] = "hyb65"
+        write_private_json(ident_path, i)
+
         # A rolled-back node (or another node's URL) is caught.
         i = ident()
         i["kel"][trust["network"]]["sn"] = 7
         write_private_json(ident_path, i)
         rc, out, err = cl("a", "identity", "show")
         check("a node behind the identity's log is refused", rc != 0 and "rolled back" in err, err[-200:])
-        i["kel"][trust["network"]]["sn"] = 2
+        i["kel"][trust["network"]]["sn"] = 3
         write_private_json(ident_path, i)
 
         rc, out, err = cl("a", "identity", "kill")

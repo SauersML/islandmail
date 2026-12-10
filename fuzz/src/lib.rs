@@ -52,6 +52,7 @@ pub fn list(seq: u64) -> MemberList {
             NodeEntry { name: "nb".into(), key: fmt_key(&node_b().public()), addrs: vec![], names: vec!["d.".into()] },
         ],
         relays: vec![],
+        network_bound_only: false,
     }
 }
 

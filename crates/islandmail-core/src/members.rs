@@ -59,6 +59,19 @@ pub struct Agent {
     /// One live certificate per home.
     pub certs: Vec<Cert>,
     pub pinned: bool,
+    /// The full key when its key event log made it hybrid: it then signs only with both halves (`signed_by_agent`).
+    pub hybrid: Option<crate::sigs::KeySpec>,
+}
+
+impl Agent {
+    /// Whether `sig` is this agent's signature over one of the list's forms of `bytes` (`MemberList::signed_by`):
+    /// Ed25519 over the bytes themselves, or for a hybrid key both halves under `sigs::AGENT_TAG`.
+    pub fn signed(&self, list: &MemberList, sig: &[u8], bytes: impl Fn(Option<&str>) -> Vec<u8>) -> bool {
+        match &self.hybrid {
+            Some(spec) => list.forms().any(|n| spec.verify(crate::sigs::AGENT_TAG, &bytes(n), sig)),
+            None => list.signed_by(&self.key, sig, bytes).is_some(),
+        }
+    }
 }
 
 pub fn named<'a>(agents: &'a [Agent], name: &'a str) -> impl Iterator<Item = &'a Agent> + 'a {
@@ -207,7 +220,7 @@ impl MemberList {
         let agent = |name, sub, key, pinned, mut group: Vec<(PublicKey, Cert)>| {
             group.sort_unstable_by_key(|(node, _)| *node);
             let (homes, certs) = group.into_iter().unzip();
-            Agent { name, sub, key, homes, certs, pinned }
+            Agent { name, sub, key, homes, certs, pinned, hybrid: None }
         };
         let mut out = Vec::new();
         for m in &self.members {

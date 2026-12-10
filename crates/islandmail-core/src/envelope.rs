@@ -506,7 +506,7 @@ impl Envelope {
         if b64u(&s) != *sig {
             bail!("sender signature is not canonical base64url");
         }
-        if !keys::verify(&k, &st, &s) {
+        if !m.hybrid.as_ref().map_or_else(|| keys::verify(&k, &st, &s), |spec| spec.verify(crate::sigs::AGENT_TAG, &st, &s)) {
             bail!("sender signature does not verify");
         }
         self.check_body(h, &o.body)?;

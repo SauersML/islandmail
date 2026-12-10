@@ -157,6 +157,19 @@ fn hybrid_message(tag: &[u8], spec: &KeySpec, msg: &[u8]) -> Vec<u8> {
     pae(&[HYBRID_SIG_TAG, tag, &spec.encode(), msg])
 }
 
+/// The tag of agent signatures (envelopes, tokens, certify proofs) by a hybrid key. An Ed25519 key signs those bytes
+/// themselves, as before key event logs.
+pub const AGENT_TAG: &[u8] = b"islandmail/agent/v1";
+
+/// An agent's signature over `msg` with its current key: Ed25519 alone, or hybrid when its log made the key hybrid.
+pub fn agent_sign(seed: &Seed, hybrid: bool, msg: &[u8]) -> Vec<u8> {
+    if hybrid {
+        KeyPair::new(seed.clone(), SUITE_HYBRID).expect("hybrid key from a seed").sign(AGENT_TAG, msg)
+    } else {
+        seed.sign(msg).to_vec()
+    }
+}
+
 /// A private identity key of either suite: the 32-byte seed and its suite. Never printed.
 #[derive(Clone)]
 pub struct KeyPair {

@@ -82,6 +82,13 @@ fn valid_jti(j: &str) -> bool {
 
 /// Mints a token for `node`. `lifetime_s` is clamped to 1 s .. 24 h.
 pub fn mint(seed: &Seed, network: Option<&str>, name: &str, sub: &str, node: &PublicKey, now_ms: i64, lifetime_s: i64) -> String {
+    mint_as(seed, false, network, name, sub, node, now_ms, lifetime_s)
+}
+
+/// As `mint`, by the seed's hybrid key when `hybrid` (a `v4h` token).
+#[allow(clippy::too_many_arguments)]
+pub fn mint_as(seed: &Seed, hybrid: bool, network: Option<&str>, name: &str, sub: &str, node: &PublicKey, now_ms: i64,
+               lifetime_s: i64) -> String {
     let life = lifetime_s.clamp(1, MAX_LIFETIME_S);
     let c = Claims {
         sub: sub.into(),
@@ -92,7 +99,7 @@ pub fn mint(seed: &Seed, network: Option<&str>, name: &str, sub: &str, node: &Pu
         nbf: None,
         jti: crate::b64u(&crate::random_bytes::<18>()),
     };
-    paseto::sign(seed, &serde_json::to_vec(&c).expect("claims serialize"), &implicit(IMPLICIT, network))
+    paseto::sign_as(seed, hybrid, &serde_json::to_vec(&c).expect("claims serialize"), &implicit(IMPLICIT, network))
 }
 
 /// Checks a token presented to the node whose key is `node`, now: format, the signer is the member's key on the list
@@ -116,7 +123,7 @@ pub fn verify(token: &str, agents: &[Agent], node: &PublicKey, now_ms: i64, list
     }
     let mut last = String::new();
     let (m, msg) = candidates.into_iter().flat_map(|a| list.forms().map(move |n| (a, n)))
-        .find_map(|(a, n)| paseto::verify(token, &a.key, &implicit(IMPLICIT, n)).map_err(|e| last = e.to_string()).ok().map(|msg| (a, msg)))
+        .find_map(|(a, n)| paseto::verify_as(token, &a.key, a.hybrid.as_ref(), &implicit(IMPLICIT, n)).map_err(|e| last = e.to_string()).ok().map(|msg| (a, msg)))
         .ok_or_else(|| bad(format!("{last} (agent tokens are signed by the agent's pinned or certified key)")))?;
     let c: Claims = serde_json::from_slice(&msg).map_err(|_| bad("claims are not the expected JSON"))?;
     // The agent's sub, exactly: a renamed or re-enrolled agent's old token is not this agent's.
@@ -184,6 +191,27 @@ mod tests {
 
     fn net() -> MemberList {
         list(&[], &[&Seed::generate()])
+    }
+
+    #[test]
+    fn a_hybrid_key_signs_only_v4h_tokens_and_an_ed25519_key_only_v4() {
+        let (alice, node) = (Seed::generate(), Seed::generate());
+        let l = list(&[("a.alice", &alice)], &[&node]);
+        let classical = l.agents(&[], &|_| None, 0);
+        let mut hybrid = classical.clone();
+        hybrid[0].hybrid = Some(crate::sigs::KeyPair::new(alice.clone(), crate::sigs::SUITE_HYBRID).unwrap().spec());
+        let v4 = mint(&alice, Some(&l.network), "a.alice", "agent:a.alice@test", &node.public(), NOW, 60);
+        let v4h = mint_as(&alice, true, Some(&l.network), "a.alice", "agent:a.alice@test", &node.public(), NOW, 60);
+        assert!(v4h.starts_with(paseto::HYBRID_HEADER) && v4h.len() < MAX_TOKEN);
+        assert!(verify(&v4h, &hybrid, &node.public(), NOW, &l).is_ok());
+        assert!(verify(&v4, &hybrid, &node.public(), NOW, &l).is_err(), "the Ed25519 half alone, as a v4 token");
+        assert!(verify(&v4h, &classical, &node.public(), NOW, &l).is_err(), "a v4h token for a key no log made hybrid");
+        assert!(verify(&v4, &classical, &node.public(), NOW, &l).is_ok());
+        // The Ed25519 half cut out of a v4h token and presented as v4 does not verify either.
+        let raw = crate::b64u_decode(&v4h[paseto::HYBRID_HEADER.len()..]).unwrap();
+        let n = raw.len() - crate::sigs::HYBRID_SIG_LEN;
+        let cut = format!("{}{}", paseto::HEADER, crate::b64u(&[&raw[..n], &raw[n..n + 64]].concat()));
+        assert!(verify(&cut, &classical, &node.public(), NOW, &l).is_err());
     }
 
     #[test]

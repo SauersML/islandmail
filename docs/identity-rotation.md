@@ -3,7 +3,7 @@
 Status: core formats and verification (`islandmail-core` `kel`, `sigs`) and the node (release A: it verifies, stores,
 replicates and follows logs, receipts as a witness, honors kills; `islandmail-node kel` builds events) are implemented;
 client commands (`islandmail.py identity`) and operator vouches (`identity vouch`, `POST /api/kel/vouches`) are implemented too.
-Hybrid current keys sign from release C. Issue #42. Step 4 of the post-quantum plan, after post-quantum transport (#48), the
+Hybrid current keys sign (release C: `identity rotate --hybrid`). Issue #42. Step 4 of the post-quantum plan, after post-quantum transport (#48), the
 hybrid key wrap (#49) and forward secrecy via rotating node keys.
 
 ## Problem
@@ -314,8 +314,11 @@ from a key they have no reason to think leaked; an agent whose key may have leak
 ## What a key state change does
 
 In release A (as built): the roster keeps, for each name a log speaks for, only the log's signing key; pins and
-certificates for its earlier keys stop counting (`kel::apply`). A hybrid current key signs nothing until release C (no
-envelope, token or certify proof carries a hybrid signature yet). The identity file may hold a rotation the agent made
+certificates for its earlier keys stop counting (`kel::apply`). A key the log made hybrid signs every agent
+signature with both halves under `sigs::AGENT_TAG` (envelope sender signatures, `v4h` agent tokens, certify proofs and
+its ML-KEM key record), and a node refuses an Ed25519-only one by it (`Agent::hybrid`, set from the log; release C).
+The client has no ML-DSA: it signs tokens and proofs through `islandmail-node kel` (op `sign`), and a log's suite never
+goes down, so after a hybrid key every rotation and recovery is to a hybrid key. The identity file may hold a rotation the agent made
 and its witnesses have not receipted yet (`"pending": {"seed": …}`): the node holds that key too, so it opens and signs
 with it as soon as the rotation stands. A log's keys read as one: mail sealed to any key the log had stays visible to its current key (the
 store's `reads_as`), so an agent keeps its history across rotations and recoveries.
@@ -420,8 +423,10 @@ in, signature out), as it already runs the binary for `keygen` and `pubkey`.
    - *None*: allowed, with a warning that the identity then has no protection against a stolen key beyond kill.
 4. **Witnesses.** The client proposes up to 5 nodes from the home node's trust file other than nodes holding the
    seed, with `tr`, `tv` from the rule; the operator confirms or edits. Fewer than 2 such nodes gives `n = 0`.
-5. Release B: clients incept by default on first use; nodes require the current key for agents with a KEL. Release C:
-   rotations to hybrid keys, once envelope sender signatures, certify proofs and tokens take hybrid signatures.
+5. Release B: clients incept by default on first use; nodes require the current key for agents with a KEL. Release C
+   (built): rotations to hybrid keys; envelope sender signatures, certify proofs, tokens and ML-KEM key records by a
+   hybrid key carry both halves. Nodes without key event logs do not verify them, so an agent moves to hybrid once
+   its network's nodes run a KEL-aware build.
 
 ## Tests to write
 

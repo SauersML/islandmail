@@ -37,32 +37,54 @@ pub fn pae(pieces: &[&[u8]]) -> Vec<u8> {
     out
 }
 
+/// The same token shape for a hybrid key (PASETO has no post-quantum version): `v4h.public.` + b64u(message ||
+/// hybrid signature over the same PAE input, `sigs::AGENT_TAG`).
+pub const HYBRID_HEADER: &str = "v4h.public.";
+
 pub fn sign(seed: &Seed, message: &[u8], implicit: &[u8]) -> String {
-    let sig = seed.sign(&pae(&[HEADER.as_bytes(), message, b"", implicit]));
-    format!("{HEADER}{}", B64.encode([message, &sig[..]].concat()))
+    sign_as(seed, false, message, implicit)
 }
 
-/// (message, signature) of a token without a footer (this implementation signs none and accepts none).
-fn split(token: &str) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
-    let body = token.strip_prefix(HEADER).ok_or("not a v4.public token")?;
+/// A token signed by `seed`'s Ed25519 key, or by its hybrid key (`v4h`).
+pub fn sign_as(seed: &Seed, hybrid: bool, message: &[u8], implicit: &[u8]) -> String {
+    let header = if hybrid { HYBRID_HEADER } else { HEADER };
+    let sig = crate::sigs::agent_sign(seed, hybrid, &pae(&[header.as_bytes(), message, b"", implicit]));
+    format!("{header}{}", B64.encode([message, &sig[..]].concat()))
+}
+
+/// (header, message, signature) of a token without a footer (this implementation signs none and accepts none).
+fn split(token: &str) -> Result<(&'static str, Vec<u8>, Vec<u8>), &'static str> {
+    let (header, len) = if token.starts_with(HYBRID_HEADER) { (HYBRID_HEADER, crate::sigs::HYBRID_SIG_LEN) } else { (HEADER, SIG_LEN) };
+    let body = token.strip_prefix(header).ok_or("not a v4.public token")?;
     let mut raw = B64.decode(body).map_err(|_| "malformed token")?;
-    if raw.len() < SIG_LEN {
+    if raw.len() < len {
         return Err("malformed token");
     }
-    let sig = raw.split_off(raw.len() - SIG_LEN);
-    Ok((raw, sig))
+    let sig = raw.split_off(raw.len() - len);
+    Ok((header, raw, sig))
 }
 
 /// The message, unverified: only to read which key should verify it. Never act on it before `verify` succeeds.
 pub fn peek(token: &str) -> Result<Vec<u8>, &'static str> {
-    Ok(split(token)?.0)
+    Ok(split(token)?.1)
 }
 
 /// Verifies a v4.public token with no footer against `key` and the implicit assertion. Returns the signed message.
 pub fn verify(token: &str, key: &PublicKey, implicit: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let (m, s) = split(token)?;
-    if !keys::verify(key, &pae(&[HEADER.as_bytes(), &m, b"", implicit]), &s) {
-        return Err("signature does not verify");
+    verify_as(token, key, None, implicit)
+}
+
+/// As `verify`; a hybrid key (`hybrid`) verifies only `v4h` tokens, with both halves, and an Ed25519 key only `v4`.
+pub fn verify_as(token: &str, key: &PublicKey, hybrid: Option<&crate::sigs::KeySpec>, implicit: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let (header, m, s) = split(token)?;
+    let input = pae(&[header.as_bytes(), &m, b"", implicit]);
+    let ok = match hybrid {
+        Some(spec) => header == HYBRID_HEADER && spec.verify(crate::sigs::AGENT_TAG, &input, &s),
+        None => header == HEADER && keys::verify(key, &input, &s),
+    };
+    if !ok {
+        return Err(if hybrid.is_some() == (header == HYBRID_HEADER) { "signature does not verify" }
+                   else { "a hybrid key signs v4h tokens, an Ed25519 key v4 tokens" });
     }
     Ok(m)
 }
