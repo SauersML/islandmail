@@ -76,9 +76,14 @@ def check(name, ok, detail=""):
     return ok
 
 
+_TEMP = set()
+
+
 def work_directory(path):
     if not path:
-        return tempfile.mkdtemp(prefix="islandmail-")
+        path = tempfile.mkdtemp(prefix="islandmail-")
+        _TEMP.add(path)
+        return path
     path = os.path.abspath(path)
     os.makedirs(path, mode=0o700, exist_ok=False)
     return path
@@ -191,10 +196,10 @@ def suite_args(*paths, **numbers):
 
 
 def report(work):
-    # The summary and the exit code; a passing run leaves no folder behind.
+    # The summary and the exit code. A passing run removes its own temporary folder; a --workdir the caller named stays.
     failed = [r for r in RESULTS if not r[1]]
     print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
-    if not failed:
+    if not failed and work in _TEMP:
         shutil.rmtree(work, ignore_errors=True)
     sys.exit(1 if failed else 0)
 
