@@ -60,6 +60,8 @@ enum Req {
     /// A page of a settled day's anchored id set (`Store::anchored_ids`), to prove a fixed day. Only to `day_anchors`
     /// peers.
     DayIds { day: String, after: String },
+    /// The receipts the peer holds for this node, having taken `ack` (message, agent, kind) from its last answer.
+    Receipts { ack: Vec<crate::store::ReceiptKey> },
 }
 
 const ANCHOR_DAYS_PER_REQ: usize = 16;
@@ -104,6 +106,12 @@ struct Resp {
     day_anchors: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     anchors: Vec<islandmail_core::anchor::Anchor>,
+    /// For `certs`: this node fetches its agents' receipts with `receipts` (older builds take them as mail).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fetches_receipts: bool,
+    /// For `receipts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held: Vec<crate::store::HeldReceipt>,
 }
 
 /// The TLS key exchange peer connections use: hybrid X25519 + ML-KEM-768 (post-quantum), so recorded peer traffic
@@ -374,12 +382,22 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         Req::Certs => {
             r.receipts = !node.opts.no_receipts; // a node with receipts off counts as one that sends none
             r.day_anchors = true;
+            r.fetches_receipts = r.receipts;
             r.encryption_key = node.current_encryption_key();
             r.hybrid_key = node.current_hybrid_key();
             r.kems = node.kem_records();
             let epoch = islandmail_core::now_millis().div_euclid(islandmail_core::node_key::ROTATION_MS);
             r.hybrid_keys = node.store.hybrid_keys_at(epoch, MAX_HYBRID_KEYS)?;
             (r.certs, r.revocations, r.more_trust) = node.store.sync_trust(None, crate::store::MAX_SYNC_CERTS)?;
+        }
+        Req::Receipts { mut ack } => {
+            // A peer that fetches reads and sends them (a node with receipts off fetches none), even if this node
+            // never reaches it to hear so in `certs`.
+            let key = islandmail_core::keys::fmt_key(peer);
+            node.store.set_fetches_receipts(&key)?;
+            node.receipt_node(&key);
+            ack.truncate(IDS_PER_GET);
+            r.held = node.store.fetch_receipts(&key, &ack, IDS_PER_GET)?;
         }
         Req::CertsFor { issuer } => {
             (r.certs, r.revocations, r.more_trust) = node.store.sync_trust(Some(&issuer), crate::store::MAX_CERTS_PER_NODE as usize)?;
@@ -555,9 +573,13 @@ impl Ctx {
         let network = node.members.read().unwrap().network.clone();
         let trust = call(&conn, &network, &Req::Certs).await?;
         let day_anchors = trust.day_anchors;
+        let (key, fetches_receipts) = (islandmail_core::keys::fmt_key(peer.as_bytes()), trust.fetches_receipts);
         if trust.receipts {
-            let (n, key) = (node.clone(), islandmail_core::keys::fmt_key(peer.as_bytes()));
-            tokio::task::spawn_blocking(move || n.receipt_node(&key)).await?;
+            let (n, key, fetches) = (node.clone(), key.clone(), trust.fetches_receipts);
+            tokio::task::spawn_blocking(move || {
+                if fetches { let _ = n.store.set_fetches_receipts(&key); }
+                n.receipt_node(&key)
+            }).await?;
         }
         if let Some(record) = &trust.encryption_key {
             // A stale announcement near a clock boundary must not interrupt mail or revocation sync.
@@ -655,6 +677,16 @@ impl Ctx {
                     break;
                 }
             }
+        }
+        // Receipts last, once this exchange brought the certificates and mail they refer to. One fetch per sync, whether
+        // or not anything is held, acknowledging the last: the exchange looks the same.
+        if fetches_receipts && !node.opts.no_receipts {
+            let ack = node.receipt_acks.lock().unwrap().remove(&key).unwrap_or_default();
+            let mut held = call(&conn, &network, &Req::Receipts { ack }).await?.held;
+            held.truncate(IDS_PER_GET);
+            let (n, key) = (node.clone(), key.clone());
+            let (key, ack) = tokio::task::spawn_blocking(move || { let a = n.take_receipts(&key, &held); (key, a) }).await?;
+            node.receipt_acks.lock().unwrap().insert(key, ack);
         }
         // Attachments: blobs our envelopes name that we lack. The id is the hash, so any peer can supply a copy.
         loop {

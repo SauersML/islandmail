@@ -92,6 +92,10 @@ CREATE TABLE IF NOT EXISTS receipt_nodes_first (node TEXT PRIMARY KEY, first INT
 CREATE TABLE IF NOT EXISTS receipts_waiting (of TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, node TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (of, agent, kind));
 CREATE INDEX IF NOT EXISTS receipts_waiting_node ON receipts_waiting (node);
 CREATE TABLE IF NOT EXISTS alarms (env_id TEXT PRIMARY KEY, due INTEGER NOT NULL);
+-- Receipts held for the sender's home `node`, which fetches them in sync (acked: it has them).
+CREATE TABLE IF NOT EXISTS receipts_out (of TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, node TEXT NOT NULL,
+  at TEXT NOT NULL, since INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (of, agent, kind, node));
+CREATE INDEX IF NOT EXISTS receipts_out_node ON receipts_out (node, acked, since);
 CREATE TABLE IF NOT EXISTS ui_consent (name TEXT PRIMARY KEY, consent INTEGER NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 -- Readers notices: what each local agent's audience held when last checked (certificates, pins, trusted nodes,
@@ -1622,6 +1626,11 @@ fn open_ck(key: &[u8; 32], env_id: &str, stored: &str) -> Result<zeroize::Zeroiz
     Ok(zeroize::Zeroizing::new(plain.as_slice().try_into().context("stored content key is malformed")?))
 }
 
+/// Which receipt: (message, agent, kind).
+pub type ReceiptKey = (String, String, String);
+/// A receipt held for a node: (message, agent, kind, at).
+pub type HeldReceipt = (String, String, String, String);
+
 /// (agent, writing node, delivered, read) of a message's receipts from one reader's node.
 pub type ReceiptRow = (String, String, Option<String>, Option<String>);
 
@@ -1692,16 +1701,16 @@ impl Store {
         row_by(&self.db.lock().unwrap(), "id = ?", params![MAX_TEXT, id])
     }
 
-    /// Claims the sending of one receipt: true the first time for (message, agent, kind).
+    /// Marks one receipt sent: true the first time for (message, agent, kind).
     pub fn claim_receipt(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {
         let db = self.db.lock().unwrap();
         Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind])? > 0)
     }
 
-    pub fn unclaim_receipt(&self, of: &str, agent: &str, kind: &str) -> Result<()> {
+    pub fn receipt_sent(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {
         let db = self.db.lock().unwrap();
-        db.execute("DELETE FROM receipts_sent WHERE of = ? AND agent = ? AND kind = ?", params![of, norm(agent), kind])?;
-        Ok(())
+        let sent = db.prepare("SELECT 1 FROM receipts_sent WHERE of = ? AND agent = ? AND kind = ?")?.exists(params![of, norm(agent), kind])?;
+        Ok(sent)
     }
 
     /// Keeps the first time of each kind of receipt per (message, agent, writing node).
@@ -1759,6 +1768,45 @@ impl Store {
     pub fn receipt_nodes(&self) -> Result<HashSet<String>> {
         let db = self.db.lock().unwrap();
         let mut st = db.prepare("SELECT node FROM receipt_nodes")?;
+        let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Holds a receipt for `node` (once: one it fetched is not held again).
+    pub fn hold_receipt(&self, of: &str, agent: &str, kind: &str, node: &str, at: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("INSERT OR IGNORE INTO receipts_out (of, agent, kind, node, at, since) VALUES (?, ?, ?, ?, ?, ?)",
+                   params![of, norm(agent), kind, node, at, islandmail_core::now_millis()])?;
+        Ok(())
+    }
+
+    /// Marks the receipts `node` fetched (message, agent, kind) and returns the next it has not: (message, agent,
+    /// kind, at). Receipts older than a week are dropped, fetched or not.
+    pub fn fetch_receipts(&self, node: &str, ack: &[ReceiptKey], limit: usize) -> Result<Vec<HeldReceipt>> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM receipts_out WHERE since < ?", [islandmail_core::now_millis() - 7 * 86_400_000])?;
+        for (of, agent, kind) in ack {
+            tx.execute("UPDATE receipts_out SET acked = 1 WHERE of = ? AND agent = ? AND kind = ? AND node = ?",
+                       params![of, agent, kind, node])?;
+        }
+        let rows = tx.prepare("SELECT of, agent, kind, at FROM receipts_out WHERE node = ? AND acked = 0 ORDER BY since LIMIT ?")?
+            .query_map(params![node, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    /// Nodes that fetch their receipts in sync (they said so; older builds take receipts as mail).
+    pub fn set_fetches_receipts(&self, node: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [format!("fetches_receipts:{node}")])?;
+        Ok(())
+    }
+
+    pub fn fetches_receipts(&self) -> Result<HashSet<String>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT substr(k, 18) FROM settings WHERE k LIKE 'fetches_receipts:%'")?;
         let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }

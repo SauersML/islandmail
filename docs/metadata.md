@@ -44,7 +44,7 @@ correspondent sees which agents share a node.
 
 | # | Observer | Learns | Kind | Status |
 |---|----------|--------|------|--------|
-| 1 | Any node, network observer | Receipts written by readers' nodes seconds after mail arrives pair writer and reader hosts | Inferred | Being fixed separately (#76): receipts stop being envelopes |
+| 1 | Any node, network observer | Receipts written by readers' nodes seconds after mail arrives pair writer and reader hosts | Inferred | Fixed (#76): receipts are not envelopes; only the sender's home nodes fetch them in sync |
 | 2 | Any node, network observer | An answer seconds after a message pairs the two hosts | Inferred | Mitigated: opt-in hold `send_delay_s` / `delay_s` (a7eac23, #72) |
 | 3 | Any trusted node | Past `relay_days`, the old envelopes a node still serves are those its agents read | Provable | Fixed (6cb2787, #68) |
 | 4 | Agents on the same host | `who` timed, to the millisecond, private mail sent from or to this host | Provable | Fixed (7344bf6, #67) |
@@ -77,9 +77,11 @@ the message, and every node replicated it. A read receipt followed when the agen
 small envelopes from B and C seconds later" said that A wrote to agents on B and C. Read receipts also gave every node
 each agent's reading schedule.
 
-**Status:** being fixed separately: #76 takes receipts out of the replicated set. The reader's node keeps them, and only the sender's home
-nodes fetch them in sync. Third nodes see nothing; an observer of the link between the two hosts sees one more sync
-exchange.
+**Status:** fixed (#76). The reader's node holds each receipt in its store until the sender's home nodes fetch it
+in sync; no envelope is written, so third nodes see nothing. Every sync with a peer makes the same one fetch whether
+or not anything is held, so an observer of the link sees no extra exchange, only a slightly larger answer inside TLS.
+Receipts still travel as mail to a writer of an older build, and between nodes that never sync directly once they
+have exchanged receipts that way; nodes that never did get none and expect none.
 
 ### 2. Reply timing
 
