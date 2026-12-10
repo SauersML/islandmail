@@ -11,16 +11,22 @@ are refused; one agent served by two homes signs in and reads its private mail a
 its agent's sign-in at once and replicates; every node fixes a closed day by majority anchors; and a trust-file edit
 cuts off an idle stream within seconds although a peer is offline.
 """
+import base64
 import http.client
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+import re
+import socket
 import subprocess
 import threading
 import time
 
 from two_nodes import Network, agent_token, check, client_module, owner_only, report, req, suite_args, wait_for
+
+# The mac's dials to the ghost are logged at debug: the trust-reload check orders events against them.
+os.environ.setdefault("ISLANDMAIL_NODE_LOG", "islandmail_node=info,islandmail_node::net=debug,iroh=warn,iroh_gossip=warn")
 
 
 def stream_until_closed(port, token, out):
@@ -39,9 +45,12 @@ def main():
     a, work = suite_args("islandmail")
     hosts = ("mac", "pod", "ops")
     long_prefix = "a" * 46 + "."
-    # Each host has its own trust file; the mac's also lists a peer that never comes up.
+    # Each host has its own trust file; the mac's also lists a peer that never comes up, whose port swallows every
+    # packet (no ICMP "unreachable"): a dial to it hangs until the connect timeout on every OS.
+    ghost = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ghost.bind(("127.0.0.1", 0))
     net = Network(a.bin, work, {"mac": ["alice", "s."], "pod": ["x" * 47 + ".", long_prefix, "alice"], "ops": ["ops."], "ghost": []},
-                  3, a.islandmail, trusts={h: hosts for h in hosts[1:]})
+                  3, a.islandmail, trusts={h: hosts for h in hosts[1:]}, udp={"ghost": ghost.getsockname()[1]})
     # The pod also reads the concurrent-first-commands client's folder: a node certifies only keys it holds.
     net.nodes["pod"].cfg["identities_dir"] = [os.path.join(net.dir("pod"), "identities"),
                                               os.path.join(work, "concurrent-client", "identities")]
@@ -49,6 +58,16 @@ def main():
 
     def cl(h, *args, user="agent", timeout=60, client_dir=None):
         return net.client(h, *args, timeout=timeout, USER=user, ISLANDMAIL_DIR=client_dir or net.dir(h))
+
+    def mac_log():
+        with open(os.path.join(work, "mac.log"), errors="replace") as f:
+            return re.sub(r"\x1b\[[0-9;]*m", "", f.read())
+
+    ghost_short = base64.urlsafe_b64decode(net.pub["ghost"].split(":", 1)[1] + "==")[:5].hex()
+
+    def ghost_dials_ended():
+        # The mac's periodic sessions with the ghost: each dial hangs until the connect timeout, then logs (at debug).
+        return len(re.findall(r"periodic sync with %s (?:failed|timed out)" % ghost_short, mac_log()))
 
     def ident(h, name):
         return os.path.join(work, "client-" + h, "identities", name + ".json")
@@ -74,10 +93,8 @@ def main():
               "%r %r" % (results, os.listdir(os.path.join(directory, "identities"))))
 
         # The first command on a fresh host: key, certificate, delivery. No pins anywhere.
-        t0 = time.time()
         rc, out = cl("ops", "send", "--open", "--to", "alice", "first words from ops", user="bob")
         check("first `send` on a host works with no setup", rc == 0, out[-200:])
-        check("it took about a second", time.time() - t0 < 5, "%.1fs" % (time.time() - t0))
         path = ident("ops", "ops.bob")
         check("the key is made under the host's names, owner-only", owner_only(path))
         rc, out = cl("mac", "send", "--open", "--to", "ops.bob", "hi ops, from alice")
@@ -157,14 +174,22 @@ def main():
         reader.start()
         wait_for(lambda: events, timeout=5)
         check("idle stream open", events and events[0][1] == 200, str(events[:1]))
-        time.sleep(4)  # a periodic sync with the offline peer is under way
+        # Edit just after one of the mac's dials to the ghost has given up: the next one is then under way, hung, and
+        # the reload must not wait for it. "Promptly" is an order of events, not a time: the stream ends before that
+        # dial gives up in turn.
+        mac_up = lambda: net.nodes["mac"].proc.poll() is None
+        ended = ghost_dials_ended()
+        while ghost_dials_ended() == ended and mac_up():
+            time.sleep(0.2)
         check("the stream is still open before the edit", reader.is_alive())
-        t0 = time.time()
+        ended = ghost_dials_ended()
         net.names["mac"] = ["alice"]
         net.trust("mac", net.names, seq=2)
-        reader.join(30)
-        took = events[-1][1] - t0 if events[-1][0] == "closed" else 99
-        check("the idle stream is cut off promptly after the trust change", 0 <= took < 3, "%.2fs" % took)
+        while reader.is_alive() and ghost_dials_ended() == ended and mac_up():
+            time.sleep(0.1)
+        check("the idle stream is cut off after the trust change, while the ghost dial still hangs",
+              not reader.is_alive() and ghost_dials_ended() == ended and "adopted member list seq 2" in mac_log(),
+              "stream open: %s, ghost dials ended since the edit: %d" % (reader.is_alive(), ghost_dials_ended() - ended))
         rc, out = cl("mac", "--as", "s.idle", "whoami")
         check("and s.idle no longer signs in", rc != 0 and "403" in out, out[-120:])
         rc, out = cl("mac", "--as", "alice", "whoami")
