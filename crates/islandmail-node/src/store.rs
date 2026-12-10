@@ -1154,6 +1154,14 @@ impl Store {
 
 
 
+    /// The node that wrote an envelope naming attachment `id`.
+    pub fn blob_writer(&self, id: &str) -> Result<Option<islandmail_core::keys::PublicKey>> {
+        let db = self.db.lock().unwrap();
+        let node: Option<String> = db.query_row("SELECT json_extract(m.env, '$.node') FROM messages m, json_each(m.blobs) b \
+                                                 WHERE b.value = ? LIMIT 1", [id], |r| r.get(0)).optional()?;
+        node.map(|n| islandmail_core::keys::parse_key(&n)).transpose()
+    }
+
     /// Blob ids some stored envelope references that this node does not hold yet.
     pub fn missing_blobs(&self, after: &str, limit: usize) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();

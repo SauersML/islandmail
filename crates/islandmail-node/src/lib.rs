@@ -5,6 +5,7 @@ pub mod config;
 pub mod encryption_keys;
 pub mod invite;
 pub mod mcpl;
+pub mod meter;
 pub mod net;
 pub mod node;
 pub mod private_fs;
