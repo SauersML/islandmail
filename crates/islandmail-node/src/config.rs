@@ -164,7 +164,7 @@ impl Config {
     }
 }
 
-/// (name, seed) of each identity file the node may hold: those whose sub is the one this host knows the name by
+/// (name, seed) of each identity file the node may hold (and of its pending rotation's new key, if any): those whose sub is the one this host knows the name by
 /// (its pin's, else agent:NAME, what the node certifies). Any other would sign tokens the node then refuses ("known
 /// here with another sub"), so it is refused here with a log line naming the file and the fix. Files that do not
 /// parse, and files other users could read (group or world bits set), are skipped with a warning.
@@ -179,6 +179,11 @@ pub fn held(dirs: &[PathBuf], members: &MemberList) -> Vec<(String, Seed)> {
             Err(e) => { tracing::warn!("skipping identity file: {e:#}"); continue; }
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+        if v["role"] == "next" {
+            // A rotation key: it belongs on another host or offline, never where the node holds the agent's key.
+            tracing::warn!("refusing {}: it holds a rotation key (\"role\": \"next\"); move it off this host", path.display());
+            continue;
+        }
         let (Some(name), Some(Ok(seed))) = (v["name"].as_str(), v["seed"].as_str().map(Seed::from_hex)) else { continue };
         let sub = v["sub"].as_str().unwrap_or("");
         // An identity made for other networks (`networks`, written by the client) is not used on this one: the same
@@ -194,7 +199,15 @@ pub fn held(dirs: &[PathBuf], members: &MemberList) -> Vec<(String, Seed)> {
         }
         let pin = members.members.iter().find(|m| norm(&m.name) == norm(name));
         let want = pin.map_or_else(|| islandmail_core::cert::agent_sub(name), |m| m.sub.clone());
-        if sub == want { out.push((name.to_string(), seed)); continue; }
+        if sub == want {
+            // A rotation the agent made and its log has not taken yet (witness receipts pending): the new key is held
+            // too, so the node opens and signs with it the moment the rotation stands.
+            if let Some(Ok(next)) = v["pending"]["seed"].as_str().map(Seed::from_hex) {
+                out.push((name.to_string(), next));
+            }
+            out.push((name.to_string(), seed));
+            continue;
+        }
         tracing::warn!("refusing identity file {}: its sub is {sub:?}, but {name}'s must be {want:?}; rewrite \"sub\" \
                         to {want:?} (the node re-reads identities_dir within seconds)", path.display());
     }

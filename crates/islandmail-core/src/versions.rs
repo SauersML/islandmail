@@ -28,12 +28,14 @@ pub const TRUST_FILE: u32 = 1;
 /// SQLite store (`PRAGMA user_version`).
 pub const STORE: i64 = 1;
 pub const SYNC: &[u8] = b"islandmail/sync/2";
+/// Key event log objects (`kel`): events, receipts and kills this build reads and writes.
+pub const KEL: u8 = crate::kel::VERSION;
 /// Gossip topic context.
 pub const GOSSIP_TOPIC: &str = "islandmail/local-trust/v2";
 
 /// The versions a node reports (GET /api/node).
 pub fn report() -> serde_json::Value {
-    serde_json::json!({ "envelope": ENVELOPE, "envelopes_read": ENVELOPES_READ, "trust_file": TRUST_FILE, "store": STORE,
+    serde_json::json!({ "envelope": ENVELOPE, "envelopes_read": ENVELOPES_READ, "trust_file": TRUST_FILE, "store": STORE, "kel": KEL,
                         "sync": String::from_utf8_lossy(SYNC), "v1_closes": V1_CLOSES, "network_bound": true })
 }
 

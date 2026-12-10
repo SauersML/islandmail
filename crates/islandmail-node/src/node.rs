@@ -158,6 +158,9 @@ pub struct Opts {
     pub envelope_v2_only: bool,
     /// Config "network_bound": sign for this network (`islandmail_core::signed`); None: `versions::WRITE_NETWORK_BOUND`.
     pub network_bound: Option<bool>,
+    /// The node's data_dir: replaced keys of held identities are kept in its retired-identities folder (none in unit
+    /// tests unless set).
+    pub data_dir: Option<std::path::PathBuf>,
 }
 
 /// A file reference {id, name, type, size, key} and the plaintext, when the blob is on this node.
@@ -199,6 +202,9 @@ pub struct Node {
     /// Who this host accepts now: pinned agents and live certificates (`MemberList::agents`). Kept current by
     /// `refresh` whenever the trust file, a certificate or a revocation changes.
     roster: RwLock<Vec<Agent>>,
+    /// The key event logs this host accepts, resolved (`kel`): kept current by `refresh`, which applies them to the
+    /// roster.
+    pub kel: RwLock<crate::kel::KelView>,
     /// Serialize local issuance decisions with other claims, owner revocations and namespace edits.
     issuance: Mutex<()>,
     /// Bumped on every trust change, so open sessions re-check their caller at once.
@@ -320,6 +326,7 @@ impl Node {
             kem_warned: Mutex::new(HashMap::new()),
             last_written: Mutex::new(0),
             roster: RwLock::new(Vec::new()),
+            kel: RwLock::new(Default::default()),
             issuance: Mutex::new(()),
             trust: watch::channel(0).0,
             trust_out,
@@ -355,13 +362,14 @@ impl Node {
         let list = self.members.read().unwrap();
         let mut roster = self.roster.write().unwrap();
         // Serialize snapshot publication so a slow refresh cannot reinstate a revoked certificate.
-        *roster = match self.store.certs_at(None, i64::MAX) {
-            Ok(certs) => list.agents(&certs, &|_| None, i64::MAX),
-            Err(e) => {
-                tracing::error!("reading certificate state: {e:#}");
-                list.agents(&[], &|_| None, i64::MAX)
-            }
-        };
+        let certs = self.store.certs_at(None, i64::MAX).unwrap_or_else(|e| {
+            tracing::error!("reading certificate state: {e:#}");
+            vec![]
+        });
+        let view = self.kel_resolve(&list);
+        let base = list.agents(&certs, &|_| None, i64::MAX);
+        *roster = self.kel_roster(&view, &list, base, &certs);
+        *self.kel.write().unwrap() = view;
         self.trust.send_modify(|g| *g += 1);
     }
 
@@ -554,6 +562,7 @@ impl Node {
             .filter(|(e, _)| (e - epoch).abs() <= 1).map(|(_, s)| (s.clone(), true)).collect();
         seeds.push((self.seed.clone(), false));
         seeds.extend(self.held().into_iter().map(|(_, s)| (s, false)));
+        seeds.extend(self.retired_seeds().into_iter().map(|s| (s, false)));
         let mut cache = self.openers.lock().unwrap();
         let out: Vec<OpeningKey> = seeds.iter().map(|(s, epoch_role)| {
             cache.entry((s.public(), *epoch_role))
@@ -628,7 +637,7 @@ impl Node {
     /// or before `cut` (`revocation_cut`). Keeps the carried certificate.
     fn verify_read(&self, env: &Envelope, o: &Opened, members: &MemberList, cut: i64) -> Result<islandmail_core::Verified> {
         let h = &o.header;
-        let carried = h.attest.cert.as_ref().filter(|c| members.accepts(c)).cloned();
+        let carried = h.attest.cert.as_ref().filter(|c| members.accepts(c) || self.kel_accepts_cert(members, c)).cloned();
         let ts = env.ts_ms();
         let mut certs = self.store.certs_at(Some(&h.from), cut)?;
         if let Some(c) = &carried {
@@ -637,6 +646,7 @@ impl Node {
             }
         }
         let at = members.agents(&certs, &|_| None, ts);
+        let at = self.kel_agents_at(members, at, &certs, ts, cut);
         let v = env.verify_opened(o, members, &at)?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
         // Keep the carried certificate (best effort: a node at its certificate cap still delivers the mail).
@@ -754,7 +764,13 @@ impl Node {
         if self.store.revoked_at(&fmt_key(&me), key)?.is_some() {
             return Err(ApiError::new(403, "this node revoked that key; make a new one"));
         }
-        if !list.permits_agent_key(name, &k) {
+        // A key event log moves a name to its current key, pinned or not (the log started from the pinned key).
+        let kel_key = self.kel.read().unwrap().signing_key(name);
+        if let Some(current) = kel_key {
+            if current != Some(k) {
+                return Err(ApiError::new(409, format!("{name}'s key event log says its current key is not {key}")));
+            }
+        } else if !list.permits_agent_key(name, &k) {
             return Err(ApiError::new(409, "agent name, subject or key conflicts with a pin in this host's trust file"));
         }
         if let Some(c) = self.store.cert(&fmt_key(&me), key)? {
@@ -814,7 +830,9 @@ impl Node {
 
     /// A certificate from a peer: kept if this host trusts its node for the name. Ok(true) when new here.
     pub fn take_cert(&self, c: &Cert) -> Result<bool> {
-        anyhow::ensure!(self.members.read().unwrap().accepts(c), "certificate for {:?} from a node not trusted for that name", c.name);
+        let list = self.members.read().unwrap().clone();
+        anyhow::ensure!(list.accepts(c) || self.kel_accepts_cert(&list, c),
+                        "certificate for {:?} from a node not trusted for that name", c.name);
 
         let new = self.store.put_cert(c)?;
         if new { self.refresh(); }
@@ -873,8 +891,11 @@ impl Node {
         let me = self.me();
         let list = self.members.read().unwrap().clone();
         let Some(mine) = list.node_by_key(&me).cloned() else { return };
+        let view = self.kel_view();
         for (name, seed) in &self.held() {
             if !mine.covers(name) || !islandmail_core::cert::valid_name(name) { continue; }
+            // Under a key event log only its current key is certified (a pending rotation's key waits for it).
+            if view.signing_key(name).is_some_and(|k| k != Some(seed.public())) { continue; }
             let key = fmt_key(&seed.public());
             let ts = now_ts();
             let st = islandmail_core::statement(islandmail_core::cert::CERTIFY, Some(&list.network), &[name, &key, &fmt_key(&me), &ts]);
@@ -2180,7 +2201,7 @@ impl Node {
         let p = norm(prefix);
         Ok(self
             .store.names(&self.agents().iter()
-                .map(|a| islandmail_core::Member { name: a.name.clone(), sub: a.sub.clone(), key: fmt_key(&a.key) })
+                .map(|a| islandmail_core::Member { name: a.name.clone(), sub: a.sub.clone(), key: fmt_key(&a.key), aid: None, kel_sn: None })
                 .collect::<Vec<_>>())?
             .into_iter()
             .filter(|r| p.is_empty() || norm(&r.0).starts_with(&p))
@@ -2888,7 +2909,7 @@ pub(crate) mod tests {
             v: 1,
             network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()),
             seq: 1,
-            members: vec![Member { name: "a.alice".into(), sub: "agent:alice@t".into(), key: fmt_key(&alice.public()) }],
+            members: vec![Member { name: "a.alice".into(), sub: "agent:alice@t".into(), key: fmt_key(&alice.public()), aid: None, kel_sn: None }],
             nodes: [&node_a, &node_b]
                 .iter()
                 .enumerate()
@@ -2909,7 +2930,7 @@ pub(crate) mod tests {
     }
 
     /// What sync brings a node before it writes v2: the signed ML-KEM records of these identities.
-    fn knows(node: &Node, seeds: &[&Seed]) {
+    pub(crate) fn knows(node: &Node, seeds: &[&Seed]) {
         for s in seeds {
             node.store.put_identity_kem(&s.kem_record(None), false).unwrap();
         }
@@ -2919,12 +2940,12 @@ pub(crate) mod tests {
         envelope_at(writer, list, agent, text, now_ts(), "")
     }
 
-    fn envelope_at(writer: &Seed, list: &MemberList, agent: &Seed, text: &str, ts: String, meta: &str) -> Envelope {
+    pub(crate) fn envelope_at(writer: &Seed, list: &MemberList, agent: &Seed, text: &str, ts: String, meta: &str) -> Envelope {
         envelope_in(writer, list, agent, text, ts, meta, ("all", "t"))
     }
 
     /// A members-mode post with this `(to, thread)`.
-    fn envelope_in(writer: &Seed, list: &MemberList, agent: &Seed, text: &str, ts: String, meta: &str,
+    pub(crate) fn envelope_in(writer: &Seed, list: &MemberList, agent: &Seed, text: &str, ts: String, meta: &str,
                    (to, thread): (&str, &str)) -> Envelope {
         let salt = islandmail_core::random_bytes::<16>();
         let digest = islandmail_core::envelope::post_digest_meta(&salt, text, &[], meta).unwrap();
@@ -3142,7 +3163,7 @@ pub(crate) mod tests {
         let bob_seed = Seed::generate();
         knows(&node, &[&bob_seed]);
         let bob_key = fmt_key(&bob_seed.public());
-        list.members.push(Member { name:"a.bob".into(), sub:"agent:bob@t".into(), key:bob_key.clone() });
+        list.members.push(Member { name:"a.bob".into(), sub:"agent:bob@t".into(), key:bob_key.clone(), aid: None, kel_sn: None });
         *node.members.write().unwrap() = list.clone();
         node.refresh();
         let alice = node.verify(&agent_token(&agent, &node.seed.public())).unwrap();
@@ -3196,7 +3217,7 @@ pub(crate) mod tests {
         let (_node, alice, _b, mut list, _rx) = setup();
         let (bob, shadow) = (Seed::generate(), Seed::generate());
         for (n, s) in [("a.bob", &bob), ("a.shadow", &shadow)] {
-            list.members.push(Member { name: n.into(), sub: format!("agent:{n}"), key: fmt_key(&s.public()) });
+            list.members.push(Member { name: n.into(), sub: format!("agent:{n}"), key: fmt_key(&s.public()), aid: None, kel_sn: None });
         }
         let agents = list.agents(&[], &|_| None, 0);
         // `to` names shadow too, but the sender signed only bob's key as who may read it.
@@ -3325,7 +3346,7 @@ pub(crate) mod tests {
         let bob = Seed::generate();
         knows(&node, &[&bob]);
         list.seq += 1;
-        list.members.push(Member { name: "a.bob".into(), sub: "agent:bob".into(), key: fmt_key(&bob.public()) });
+        list.members.push(Member { name: "a.bob".into(), sub: "agent:bob".into(), key: fmt_key(&bob.public()), aid: None, kel_sn: None });
         node.reload_members(&list).unwrap();
         let after = node.post(&who, &post).unwrap();
         assert!(!after.repeated);
@@ -3428,7 +3449,7 @@ pub(crate) mod tests {
         assert!(node.download("0".repeat(64).as_str(), &who).is_err());
     }
 
-    fn agent_token(seed: &Seed, aud: &islandmail_core::keys::PublicKey) -> String {
+    pub(crate) fn agent_token(seed: &Seed, aud: &islandmail_core::keys::PublicKey) -> String {
         islandmail_core::agent_token::mint(seed, None, "a.alice", "agent:alice@t", aud, now_millis(), 600)
     }
 
@@ -3464,7 +3485,7 @@ pub(crate) mod tests {
     /* Node-certified agents */
 
     /// Nodes "mac" (names dana, h.) and "pod" (names dana), a third node "ops" (names ops.); one network.
-    fn homes() -> (Node, Node, Seed, MemberList) {
+    pub(crate) fn homes() -> (Node, Node, Seed, MemberList) {
         let (mac, pod, ops) = (Seed::generate(), Seed::generate(), Seed::generate());
         let names = [vec!["dana".to_string(), "h.".into()], vec!["dana".into()], vec!["ops.".into()]];
         let list = MemberList { network_bound_only: false,
@@ -3496,7 +3517,7 @@ pub(crate) mod tests {
         json!({ "name": name, "key": key, "ts": ts, "sig": islandmail_core::b64u(&agent.sign(&st)) })
     }
 
-    fn token(agent: &Seed, name: &str, node: &Node) -> String {
+    pub(crate) fn token(agent: &Seed, name: &str, node: &Node) -> String {
         islandmail_core::agent_token::mint(agent, None, name, &format!("agent:{name}"), &node.seed.public(), now_millis(), 600)
     }
 
@@ -3512,7 +3533,7 @@ pub(crate) mod tests {
     }
 
     /// The node holds `agent` as `name`, as if its identity file were in identities_dir.
-    fn hold(node: &Node, name: &str, agent: &Seed) {
+    pub(crate) fn hold(node: &Node, name: &str, agent: &Seed) {
         node.opts.identities.write().unwrap().push((name.to_string(), agent.clone()));
     }
 

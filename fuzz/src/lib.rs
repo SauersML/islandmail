@@ -43,8 +43,8 @@ pub fn list(seq: u64) -> MemberList {
         network: network(),
         seq,
         members: vec![
-            Member { name: "a.alice".into(), sub: "agent:alice@test".into(), key: fmt_key(&alice().public()) },
-            Member { name: "a.bob".into(), sub: "agent:bob@test".into(), key: fmt_key(&bob().public()) },
+            Member { name: "a.alice".into(), sub: "agent:alice@test".into(), key: fmt_key(&alice().public()), aid: None, kel_sn: None },
+            Member { name: "a.bob".into(), sub: "agent:bob@test".into(), key: fmt_key(&bob().public()), aid: None, kel_sn: None },
         ],
         nodes: vec![
             NodeEntry { name: "na".into(), key: fmt_key(&node_a().public()), addrs: vec!["192.0.2.1:4433".into()],

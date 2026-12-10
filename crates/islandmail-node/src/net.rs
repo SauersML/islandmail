@@ -62,6 +62,8 @@ enum Req {
     DayIds { day: String, after: String },
     /// The receipts the peer holds for this node, having taken `ack` (message, agent, kind) from its last answer.
     Receipts { ack: Vec<crate::store::ReceiptKey> },
+    /// Key event log objects after a position from an earlier answer (only peers that sent `kel_more` are asked).
+    Kel { after: i64 },
 }
 
 const ANCHOR_DAYS_PER_REQ: usize = 16;
@@ -95,6 +97,13 @@ struct Resp {
     revocations: Vec<islandmail_core::Revocation>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     more_trust: bool,
+    /// For `certs` and `kel`: key event log objects (events, receipts, kills; base64url), in the order the peer took
+    /// them, from `kel_after` on. Older nodes skip the field and never ask for more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kel: Vec<String>,
+    /// More objects follow from this position (ask with `kel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kel_more: Option<i64>,
     /// For `get`: how many of the requested ids this answer covers (the rest did not fit; ask again for them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     taken: Option<usize>,
@@ -389,6 +398,12 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             let epoch = islandmail_core::now_millis().div_euclid(islandmail_core::node_key::ROTATION_MS);
             r.hybrid_keys = node.store.hybrid_keys_at(epoch, MAX_HYBRID_KEYS)?;
             (r.certs, r.revocations, r.more_trust) = node.store.sync_trust(None, crate::store::MAX_SYNC_CERTS)?;
+            let (kel, last, more) = node.store.kel_page(0)?;
+            (r.kel, r.kel_more) = (kel, more.then_some(last));
+        }
+        Req::Kel { after } => {
+            let (kel, last, more) = node.store.kel_page(after)?;
+            (r.kel, r.kel_more) = (kel, more.then_some(last));
         }
         Req::Receipts { mut ack } => {
             // A peer that fetches reads and sends them (a node with receipts off fetches none), even if this node
@@ -571,9 +586,10 @@ impl Ctx {
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(EndpointAddr::new(peer), SYNC_ALPN))
             .await.context("connect timed out")??;
         let network = node.members.read().unwrap().network.clone();
-        let trust = call(&conn, &network, &Req::Certs).await?;
+        let mut trust = call(&conn, &network, &Req::Certs).await?;
         let day_anchors = trust.day_anchors;
         let (key, fetches_receipts) = (islandmail_core::keys::fmt_key(peer.as_bytes()), trust.fetches_receipts);
+        let (kel_first, kel_more) = (std::mem::take(&mut trust.kel), trust.kel_more);
         if trust.receipts {
             let (n, key, fetches) = (node.clone(), key.clone(), trust.fetches_receipts);
             tokio::task::spawn_blocking(move || {
@@ -630,6 +646,30 @@ impl Ctx {
             self.apply_trust(trust, crate::store::MAX_SYNC_CERTS).await?;
         }
         let began = islandmail_core::now_millis();
+        // Key event logs before envelopes (mail from a rotated key needs the rotation), paged.
+        let (mut kel, mut more) = (kel_first, kel_more);
+        let mut pages = 0;
+        loop {
+            anyhow::ensure!(kel.len() <= crate::kel::SYNC_PAGE, "oversize key event log page");
+            let n = node.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut new = false;
+                for raw in &kel {
+                    match islandmail_core::b64u_decode(raw).ok_or_else(|| anyhow::anyhow!("not base64url")).and_then(|b| n.store_kel(&b, false)) {
+                        Ok(taken) => new |= taken,
+                        Err(e) => tracing::debug!("sync: refused a key event log object: {e:#}"),
+                    }
+                }
+                if new {
+                    n.refresh();
+                    n.kel_duties();
+                }
+            }).await?;
+            pages += 1;
+            let Some(after) = more.filter(|_| pages < 64) else { break };
+            let page = call(&conn, &network, &Req::Kel { after }).await?;
+            (kel, more) = (page.kel, page.kel_more);
+        }
         let theirs = call(&conn, &network, &Req::Days).await?.days;
         let n2 = node.clone();
         let mine = tokio::task::spawn_blocking(move || n2.store.served_day_hashes(&n2.served())).await??;
@@ -825,15 +865,19 @@ pub async fn watch_trust_file(cfg: Config, node: Arc<Node>, adopted: impl Fn()) 
     }
 }
 
-/// A gossiped certificate ({"cert": …}) or revocation ({"revocation": …}); None for anything else (an envelope).
+/// A gossiped certificate ({"cert": …}), revocation ({"revocation": …}) or key event log object ({"kel": base64url});
+/// None for anything else (an envelope). Older nodes parse with unknown fields denied, so a {"kel": …} message is
+/// not an envelope to them either, and is dropped.
 pub(crate) fn trust_message(node: &Node, raw: &[u8]) -> Option<Result<bool>> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Msg { cert: Option<islandmail_core::Cert>, revocation: Option<islandmail_core::Revocation> }
+    struct Msg { cert: Option<islandmail_core::Cert>, revocation: Option<islandmail_core::Revocation>, kel: Option<String> }
     let m: Msg = serde_json::from_slice(raw).ok()?;
-    match (m.cert, m.revocation) {
-        (Some(c), None) => Some(node.take_cert(&c)),
-        (None, Some(r)) => Some(node.take_revocation(&r)),
+    match (m.cert, m.revocation, m.kel) {
+        (Some(c), None, None) => Some(node.take_cert(&c)),
+        (None, Some(r), None) => Some(node.take_revocation(&r)),
+        (None, None, Some(k)) => Some(islandmail_core::b64u_decode(&k).ok_or_else(|| anyhow::anyhow!("not base64url"))
+            .and_then(|b| node.take_kel(&b, false))),
         _ => None,
     }
 }
@@ -928,9 +972,9 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
                 Ok(Event::Received(msg)) => {
                     if let Some(r) = trust_message(&c.node, &msg.content) {
                         match r {
-                            Ok(true) => tracing::info!("gossip: new certificate or revocation"),
+                            Ok(true) => tracing::info!("gossip: new certificate, revocation or key event"),
                             Ok(false) => {}
-                            Err(e) => tracing::warn!("gossip: refused a certificate or revocation: {e:#}"),
+                            Err(e) => tracing::warn!("gossip: refused a certificate, revocation or key event: {e:#}"),
                         }
                         continue;
                     }
@@ -1256,7 +1300,7 @@ mod tests {
         let network = islandmail_core::b64u(&islandmail_core::random_bytes::<32>());
         let list = islandmail_core::MemberList { network_bound_only: false,
             v: 1, network: network.clone(), seq: 1,
-            members: vec![islandmail_core::Member { name: "a1".into(), sub: "agent:a1".into(), key: fmt_key(&agents[1].public()) }],
+            members: vec![islandmail_core::Member { name: "a1".into(), sub: "agent:a1".into(), key: fmt_key(&agents[1].public()), aid: None, kel_sn: None }],
             nodes: keys.iter().enumerate().map(|(i, key)| NodeEntry {
                 name: format!("n{i}"), key: fmt_key(&key.public()), addrs: vec![], names: vec![format!("a{i}")]
             }).collect(),
@@ -1569,7 +1613,7 @@ mod tests {
         let list = |seq: u64, with_alice: bool| islandmail_core::MemberList { network_bound_only: false,
             v: 1, network: network.clone(), seq,
             members: if with_alice {
-                vec![islandmail_core::Member { name: "a.alice".into(), sub: "agent:a.alice".into(), key: fmt_key(&alice.public()) }]
+                vec![islandmail_core::Member { name: "a.alice".into(), sub: "agent:a.alice".into(), key: fmt_key(&alice.public()), aid: None, kel_sn: None }]
             } else { vec![] },
             nodes: vec![NodeEntry { name: "n".into(), key: fmt_key(&me.public()), addrs: vec![], names: vec![] }],
             relays: vec![],
