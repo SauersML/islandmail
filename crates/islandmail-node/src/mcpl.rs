@@ -196,6 +196,8 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
             },
             ev = events.recv() => match ev {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
+                // Receipts (3 of 4 new rows on a busy node) change no room: the room list is not read again for them.
+                Ok(id) if c.node.store.is_receipt(id).unwrap_or(false) => c.flush_backlog(),
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => { c.sync_channels(); c.flush_backlog() }
                 Err(_) => break,
             },
