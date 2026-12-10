@@ -141,10 +141,14 @@ pub fn max_connections(open_files: u64) -> usize {
     open_files.saturating_sub(128).clamp(16, 1024) as usize
 }
 
+/// How long a closing connection keeps reading what the client still sends (see `Slot::poll_shutdown`).
+const LINGER: Duration = Duration::from_secs(2);
+
 /// An accepted connection, holding one of `serve`'s slots until it closes (an upgraded WebSocket included).
 struct Slot {
     tcp: tokio::net::TcpStream,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    linger: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl tokio::io::AsyncRead for Slot {
@@ -169,8 +173,30 @@ impl tokio::io::AsyncWrite for Slot {
     fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.tcp).poll_flush(cx)
     }
-    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.tcp).poll_shutdown(cx)
+    /// A lingering close. A handler that refuses a request from its headers (401, 403) answers before the body has
+    /// arrived, and hyper then closes without reading it. Closing a socket with unread data sends a reset, and on
+    /// Windows a reset throws away the answer the client has not read yet (WinError 10053). So after the answer and
+    /// our FIN, read and drop whatever the client still sends until it closes, for at most LINGER.
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future;
+        use std::task::Poll;
+        let this = self.get_mut();
+        if this.linger.is_none() {
+            std::task::ready!(std::pin::Pin::new(&mut this.tcp).poll_shutdown(cx))?;
+            this.linger = Some(Box::pin(tokio::time::sleep(LINGER)));
+        }
+        let mut scratch = [0u8; 4096];
+        loop {
+            if this.linger.as_mut().expect("set above").as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Ok(()));
+            }
+            let mut buf = tokio::io::ReadBuf::new(&mut scratch);
+            match tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut this.tcp), cx, &mut buf) {
+                Poll::Ready(Ok(())) if !buf.filled().is_empty() => continue,
+                Poll::Ready(_) => return Poll::Ready(Ok(())), // the client closed (or reset): done
+                Poll::Pending => return Poll::Pending,
+            }
+        }
     }
 }
 
@@ -198,7 +224,7 @@ pub async fn serve(listener: tokio::net::TcpListener, app: Router, cap: usize, s
             _ = &mut shutdown => return,
         };
         let _ = tcp.set_nodelay(true);
-        let io = hyper_util::rt::TokioIo::new(Slot { tcp, _permit: permit });
+        let io = hyper_util::rt::TokioIo::new(Slot { tcp, _permit: permit, linger: None });
         let svc = hyper_util::service::TowerToHyperService::new(app.clone());
         tokio::spawn(async move {
             let mut b = hyper::server::conn::http1::Builder::new();
@@ -788,6 +814,29 @@ mod tests {
         let mut out = String::new();
         c.read_to_string(&mut out).await.unwrap();
         out.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0)
+    }
+
+    /// A request refused from its headers alone, whose body arrives after the answer: the node reads that body while
+    /// closing instead of resetting the connection (a reset on Windows discards the answer before the client reads it).
+    #[tokio::test]
+    async fn a_body_sent_after_an_early_refusal_is_read_not_reset() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let app = Router::new().route("/", axum::routing::post(|| async { StatusCode::FORBIDDEN }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, app, 8, std::future::pending()));
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body = vec![b'x'; 64 * 1024];
+        let head = format!("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        c.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        c.read_to_end(&mut answer).await.unwrap(); // the 403, then the node's FIN
+        assert!(answer.starts_with(b"HTTP/1.1 403"), "{}", String::from_utf8_lossy(&answer));
+        // Now the body. A node that closed outright answers it with a reset, which fails the writes after it.
+        for _ in 0..3 {
+            c.write_all(&body).await.expect("the closing node still reads");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     #[tokio::test]
