@@ -299,6 +299,7 @@ impl Node {
                 Object::Event(log.events[&e.digest()].last().expect("just added").clone())
             }
             Object::Receipt(r) => {
+                if log.receipts.iter().any(|h| (h.witness, h.kind, h.digest) == (r.witness, r.kind, r.digest)) { return Ok(false) }
                 self.check_receipt(r, &log)?;
                 if !log.add(o.clone()) { return Ok(false) }
                 o
@@ -339,8 +340,8 @@ impl Node {
             let e = log.events.get(&r.digest).map(|c| &c[0]).ok_or_else(|| anyhow!("a receipt for an event not held here"))?;
             ensure!(e.kind() == kel::KIND_ROTATION && e.sn == r.sn, "a receipt names a rotation");
         }
-        let mine = log.receipts.iter().filter(|h| h.witness == r.witness && h.kind == r.kind && h.sn == r.sn).collect::<Vec<_>>();
-        ensure!(mine.iter().any(|h| h.digest == r.digest) || mine.len() < MAX_CANDIDATES, "that witness already signed two events at this sn");
+        let mine = log.receipts.iter().filter(|h| h.witness == r.witness && h.kind == r.kind && h.sn == r.sn).count();
+        ensure!(mine < MAX_CANDIDATES, "that witness already signed two events at this sn");
         Ok(())
     }
 
@@ -900,7 +901,7 @@ mod tests {
         let mut stripped = rot.clone();
         stripped.sigs.retain(|(r, _)| *r != ROLE_PRIOR);
         assert!(!node.take_kel(&stripped.encode(), true).unwrap());
-        assert_eq!(count(), before + 2, "the two witnesses' receipts only");
+        assert_eq!(count(), before + 1, "only the other witness's receipt (this node receipted as it took the rotation)");
         // A thief with the current key spams kills: only kills that lower the cutoff count, at most 4.
         let k1p = KeyPair::ed25519(k1.clone());
         let t = now();
