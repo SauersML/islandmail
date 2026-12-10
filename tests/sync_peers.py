@@ -6,6 +6,7 @@ by periodic sync, not gossip) must reach b within a few sync intervals although 
   python3 tests/sync_peers.py --bin target/release/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
 """
 import argparse
+import base64
 import json
 import os
 import re
@@ -17,7 +18,10 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from two_nodes import RESULTS, Node, check, free_port, run, wait_for, work_directory  # noqa: E402
+from two_nodes import RESULTS, Node, check, free_port, run, work_directory  # noqa: E402
+
+# b's dials to the dead peer are logged at debug: the check orders the attachment's arrival against them.
+os.environ.setdefault("ISLANDMAIL_NODE_LOG", "islandmail_node=info,islandmail_node::net=debug,iroh=warn,iroh_gossip=warn")
 
 
 def main():
@@ -63,32 +67,50 @@ def main():
         p = subprocess.run([sys.executable, im, *args], env=env, capture_output=True, text=True, timeout=120, cwd=work)
         return p.returncode, (p.stdout + p.stderr).strip()
 
+    short = {h: base64.urlsafe_b64decode(pub[h].split(":", 1)[1] + "==")[:5].hex() for h in hosts}
+
+    def b_log():
+        with open(os.path.join(work, "b.log"), errors="replace") as f:
+            return re.sub(r"\x1b\[[0-9;]*m", "", f.read())
+
+    def dead_dials_ended():
+        # b's sessions with the dead peer: each dial hangs until the connect timeout, then logs.
+        return len(re.findall(r"periodic sync with %s (?:failed|timed out)" % short["dead"], b_log()))
+
+    def blobs_from_a():
+        return re.findall(r"blob ([0-9a-f]{12}) \((\d+) bytes\) from %s" % short["a"], b_log())
+
+    def stopped():
+        return [h for h, n in nodes.items() if n.proc.poll() is not None]
+
     try:
         for h in ("a", "b"):
             check("node %s starts" % h, nodes[h].start())
         check("bob is certified at b", cl("b", "whoami")[0] == 0)
-        time.sleep(5)  # b's sessions with the dead peer are under way and hanging
         path = os.path.join(work, "note.bin")
         with open(path, "wb") as f:
             f.write(os.urandom(200_000))
         for i in range(2):
+            # Send just after one of b's dials to the dead peer gave up: the next one is then under way and hung, and
+            # the attachment must reach b before that dial gives up in turn. An order of events, not a time.
+            ended = dead_dials_ended()
+            while dead_dials_ended() == ended and not stopped():
+                time.sleep(0.2)
+            ended, before = dead_dials_ended(), len(blobs_from_a())
             rc, out = cl("a", "send", "--open", "--to", "bob", "--file", path, "attachment %d" % i)
             check("alice sends attachment %d at a" % i, rc == 0 and re.search(r"(?m)^sent \S+ to bob", out), out[-200:])
-            t0 = time.time()
-
-            def arrived():
-                rc, out = cl("b", "read", "--json", "--latest", "5")
-                files = [f for m in (json.loads(out) if rc == 0 else []) if m.get("text") == "attachment %d" % i
-                         for f in m.get("files", [])]
-                if not files:
-                    return None
-                dest = os.path.join(work, "got-%d" % i)
-                return cl("b", "download", files[0]["id"], "-o", dest)[0] == 0
-            got, _ = wait_for(arrived, timeout=60, every=0.5)
-            took = time.time() - t0
-            check("bob gets attachment %d at b within a few sync intervals despite the dead peer" % i,
-                  got and took < 12, "%.1fs" % took)
-            time.sleep(8)
+            while len(blobs_from_a()) == before and dead_dials_ended() == ended and not stopped():
+                time.sleep(0.2)
+            check("b fetches attachment %d from a while its dial to the dead peer still hangs" % i,
+                  len(blobs_from_a()) > before and dead_dials_ended() == ended,
+                  "dead dials ended meanwhile: %d, stopped: %s" % (dead_dials_ended() - ended, stopped()))
+            rc, out = cl("b", "read", "--json", "--latest", "5")
+            files = [f for m in (json.loads(out) if rc == 0 else []) if m.get("text") == "attachment %d" % i
+                     for f in m.get("files", [])]
+            dest = os.path.join(work, "got-%d" % i)
+            ok = files and cl("b", "download", files[0]["id"], "-o", dest)[0] == 0
+            with open(path, "rb") as f1:
+                check("bob downloads attachment %d at b, byte for byte" % i, ok and open(dest, "rb").read() == f1.read())
     finally:
         stop.set()
         for n in nodes.values():
