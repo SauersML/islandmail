@@ -107,15 +107,16 @@ struct Resp {
     /// For `get`: how many of the requested ids this answer covers (the rest did not fit; ask again for them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     taken: Option<usize>,
-    /// For `certs`: this node sends and reads receipts (so its peers send it theirs and expect its delivery receipts).
+    /// For `certs`: what this node does that its peers must know, by name (`CAPS`). A new one is a new name, not a
+    /// new field. Builds before the list sent one boolean each (the three below), still sent and read (`Resp::can`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    caps: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     receipts: bool,
-    /// For `certs`: this node takes the `anchors` and `dayids` requests.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     day_anchors: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     anchors: Vec<islandmail_core::anchor::Anchor>,
-    /// For `certs`: this node fetches its agents' receipts with `receipts` (older builds take them as mail).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     fetches_receipts: bool,
     /// For `receipts`.
@@ -392,9 +393,8 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         }
         Req::Blob { id } => r.blob = node.store.served_blob(&id, &node.served())?.map(|b| islandmail_core::b64u(&b)),
         Req::Certs => {
-            r.receipts = !node.opts.no_receipts; // a node with receipts off counts as one that sends none
-            r.day_anchors = true;
-            r.fetches_receipts = r.receipts;
+            // A node with receipts off counts as one that sends, reads and fetches none.
+            r.announce(CAPS.iter().filter(|c| !node.opts.no_receipts || !c.contains("receipts")).copied());
             r.encryption_key = node.current_encryption_key();
             r.hybrid_key = node.current_hybrid_key();
             r.kems = node.kem_records();
@@ -436,6 +436,29 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         }
     }
     Ok(serde_json::to_vec(&r)?)
+}
+
+/// What this node can do, as `certs` answers name it: "receipts" (it sends and reads receipts, so peers send it theirs
+/// and expect its delivery receipts), "fetches_receipts" (it fetches its agents' receipts with `receipts`; older builds
+/// take them as mail) and "day_anchors" (it takes the `anchors` and `dayids` requests).
+const CAPS: [&str; 3] = ["receipts", "fetches_receipts", "day_anchors"];
+
+impl Resp {
+    /// Says `caps`, as the list and as the booleans builds before it read.
+    fn announce<'a>(&mut self, caps: impl Iterator<Item = &'a str>) {
+        self.caps = caps.map(String::from).collect();
+        (self.receipts, self.fetches_receipts, self.day_anchors) = (self.can("receipts"), self.can("fetches_receipts"), self.can("day_anchors"));
+    }
+
+    /// Whether the peer that sent this says it can do `cap`, in its list or, from a build before it, its boolean.
+    fn can(&self, cap: &str) -> bool {
+        self.caps.iter().any(|c| c == cap) || match cap {
+            "receipts" => self.receipts,
+            "fetches_receipts" => self.fetches_receipts,
+            "day_anchors" => self.day_anchors,
+            _ => false,
+        }
+    }
 }
 
 /// Every `receipts` answer is this many bytes, held receipts or none, so its size shows nothing.
@@ -605,11 +628,11 @@ impl Ctx {
             .await.context("connect timed out")??;
         let network = node.members.read().unwrap().network.clone();
         let mut trust = call(&conn, &network, &Req::Certs).await?;
-        let day_anchors = trust.day_anchors;
-        let (key, fetches_receipts) = (islandmail_core::keys::fmt_key(peer.as_bytes()), trust.fetches_receipts);
+        let day_anchors = trust.can("day_anchors");
+        let (key, fetches_receipts) = (islandmail_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts"));
         let (kel_first, kel_more) = (std::mem::take(&mut trust.kel), trust.kel_more);
-        if trust.receipts {
-            let (n, key, fetches) = (node.clone(), key.clone(), trust.fetches_receipts);
+        if trust.can("receipts") {
+            let (n, key, fetches) = (node.clone(), key.clone(), fetches_receipts);
             tokio::task::spawn_blocking(move || {
                 if fetches { let _ = n.store.set_fetches_receipts(&key); }
                 n.receipt_node(&key)
@@ -1155,6 +1178,26 @@ mod tests {
     use islandmail_core::envelope::Draft;
     use islandmail_core::keys::{fmt_key, Seed};
     use islandmail_core::{Attest, Body, Mode, NodeEntry, Verified};
+
+    /// Capabilities travel as one list; a peer of a build before it, which sends booleans, is read the same, and is
+    /// sent them; a name this build does not know is ignored, and a node with receipts off claims no receipt one.
+    #[test]
+    fn caps_are_one_list_and_older_peers_booleans_still_count() {
+        let wire = |r: &Resp| serde_json::to_value(r).unwrap();
+        let mut r = Resp::default();
+        r.announce(CAPS.into_iter());
+        let w = wire(&r);
+        assert_eq!(w["caps"], serde_json::json!(CAPS));
+        assert_eq!((w["receipts"].clone(), w["fetches_receipts"].clone(), w["day_anchors"].clone()), (true.into(), true.into(), true.into()));
+        let older: Resp = serde_json::from_value(serde_json::json!({"receipts": true, "day_anchors": true})).unwrap();
+        assert!(older.can("receipts") && older.can("day_anchors") && !older.can("fetches_receipts"));
+        let newer: Resp = serde_json::from_value(serde_json::json!({"caps": ["fetches_receipts", "time_travel"]})).unwrap();
+        assert!(newer.can("fetches_receipts") && !newer.can("receipts") && !newer.can("time_travel_off"));
+        let mut quiet = Resp::default();
+        quiet.announce(CAPS.iter().filter(|c| !c.contains("receipts")).copied());
+        assert!(!quiet.can("receipts") && !quiet.can("fetches_receipts") && quiet.can("day_anchors"));
+        assert!(wire(&quiet).get("receipts").is_none(), "an older peer reads it as a node that sends none");
+    }
 
     #[tokio::test]
     async fn join_connections_beyond_the_cap_are_closed_at_once() -> Result<()> {
