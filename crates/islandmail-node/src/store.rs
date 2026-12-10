@@ -1294,21 +1294,19 @@ impl Store {
         let db = self.db.lock().unwrap();
         let name = format!(",{},", norm(&viewer.name));
         let mut st = db.prepare(&format!(
-            "SELECT m.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders,
-                    (SELECT COUNT(*) FROM messages u WHERE u.thread = m.thread AND u.id > COALESCE(
-                        (SELECT MAX(last_id) FROM room_reads WHERE reads_as(viewer, ?) AND thread = m.thread), 0)
-                        AND u.sender_sub != ? AND u.id IN (SELECT id FROM messages WHERE thread = m.thread AND {vis})),
-                    (SELECT COUNT(*) FROM messages u WHERE u.thread = m.thread AND instr(u.mentions, ?) > 0 AND u.id > COALESCE(
-                        (SELECT MAX(last_id) FROM room_reads WHERE reads_as(viewer, ?) AND thread = m.thread), 0)
-                        AND u.sender_sub != ? AND u.id IN (SELECT id FROM messages WHERE thread = m.thread AND {vis})),
+            "WITH r AS (SELECT thread, MAX(last_id) AS last_id FROM room_reads WHERE reads_as(viewer, ?) GROUP BY thread),
+                  t AS (SELECT thread, COUNT(*) AS n, COALESCE(MAX(CASE WHEN kind != 'event' THEN id END), MAX(id)) AS last,
+                               json_group_array(DISTINCT sender) AS senders,
+                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ? THEN 1 END) AS unread,
+                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ? AND instr(mentions, ?) > 0 THEN 1 END)
+                                 AS unread_mentions
+                        FROM messages LEFT JOIN r USING (thread) WHERE {IN_ROOM} AND {} GROUP BY thread)
+             SELECT m.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders, t.unread, t.unread_mentions,
                     m.kind, m.env_id, m.recipient, m.mentions
-             FROM (SELECT thread, COUNT(*) AS n, COALESCE(MAX(CASE WHEN kind != 'event' THEN id END), MAX(id)) AS last,
-                          json_group_array(DISTINCT sender) AS senders
-                   FROM messages WHERE {vis} GROUP BY thread) t
-             JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?", vis = format!("{IN_ROOM} AND {}", visible_sql(viewer))))?;
+             FROM t JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?", visible_sql(viewer)))?;
         let k = &viewer.key;
         let rows = st
-            .query_map(params![k, viewer.sub, name, k, k, name, k, viewer.sub, name, k, k, name, k, k, limit], |r| {
+            .query_map(params![k, viewer.sub, viewer.sub, name, name, k, k, limit], |r| {
                 Ok(json!({
                     "room": r.get::<_, String>(0)?, "n": r.get::<_, i64>(1)?, "seq": r.get::<_, i64>(2)?,
                     "id": islandmail_core::short_id(&r.get::<_, String>(10)?),
