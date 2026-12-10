@@ -963,12 +963,15 @@ impl Node {
         };
         // Never dated before what this node wrote earlier, so nothing that follows a held message (its receipts,
         // a vouch, the next post) shows it early.
+        // One reading of the clock: a second one, a millisecond later under load, made the hold of an undelayed post
+        // negative, so it was never sent to gossip (and `as u64` would have made it all but endless).
+        let now = now_millis();
         let t = {
             let mut last = self.last_written.lock().unwrap();
-            *last = (now_millis() + hold_ms).max(*last);
+            *last = (now + hold_ms).max(*last);
             *last
         };
-        let hold_ms = t - now_millis();
+        let hold_ms = t - now;
         // Every attachment goes out sealed afresh: its blob id is new on the wire and links no two messages.
         let mut file_ids = Vec::new();
         let mut files = Vec::new();
