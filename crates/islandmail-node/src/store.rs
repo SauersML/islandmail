@@ -1232,7 +1232,7 @@ impl Store {
         let mut out = Vec::new();
         let up = db
             .query_row(
-                "SELECT name, type, size, key FROM uploads WHERE id = ? AND owner = ?",
+                "SELECT name, type, size, key FROM uploads WHERE id = ? AND reads_as(owner, ?)",
                 [id, &viewer.key],
                 |r| {
                     Ok(json!({ "id": id, "name": r.get::<_, String>(0)?, "type": r.get::<_, String>(1)?,
@@ -1280,10 +1280,10 @@ impl Store {
         let mut st = db.prepare(&format!(
             "SELECT m.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders,
                     (SELECT COUNT(*) FROM messages u WHERE u.thread = m.thread AND u.id > COALESCE(
-                        (SELECT last_id FROM room_reads WHERE viewer = ? AND thread = m.thread), 0)
+                        (SELECT MAX(last_id) FROM room_reads WHERE reads_as(viewer, ?) AND thread = m.thread), 0)
                         AND u.sender_sub != ? AND u.id IN (SELECT id FROM messages WHERE thread = m.thread AND {vis})),
                     (SELECT COUNT(*) FROM messages u WHERE u.thread = m.thread AND instr(u.mentions, ?) > 0 AND u.id > COALESCE(
-                        (SELECT last_id FROM room_reads WHERE viewer = ? AND thread = m.thread), 0)
+                        (SELECT MAX(last_id) FROM room_reads WHERE reads_as(viewer, ?) AND thread = m.thread), 0)
                         AND u.sender_sub != ? AND u.id IN (SELECT id FROM messages WHERE thread = m.thread AND {vis})),
                     m.kind, m.env_id, m.recipient, m.mentions
              FROM (SELECT thread, COUNT(*) AS n, COALESCE(MAX(CASE WHEN kind != 'event' THEN id END), MAX(id)) AS last,

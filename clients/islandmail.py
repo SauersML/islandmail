@@ -309,6 +309,8 @@ def load_identity(name, create=True):
             complete_joins(ident)
         except (Fail, OSError, ValueError, KeyError):
             pass  # the next command tries again
+        if ident.get("kel") and _is_loopback(urllib.parse.urlparse(MAIL).hostname):
+            check_log(ident, kel_state(ident["name"]))  # a node behind what this identity saw (a rollback) is refused
     return ident
 
 
@@ -2709,8 +2711,11 @@ def settle_rotation(ident):
     return True
 
 
-def other_networks(ident):
+def other_networks(ident, moves_key=False):
     others = sorted(n for n in (ident.get("kel") or {}) if n != network_of())
+    if others and moves_key:
+        raise Fail("%s's key also has a key event log on network(s) %s: moving it here would leave it behind there. "
+                   "Give each network its own identity first" % (ident["name"], ", ".join(n[:12] for n in others)))
     if others:
         sys.stderr.write("islandmail: %s also has a key event log on network(s) %s; this acts on %s only (run it "
                          "there too)\n" % (ident["name"], ", ".join(n[:12] for n in others), network_of()[:12]))
@@ -2793,7 +2798,7 @@ def cmd_identity_rotate(a):
     if state is None:
         raise Fail("%s has no key event log here yet: identity incept first" % ident["name"])
     check_log(ident, state)
-    other_networks(ident)
+    other_networks(ident, moves_key=True)
     if state["status"] != "live":
         raise Fail("%s's log is %s: only a recovery its witnesses' operators vouch for can move it" % (ident["name"], state["status"]))
     path = None
@@ -2904,10 +2909,14 @@ def cmd_identity_submit(a):
 def cmd_identity_recover(a):
     # Both keys lost (or the rotation key stolen and used: a frozen log). A new key, vouched by the witnesses'
     # operators, takes effect 72 hours after it was made, unless the agent's own receipted rotation comes first.
-    ident = load_identity(a.as_, create=False)
+    if not a.as_ or os.path.exists(ident_path(a.as_)):
+        ident = load_identity(a.as_, create=False)
+    else:  # both keys lost with the host: a new identity file for the name, holding the recovery's key
+        ident = {"name": safe_name(a.as_), "sub": "agent:" + a.as_}
     state = kel_state(ident["name"])
     if state is None:
         raise Fail("%s has no key event log here: nothing to recover" % ident["name"])
+    other_networks(ident, moves_key=True)
     check_log(ident, state)
     if state["status"] == "dead":
         raise Fail("%s's log is dead (two recoveries were vouched); enroll a new identity" % ident["name"])
@@ -2921,7 +2930,10 @@ def cmd_identity_recover(a):
     new_id = kel_tool(a, {"op": "key", "seed": new_seed})["key"]
     ev = kel_tool(a, {"op": "recover", "head": state["head"], "seed": new_seed, "next": commitment,
                       "witnesses": state["witnesses"]})["event"]
-    ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "recovery": True}
+    if "seed" in ident:
+        ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "recovery": True}
+    else:
+        ident.update(seed=new_seed, id=new_id)
     save_identity(ident)
     if a.out:
         write_private(os.path.abspath(a.out), ev + "\n")

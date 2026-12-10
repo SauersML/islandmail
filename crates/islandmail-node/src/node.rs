@@ -731,6 +731,18 @@ impl Node {
         })
     }
 
+    /// `agents` and, for each agent under a key event log, the keys the log replaced: mail sealed to an earlier key
+    /// is the same agent's to read.
+    pub(crate) fn reader_agents(&self, agents: &[Agent]) -> Vec<Agent> {
+        let view = self.kel_view();
+        let mut out = agents.to_vec();
+        for a in agents {
+            let Some(s) = view.of(&a.name).filter(|s| s.signing_key().is_some_and(|k| k.id() == a.key)) else { continue };
+            out.extend(s.eras.iter().filter(|e| e.key.id() != a.key).map(|e| Agent { key: e.key.id(), ..a.clone() }));
+        }
+        out
+    }
+
     fn agent_of(&self, agents: &[Agent], who: &Caller) -> Result<Agent, ApiError> {
         parse_key(&who.key).ok().and_then(|k| members::find(agents, &who.name, &k)).filter(|a| a.sub == who.sub).cloned()
             .ok_or_else(|| ApiError::new(401, "session expired or membership changed"))
@@ -1199,7 +1211,7 @@ impl Node {
         let (v, o) = env
             .verify_by(&members, &agents, now_millis(), &self.opening_keys(env.ts_ms()))
             .map_err(|e| ApiError::new(503, format!("this node cannot write mail: {e}")))?;
-        let readers = (mode == Mode::Private).then(|| readers_of(&agents, &o.header));
+        let readers = (mode == Mode::Private).then(|| readers_of(&self.reader_agents(&agents), &o.header));
         let files_json = serde_json::to_string(&files).map_err(anyhow::Error::from)?;
         let read = Read { header: &o.header, v: &v, ck: &o.ck };
         let row = match self.store.insert_with(&env, Some(read), Some(&text), &files_json, readers.as_deref(), now_millis(), &extra)? {
@@ -1662,7 +1674,7 @@ impl Node {
                 .and_then(|o| self.verify_read(&env, &o, &members, self.stored_cut(&env)).ok().map(|v| (o, v)));
             match opened {
                 Some((o, v)) => {
-                    let (files, _, extra, readers) = opened_fields(&id, &o, &agents)?;
+                    let (files, _, extra, readers) = opened_fields(&id, &o, &self.reader_agents(&agents))?;
                     self.store.fill_opened(&id, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(),
                                            &o.body.text, &files, &extra)?;
                 }
@@ -1762,7 +1774,7 @@ impl Node {
     fn store_opened(&self, env: &Envelope, o: Opened, v: islandmail_core::Verified) -> Result<Option<Arc<Row>>> {
         let h = &o.header;
         let agents = self.agents();
-        let (files_json, meta, extra, readers) = opened_fields(&env.id, &o, &agents)?;
+        let (files_json, meta, extra, readers) = opened_fields(&env.id, &o, &self.reader_agents(&agents))?;
         let read = Read { header: h, v: &v, ck: &o.ck };
         let Some(row) =
             self.store.insert_with(env, Some(read), Some(&o.body.text), &files_json, readers.as_deref(), now_millis(), &extra)?
@@ -1775,7 +1787,7 @@ impl Node {
         if h.mode == Mode::Private {
             let granted: Vec<String> = self.store.grants_for(&env.id)?.into_iter().flat_map(|g| g.2).collect();
             if !granted.is_empty() {
-                self.store.add_readers(&env.id, &names_with_keys(&agents, &granted))?;
+                self.store.add_readers(&env.id, &names_with_keys(&self.reader_agents(&agents), &granted))?;
             }
         }
         if !meta.grant.is_empty() {
@@ -2645,7 +2657,7 @@ impl Node {
     /// trusted host reads, opens only those.
     fn apply_grant(&self, grant: &Envelope, gh: &Header, meta: &islandmail_core::room::Meta, agents: &[Agent]) -> Result<()> {
         let keys: Vec<String> = gh.audience.clone();
-        let names = names_with_keys(agents, &keys);
+        let names = names_with_keys(&self.reader_agents(agents), &keys);
         let members = self.members.read().unwrap().clone();
         let mut learned = false;
         for item in &meta.grant {
@@ -2667,7 +2679,7 @@ impl Node {
             self.store.put_grant(&item.env, &keys, &item.ck, &grant.id, &gh.thread)?;
             if !has_text {
                 let Ok(v) = self.verify_read(&env, &o, &members, self.stored_cut(&env)) else { continue };
-                let (files, meta, extra, readers) = opened_fields(&item.env, &o, agents)?;
+                let (files, meta, extra, readers) = opened_fields(&item.env, &o, &self.reader_agents(agents))?;
                 self.store.fill_opened(&item.env, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(), &o.body.text,
                                        &files, &extra)?;
                 // Membership and vouches decide which refused envelopes may now be taken.

@@ -436,7 +436,7 @@ impl Node {
         ensure!(e.sn == s.sn + 1 && e.prev == s.digest, "the recovery does not follow {}'s current event (sn {})", s.name, s.sn);
         ensure!(s.witnesses.contains(&me), "this node is not one of {}'s witnesses", s.name);
         let now = islandmail_core::now_millis();
-        ensure!((e.ts as i64 - now).abs() <= islandmail_core::cert::CERTIFY_SKEW_MS,
+        ensure!((i128::from(e.ts) - i128::from(now)).abs() <= i128::from(islandmail_core::cert::CERTIFY_SKEW_MS),
                 "the recovery's time is more than 5 minutes from this node's clock (made too long ago? make it again)");
         let mut log = self.store.kel_log(&e.aid)?;
         let mine = |kind: u8| log.receipts.iter().filter(|r| r.witness == me && r.sn == e.sn && r.kind == kind)
@@ -820,6 +820,12 @@ mod tests {
         let info = node.kel_info("a.alice").unwrap().unwrap();
         assert_eq!((info["sn"].as_u64(), info["signing"].as_str()), (Some(1), Some(fmt_key(&k1.public()).as_str())));
         assert_eq!(info["objects"].as_array().unwrap().len(), 2);
+        // Private mail sealed to the old key that arrives now is still alice's to read.
+        let h = islandmail_core::envelope::Header { thread: "t".into(), parents: vec![], from: "a.bob".into(), to: "a.alice".into(),
+            mode: islandmail_core::Mode::Private, audience: vec![fmt_key(&alice.public())],
+            attest: islandmail_core::envelope::Attest { key: String::new(), digest: String::new(), sig: String::new(), cert: None } };
+        assert!(crate::node::readers_of(&node.reader_agents(&node.agents()), &h).contains(",a.alice,"));
+        assert!(!crate::node::readers_of(&node.agents(), &h).contains(",a.alice,"), "the roster alone would lock her out");
     }
 
     #[test]
