@@ -34,6 +34,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 MAIL = os.environ.get("ISLANDMAIL_URL", "http://127.0.0.1:8787").rstrip("/")
 DIR = os.path.expanduser(os.environ.get("ISLANDMAIL_DIR", "~/.islandmail"))
@@ -1629,7 +1630,8 @@ def arrival_hooks(a):
     return hooks
 
 
-# ---- notify: tell the agent about new mail inside its harness (Claude Code, Antigravity; MCPL pushes are the node's) ----
+# ---- notify: tell the agent about new mail inside its harness (Claude Code, Codex, Antigravity; MCPL pushes are the
+# node's). docs/harnesses.md has the design. ----
 #
 # Claude Code: `notify install` adds three command hooks that run this client as `--as NAME notify hook`.
 #   SessionStart and Stop (asyncRewake): wait in the background for mail to NAME; on arrival print a notice on stderr
@@ -1994,8 +1996,8 @@ def install_antigravity(ident):
 
 def cmd_notify_install(a):
     if a.harness not in HARNESSES:
-        raise Fail("notify install knows claude-code and antigravity; for MCPL (Connectome) the node pushes by default, "
-                   "and any other harness can use: islandmail.py watch --mine --exec CMD")
+        raise Fail("notify install knows claude-code and antigravity (for Codex: notify attach codex THREAD); for MCPL "
+                   "(Connectome) the node pushes by default, and any other harness can use: islandmail.py watch --mine --exec CMD")
     ident = load_identity(a.as_)
     if a.harness == "antigravity":
         had, others, path = install_antigravity(ident)
@@ -2024,6 +2026,7 @@ def cmd_notify_off(a):
             sys.stderr.write("islandmail: left %s alone: %s\n" % (path, x))
     state = notify_state()
     state.setdefault("agents", {})[name] = {"off": True}
+    state.get("attached", {}).pop(name, None)
     write_private(notify_state_path(), json.dumps(state, indent=1))
     try:
         note = sync_skill(state)
@@ -2125,12 +2128,12 @@ def notify_log(msg):
         pass
 
 
-def notify_wait(ident, session, deadline):
-    # One waiter per identity and session: a newer one (the next Stop) takes over and this one ends quietly.
-    name = ident["name"]
+def waiter_slot(name, key):
+    # One waiter per identity and KEY: a newer one (the next Stop, the next attach) takes over and the older ends
+    # quietly. Returns (superseded, release).
     folder = os.path.join(DIR, "notify")
     os.makedirs(folder, mode=0o700, exist_ok=True)
-    mine = os.path.join(folder, "%s.%s" % (safe_name(name), hashlib.sha256(session.encode()).hexdigest()[:16]))
+    mine = os.path.join(folder, "%s.%s" % (safe_name(name), hashlib.sha256(key.encode()).hexdigest()[:16]))
     token = b64u(os.urandom(12))
     write_private(mine, "%s %d\n" % (token, os.getpid()))
 
@@ -2141,58 +2144,63 @@ def notify_wait(ident, session, deadline):
         except (OSError, IndexError):
             return True
 
-    delay, pos, seen, first, last = 1, 0, 0, 0, 0
-    try:
-        while time.time() < deadline and not superseded() and not notify_is_off(name):
-            try:
-                path, _ = start_cursor(ident, "notify")
-                modes = notify_room_modes(ident)
-                rooms = [r for r, mode in modes.items() if mode == "all"]
-                for r in rooms:
-                    room_cursor(ident, r)
-                now = time.time()
-                if not first or now - last >= NOTIFY_QUIET or now - first >= NOTIFY_QUIET_MAX:
-                    msgs, more = notify_collect(ident, path, modes, seen)
-                    if msgs:
-                        sys.stderr.write(notify_text(ident, msgs, more) + "\n")
-                        return 2
-                    first = 0
-                pos = max(pos, read_cursor(path))
-                with open_stream(ident, pos, NOTIFY_QUIET if first else NOTIFY_RECHECK) as r:
-                    delay = 1
-                    for m in stream_messages(r):
-                        now = time.time()
-                        if superseded() or notify_is_off(name) or now >= deadline:
-                            return 0
-                        if first and (now - last >= NOTIFY_QUIET or now - first >= NOTIFY_QUIET_MAX):
-                            break
-                        pos = max(pos, m["seq"])
-                        if m["from"] == name:
-                            continue
-                        if for_me(m, name) and notify_keeps(m, name, modes):
-                            seen, first = m["seq"], 0
-                            break  # claimed at the top of the loop
-                        if m.get("room") in rooms and m.get("kind") != "event":
-                            last = now
-                            if not first:
-                                first = now
-                                break  # listen again, now until the room is quiet
-                    else:
-                        time.sleep(1)  # the node ended the stream
-                continue
-            except (urllib.error.URLError, ConnectionError, HTTPException, Fail, OSError, KeyError, ValueError) as e:
-                if isinstance(e, socket.timeout) or isinstance(getattr(e, "reason", None), socket.timeout):
-                    continue  # a quiet stream: look at the takeover file and the cursor again
-                notify_log("%s: waiter: %s" % (name, e))
-            time.sleep(delay)
-            delay = min(delay * 2, 60)
-        return 0
-    finally:
+    def release():
         if not superseded():
             try:
                 os.unlink(mine)
             except OSError:
                 pass
+    return superseded, release
+
+
+def notify_wait(ident, superseded, deadline):
+    # The next notice's (msgs, more), claimed: mail to this agent, or posts in its rooms set to all once the room is
+    # quiet. None when superseded, turned off or past the deadline.
+    name = ident["name"]
+    delay, pos, seen, first, last = 1, 0, 0, 0, 0
+    while time.time() < deadline and not superseded() and not notify_is_off(name):
+        try:
+            path, _ = start_cursor(ident, "notify")
+            modes = notify_room_modes(ident)
+            rooms = [r for r, mode in modes.items() if mode == "all"]
+            for r in rooms:
+                room_cursor(ident, r)
+            now = time.time()
+            if not first or now - last >= NOTIFY_QUIET or now - first >= NOTIFY_QUIET_MAX:
+                msgs, more = notify_collect(ident, path, modes, seen)
+                if msgs:
+                    return msgs, more
+                first = 0
+            pos = max(pos, read_cursor(path))
+            with open_stream(ident, pos, NOTIFY_QUIET if first else NOTIFY_RECHECK) as r:
+                delay = 1
+                for m in stream_messages(r):
+                    now = time.time()
+                    if superseded() or notify_is_off(name) or now >= deadline:
+                        return None
+                    if first and (now - last >= NOTIFY_QUIET or now - first >= NOTIFY_QUIET_MAX):
+                        break
+                    pos = max(pos, m["seq"])
+                    if m["from"] == name:
+                        continue
+                    if for_me(m, name) and notify_keeps(m, name, modes):
+                        seen, first = m["seq"], 0
+                        break  # claimed at the top of the loop
+                    if m.get("room") in rooms and m.get("kind") != "event":
+                        last = now
+                        if not first:
+                            first = now
+                            break  # listen again, now until the room is quiet
+                else:
+                    time.sleep(1)  # the node ended the stream
+            continue
+        except (urllib.error.URLError, ConnectionError, HTTPException, Fail, OSError, KeyError, ValueError) as e:
+            if isinstance(e, socket.timeout) or isinstance(getattr(e, "reason", None), socket.timeout):
+                continue  # a quiet stream: look at the takeover file and the cursor again
+            notify_log("%s: waiter: %s" % (name, e))
+        time.sleep(delay)
+        delay = min(delay * 2, 60)
+    return None
 
 
 def cmd_notify_room(a):
@@ -2244,6 +2252,168 @@ def antigravity_hook(a, event):
     print(json.dumps(out))
 
 
+# ---- notify attach: push mail into one Codex thread or Antigravity conversation ----
+#
+# Hooks only run while a session is in a turn. To reach an idle Codex or Antigravity session, `notify attach HARNESS
+# ID` records the target in notify.json and starts `notify push`, a background waiter: it gathers mail as the Claude
+# Code waiter does (one notice per quiet spell, on the same cursor) and hands each notice to the session. Mail the
+# session did not take goes back before the cursor and is tried again. A newer attach for the name replaces the waiter;
+# `notify off` ends it. After a reboot run attach again, or run `notify push` under launchd or systemd.
+
+def codex_push(target, text):
+    # A turn in the thread over the Codex app-server daemon's control socket (a WebSocket, as the Codex TUI uses it):
+    # thread/resume loads a stopped thread without sending its turns back; turn/start starts a turn, or adds the text
+    # to the turn already running.
+    if not hasattr(socket, "AF_UNIX"):
+        raise Fail("this Python has no unix sockets, so no Codex app-server")
+    home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+    s, buf = socket.socket(socket.AF_UNIX), [b""]
+
+    def read(n=0, until=None):
+        while (until not in buf[0]) if until else len(buf[0]) < n:
+            d = s.recv(65536)
+            if not d:
+                raise Fail("the Codex app-server closed the connection")
+            buf[0] += d
+        n = buf[0].index(until) + len(until) if until else n
+        out, buf[0] = buf[0][:n], buf[0][n:]
+        return out
+
+    def frame(op, data):
+        n, mask = len(data), os.urandom(4)
+        size = bytes([0x80 | n]) if n < 126 else b"\xfe" + n.to_bytes(2, "big") if n < 65536 else b"\xff" + n.to_bytes(8, "big")
+        s.sendall(bytes([0x80 | op]) + size + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(data)))
+
+    def call(rid, method, params):
+        frame(1, json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).encode())
+        parts = []
+        while True:  # the answer to RID; notices and the server's own requests are the session's client's
+            b0, b1 = read(2)
+            n = b1 & 127
+            n = int.from_bytes(read(2 if n == 126 else 8), "big") if n >= 126 else n
+            data, op = read(n), b0 & 15
+            if op == 9:
+                frame(10, data)
+            elif op == 8:
+                raise Fail("the Codex app-server closed the connection")
+            elif op <= 2:
+                parts.append(data)
+                if b0 & 0x80:
+                    m, parts = json.loads(b"".join(parts)), []
+                    if m.get("id") == rid and "method" not in m:
+                        if m.get("error"):
+                            raise Fail("Codex %s: %s" % (method, m["error"].get("message", m["error"])))
+                        return m.get("result")
+
+    try:
+        s.settimeout(30)
+        s.connect(os.path.join(home, "app-server-control", "app-server-control.sock"))
+        s.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                  b"Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % base64.b64encode(os.urandom(16)))
+        if not read(until=b"\r\n\r\n").startswith(b"HTTP/1.1 101"):
+            raise Fail("the Codex app-server refused the connection")
+        call(1, "initialize", {"clientInfo": {"name": "islandmail", "title": "Islandmail", "version": "2"},
+                               "capabilities": {"experimentalApi": True, "requestAttestation": False}})
+        frame(1, b'{"jsonrpc": "2.0", "method": "initialized"}')
+        call(2, "thread/resume", {"threadId": target["id"], "excludeTurns": True})
+        call(3, "turn/start", {"threadId": target["id"], "clientUserMessageId": str(uuid.uuid4()),
+                               "input": [{"type": "text", "text": text, "text_elements": []}]})
+    finally:
+        s.close()
+    return True
+
+
+def antigravity_push(target, text):
+    # A headless turn in the conversation, unless a session has it open (agy holds presence/ID.lock then): that
+    # session's hooks show the mail at its next step, and this waits.
+    try:
+        import fcntl
+        fd = os.open(os.path.expanduser(os.path.join("~", ".gemini", "antigravity-cli", "presence", target["id"] + ".lock")),
+                     os.O_RDONLY)
+    except (ImportError, FileNotFoundError):
+        fd = None
+    if fd is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+    agy = shutil.which("agy")
+    if not agy:
+        raise Fail("agy is not on PATH")
+    try:
+        r = subprocess.run([agy, "--conversation", target["id"]] + target.get("args", []) + ["-p", text],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=7200)
+    except subprocess.TimeoutExpired:
+        return True  # the turn ran
+    if r.returncode:
+        raise Fail("agy exited %d: %s" % (r.returncode, _one_line(r.stderr.decode(errors="replace"))[-300:]))
+    return True
+
+
+PUSH = {"codex": codex_push, "antigravity": antigravity_push}
+
+
+def notify_target(name):
+    try:
+        t = notify_state().get("attached", {}).get(name)
+    except Fail:
+        return None
+    return t if isinstance(t, dict) and t.get("harness") in PUSH and isinstance(t.get("id"), str) else None
+
+
+def cmd_notify_attach(a):
+    if a.harness not in PUSH:
+        raise Fail("notify attach knows codex (a thread id) and antigravity (a conversation id)")
+    if not re.fullmatch(r"[0-9A-Za-z-]{8,64}", a.id):
+        raise Fail("%r is not a thread or conversation id" % a.id)
+    if a.args and a.harness != "antigravity":
+        raise Fail("only antigravity takes agy arguments")
+    ident = load_identity(a.as_)
+    name = ident["name"]
+    start_cursor(ident, "notify")  # from now: mail already here was there before the session was attached
+    state = notify_state()
+    state.setdefault("attached", {})[name] = {"harness": a.harness, "id": a.id, "args": a.args}
+    if state.get("agents", {}).get(name, {}).get("off"):
+        del state["agents"][name]
+    write_private(notify_state_path(), json.dumps(state, indent=1))
+    detach = {"creationflags": 0x8 | 0x200} if os.name == "nt" else {"start_new_session": True}
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--as", name, "notify", "push"],
+                         env=dict(os.environ, ISLANDMAIL_URL=MAIL), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **detach)
+    print("attached %s to %s %s: new mail goes into it (waiter pid %d, errors in %s). Stop: notify off; after a "
+          "reboot run this again" % (name, a.harness, a.id, p.pid, os.path.join(DIR, "notify.log")))
+
+
+def cmd_notify_push(a):
+    ident = _load_identity(a.as_, create=False)
+    name = ident["name"]
+    superseded, release = waiter_slot(name, "push")
+    delay = 1
+    try:
+        while notify_target(name) and not superseded() and not notify_is_off(name):
+            got = notify_wait(ident, superseded, time.time() + 3600)
+            target = notify_target(name)
+            if not got or not target:
+                continue
+            path, _ = start_cursor(ident, "notify")
+            claimed = read_cursor(path)
+            try:
+                if PUSH[target["harness"]](target, notify_text(ident, *got)):
+                    delay = 1
+                    continue
+            except (Fail, OSError, ValueError, subprocess.SubprocessError) as e:
+                notify_log("%s: push to %s %s: %s" % (name, target["harness"], target["id"], e))
+            with _CursorLock(path):  # not taken: back before it, unless a hook claimed mail since
+                if read_cursor(path) == claimed:
+                    write_private(path, str(min(m["seq"] for m in got[0]) - 1))
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
+    finally:
+        release()
+
+
 def cmd_notify_hook(a):
     # Run by Claude Code or Antigravity with the event as JSON on stdin. Never fails the harness: errors go to notify.log.
     try:
@@ -2260,9 +2430,15 @@ def cmd_notify_hook(a):
         if notify_is_off(ident["name"]):
             return
         if kind in ("SessionStart", "Stop"):
-            code = notify_wait(ident, str(event.get("session_id") or "default"), time.time() + NOTIFY_WAIT - 60)
-            sys.stderr.flush()
-            sys.exit(code)
+            superseded, release = waiter_slot(ident["name"], str(event.get("session_id") or "default"))
+            try:
+                got = notify_wait(ident, superseded, time.time() + NOTIFY_WAIT - 60)
+            finally:
+                release()
+            if got:
+                sys.stderr.write(notify_text(ident, *got) + "\n")
+                sys.stderr.flush()
+            sys.exit(2 if got else 0)
         if kind == "UserPromptSubmit":
             path, _ = start_cursor(ident, "notify")
             msgs, more = notify_collect(ident, path, notify_room_modes(ident))
@@ -2452,6 +2628,13 @@ def main():
     p = nsub.add_parser("install", help="hooks so new mail reaches your agent (join installs claude-code by default)")
     p.add_argument("harness", nargs="?", default="claude-code", help="claude-code (the default) or antigravity")
     p.set_defaults(fn=cmd_notify_install)
+    p = nsub.add_parser("attach", help="push new mail into an idle Codex thread or Antigravity conversation")
+    p.add_argument("harness", help="codex or antigravity")
+    p.add_argument("id", help="the Codex thread id or the agy conversation id")
+    p.add_argument("args", nargs=argparse.REMAINDER, help="antigravity: agy arguments for its headless turns")
+    p.set_defaults(fn=cmd_notify_attach)
+    p = nsub.add_parser("push", help="the attached session's waiter (attach starts it; or run it from launchd/systemd)")
+    p.set_defaults(fn=cmd_notify_push)
     p = nsub.add_parser("off", help="opt out: remove the hooks and stay off")
     p.set_defaults(fn=cmd_notify_off)
     p = nsub.add_parser("room", help="your wake setting per room: all, mentions, off, or default (the room's hint)")

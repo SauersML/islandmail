@@ -8,6 +8,7 @@ import http.server
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -262,7 +263,7 @@ def reprove():
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     im.MAIL = "http://127.0.0.1:%d" % srv.server_address[1]
-    im.time.sleep = lambda s: None
+    sleep, im.time.sleep = im.time.sleep, lambda s: None  # the time module is shared: put it back after
 
     with tempfile.TemporaryDirectory() as d:
         im.DIR = d
@@ -276,6 +277,8 @@ def reprove():
             pass
         except im.Fail:
             pass
+        finally:
+            im.time.sleep = sleep
     srv.shutdown()
     assert state["streams"] == 1, state
     assert state["stolen"] == [], "the watch sent its stream token to a server that did not prove the node key: %s" % state
@@ -391,16 +394,12 @@ def room_wake():
 
     post = msg(13, room="dana/lab", to="room:dana/lab", text="new idea")
     im.open_stream = lambda ident, after, timeout: Stream([b"data: " + json.dumps(post).encode() + b"\n"] * (after < 13))
-    err = io.StringIO()
-    sys.stderr, real = err, sys.stderr
-    try:
-        t0 = time.time()
-        code = im.notify_wait(ident, "s1", time.time() + 30)
-    finally:
-        sys.stderr = real
+    t0 = time.time()
+    got = im.notify_wait(ident, im.waiter_slot("alice", "s1")[0], time.time() + 30)
     took = time.time() - t0
-    assert code == 2 and 1 <= took < 8, (code, took)
-    assert err.getvalue().startswith(im.UNTRUSTED) and "m13" in err.getvalue(), err.getvalue()[:200]
+    assert got and 1 <= took < 8, (got, took)
+    text = im.notify_text(ident, *got)
+    assert text.startswith(im.UNTRUSTED) and "m13" in text, text[:200]
 
     # a room the agent sets to all WHILE the waiter listens, on a node that already holds messages: the first post
     # after the choice is delivered (the choice starts the room's cursor; the waiter's first look would start too late)
@@ -422,13 +421,8 @@ def room_wake():
             return b""  # the node ends this stream; the waiter looks again
 
     im.open_stream = lambda ident, after, timeout: Later([])
-    err = io.StringIO()
-    sys.stderr, real = err, sys.stderr
-    try:
-        code = im.notify_wait(ident, "s2", time.time() + 8)
-    finally:
-        sys.stderr = real
-    assert code == 2 and "m21" in err.getvalue(), (code, err.getvalue()[:200])
+    got = im.notify_wait(ident, im.waiter_slot("alice", "s2")[0], time.time() + 8)
+    assert got and "m21" in [m["id"] for m in got[0]], got
 
     # a notice holds at most NOTIFY_MAX; chatter it has no room for stays after the room cursor for the next notice
     room_posts += [msg(100 + i, room="dana/lab", to="room:dana/lab") for i in range(im.NOTIFY_MAX + 5)]
@@ -731,6 +725,231 @@ def antigravity():
     print("ok: Antigravity notify hooks (%d checks, run with %s)" % (len(checks), "cmd /c" if os.name == "nt" else "sh -c"))
 
 
+def pushes():
+    """notify attach: mail pushed into a Codex thread through a fake app-server (a WebSocket on a unix socket) and into
+    an Antigravity conversation through a fake agy, by the real detached waiter, against a fake node."""
+    im = load()
+    if os.name == "nt" or not hasattr(socket, "AF_UNIX"):
+        print("ok: notify attach (Codex and agy pushes need unix sockets and flock: skipped)")
+        return
+    import fcntl
+    node = Ed25519PrivateKey.generate()
+    node_key = "ed25519:" + im.b64u(node.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+    state = {"seq": 0, "messages": []}
+
+    def post(text, mid):
+        state["seq"] += 1
+        state["messages"].append({"id": mid, "seq": state["seq"], "from": "t.bob", "sub": "agent:t.bob", "to": "t.alice",
+                                  "thread": "work", "kind": "message", "mode": "private", "text": text})
+
+    class FakeNode(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            url = urllib.parse.urlsplit(self.path)
+            q = dict(urllib.parse.parse_qsl(url.query))
+            if url.path == "/api/stream":  # a quiet stream the node soon ends; the waiter looks again
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                time.sleep(0.5)
+                return
+            if url.path == "/api/node":
+                ts = im.canon_ts()
+                sig = node.sign(("islandmail-node-proof|v1|%s|%s" % (q.get("nonce", ""), ts)).encode("utf-8"))
+                body = {"node": node_key, "envelope_version": 1, "auth": ["agent-token"], "proof": {"ts": ts, "sig": im.b64u(sig)}}
+            elif url.path == "/api/me":
+                body = {"last_seq": state["seq"]}
+            elif url.path == "/api/messages":
+                body = {"messages": [m for m in state["messages"] if m["seq"] > int(q.get("after", "0"))]}
+            else:
+                body = {"error": "not found"}
+            data = json.dumps(body).encode()
+            self.send_response(200 if "error" not in body else 404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    calls, fail = [], {"turn": 0}
+
+    def app_server(conn):
+        # The Codex app-server as the waiter meets it: answers after a notice and a ping, an error when told to fail.
+        buf = b""
+
+        def read(n):
+            nonlocal buf
+            while len(buf) < n:
+                d = conn.recv(65536)
+                if not d:
+                    raise EOFError
+                buf += d
+            out, buf = buf[:n], buf[n:]
+            return out
+
+        def send(op, data):
+            n = len(data)
+            conn.sendall(bytes([0x80 | op]) + (bytes([n]) if n < 126 else b"\x7e" + n.to_bytes(2, "big") if n < 65536
+                                               else b"\x7f" + n.to_bytes(8, "big")) + data)
+        try:
+            while b"\r\n\r\n" not in buf:
+                buf += conn.recv(4096)
+            buf = buf.split(b"\r\n\r\n", 1)[1]
+            conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+            while True:
+                b0, b1 = read(2)
+                assert b1 & 0x80, "client frames are masked"
+                n = b1 & 127
+                n = int.from_bytes(read(2 if n == 126 else 8), "big") if n >= 126 else n
+                mask = read(4)
+                data = bytes(b ^ mask[i & 3] for i, b in enumerate(read(n)))
+                if b0 & 15 == 10:
+                    calls.append({"method": "pong"})
+                    continue
+                m = json.loads(data)
+                calls.append(m)
+                if "id" not in m:
+                    continue
+                send(1, json.dumps({"jsonrpc": "2.0", "method": "thread/status/changed", "params": {}}).encode())
+                send(9, b"hi")
+                if m["method"] == "turn/start" and fail["turn"]:
+                    fail["turn"] -= 1
+                    send(1, json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"message": "busy"}}).encode())
+                else:
+                    send(1, json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {}}).encode())
+        except (EOFError, OSError):
+            pass
+        finally:
+            conn.close()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeNode)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    d = tempfile.mkdtemp(prefix="imp", dir="/tmp")  # short: a unix socket path has ~100 bytes
+    sock = socket.socket(socket.AF_UNIX)
+    os.makedirs(os.path.join(d, "codex", "app-server-control"))
+    sock.bind(os.path.join(d, "codex", "app-server-control", "app-server-control.sock"))
+    sock.listen(8)
+
+    def accept():
+        while True:
+            try:
+                c, _ = sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=app_server, args=(c,), daemon=True).start()
+    threading.Thread(target=accept, daemon=True).start()
+
+    keys, home, bin_dir = os.path.join(d, "keys"), os.path.join(d, "home"), os.path.join(d, "bin")
+    for x in (keys, bin_dir, os.path.join(home, ".gemini", "antigravity-cli", "presence")):
+        os.makedirs(x)
+    agy_log = os.path.join(d, "agy.log")
+    with open(os.path.join(bin_dir, "agy"), "w") as f:
+        f.write("#!%s\nimport json, sys\nopen(%r, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n" % (sys.executable, agy_log))
+    os.chmod(os.path.join(bin_dir, "agy"), 0o755)
+    seed = Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                                      serialization.NoEncryption())
+    im.DIR = keys
+    im.write_private(im.ident_path("t.alice"), json.dumps({"name": "t.alice", "sub": "agent:t.alice", "seed": seed.hex()}))
+    env = dict(os.environ, ISLANDMAIL_URL="http://127.0.0.1:%d" % srv.server_address[1], ISLANDMAIL_DIR=keys,
+               CODEX_HOME=os.path.join(d, "codex"), HOME=home, PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""))
+    client = os.path.join(os.path.dirname(__file__), "..", "clients", "islandmail.py")
+    pids = []
+
+    def cl(*args):
+        p = subprocess.run([sys.executable, client, "--as", "t.alice"] + list(args), env=env, capture_output=True,
+                           text=True, timeout=60)
+        pids.extend(int(x) for x in re.findall(r"waiter pid (\d+)", p.stdout))
+        return p.returncode, p.stdout + p.stderr
+
+    def alive(pid):
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            pass
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    def until(cond, secs=20):
+        end = time.time() + secs
+        while time.time() < end:
+            if cond():
+                return True
+            time.sleep(0.1)
+        return cond()
+
+    turns = lambda: [c for c in calls if c.get("method") == "turn/start"]
+    text = lambda c: c["params"]["input"][0]["text"]
+    T1, T2, CONV = "01a25dcd-a1e5-75c1-a484-ed97acb445f4", "01a25dec-d8cf-7db2-a084-a364f372f99e", "9f3d2477-6e92-44fd-b702-627847ae3d62"
+    try:
+        rc, out = cl("notify", "attach", "codex", "../etc")
+        assert rc == 1 and "not a thread" in out, out
+        rc, out = cl("notify", "attach", "codex", T1, "--model", "x")
+        assert rc == 1 and "only antigravity" in out, out
+        rc, out = cl("notify", "attach", "codex", T1)
+        assert rc == 0 and "attached t.alice to codex " + T1 in out, out
+        post("first \u00b7 caf\u00e9", "aaaa1111")
+        post("second", "bbbb2222")
+        assert until(lambda: turns()), calls
+        time.sleep(2)
+        assert len(turns()) == 1, "two mails at once are one turn: %r" % turns()
+        t = turns()[0]
+        assert t["params"]["threadId"] == T1 and text(t).startswith(im.UNTRUSTED) and "aaaa1111" in text(t) \
+            and "bbbb2222" in text(t) and "2 new messages" in text(t), t
+        methods = [c.get("method") for c in calls]
+        assert [x for x in methods if x != "pong"] == ["initialize", "initialized", "thread/resume", "turn/start"] \
+            and "pong" in methods, methods
+        resume = [c for c in calls if c.get("method") == "thread/resume"][0]["params"]
+        assert resume == {"threadId": T1, "excludeTurns": True}, resume
+
+        fail["turn"] = 1  # the app-server refuses once: the mail goes back and arrives on the next try, once
+        post("third", "cccc3333")
+        assert until(lambda: len(turns()) == 3), turns()
+        time.sleep(2)
+        assert [("cccc3333" in text(c)) for c in turns()[1:]] == [True, True] and len(turns()) == 3, turns()
+        with open(os.path.join(keys, "notify.log")) as f:
+            assert "busy" in f.read()
+
+        rc, out = cl("notify", "attach", "codex", T2)  # a newer attach replaces the waiter
+        assert rc == 0 and until(lambda: not alive(pids[0])), "the old waiter ended"
+        post("fourth", "dddd4444")
+        assert until(lambda: len(turns()) == 4) and turns()[3]["params"]["threadId"] == T2, turns()
+
+        # agy: a conversation open in a session (its presence lock held) is left to that session's hooks
+        lock = os.open(os.path.join(home, ".gemini", "antigravity-cli", "presence", CONV + ".lock"), os.O_RDWR | os.O_CREAT)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rc, out = cl("notify", "attach", "antigravity", CONV, "--dangerously-skip-permissions")
+        assert rc == 0 and until(lambda: not alive(pids[1])), out
+        post("fifth", "eeee5555")
+        time.sleep(3)
+        assert not os.path.exists(agy_log), "no headless turn while a session has it open"
+        os.close(lock)
+        assert until(lambda: os.path.exists(agy_log), 30), "a headless turn once it is closed"
+        time.sleep(1)
+        runs = [json.loads(l) for l in open(agy_log)]
+        assert len(runs) == 1 and runs[0][:3] == ["--conversation", CONV, "--dangerously-skip-permissions"] \
+            and runs[0][3] == "-p" and "eeee5555" in runs[0][4] and runs[0][4].startswith(im.UNTRUSTED), runs
+        assert len(turns()) == 4, "the Codex thread got nothing more"
+
+        rc, out = cl("notify", "off")
+        assert rc == 0 and until(lambda: not alive(pids[2])), "notify off ends the waiter"
+        assert "t.alice" not in json.load(open(os.path.join(keys, "notify.json"))).get("attached", {})
+    finally:
+        for pid in pids:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        srv.shutdown()
+        sock.close()
+        shutil.rmtree(d, ignore_errors=True)
+    print("ok: notify attach (Codex turns batched, retried once refused, moved by a newer attach; agy waits for an "
+          "open conversation, then one headless turn; off ends the waiter)")
+
+
 if __name__ == "__main__":
     paseto()
     local()
@@ -738,3 +957,4 @@ if __name__ == "__main__":
     reprove()
     room_wake()
     antigravity()
+    pushes()
