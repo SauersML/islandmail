@@ -3664,6 +3664,7 @@ pub(crate) mod tests {
             let d = now - 3 * DAY;
             let honest = envelope_dated(&mac, &dana, "dana", "honest", Some(dana_cert), at(d));
             deliver(&honest, &[&mac, &pod]);
+            std::thread::sleep(std::time::Duration::from_millis(2));
             let revoked = mac.revoke(&revoke_request(&mac, "dana")).unwrap();
             pod.take_revocation(&revoked[0]).unwrap();
             anchor(&[&mac, &pod], &[&mac, &pod, &ops], now_millis());
