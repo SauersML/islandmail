@@ -673,6 +673,18 @@ def antigravity():
                 check("Windows bare call branch runs under cmd /c from spaced &-path",
                       rc == 0 and out.strip() == b"{}", (rc, out, err))
 
+            # 7b. hooks.json covers every agy session on the host: once attached, only the attached conversation hears.
+            state_file = os.path.join(keys, "notify.json")
+            saved_state = open(state_file).read()
+            im.write_private(state_file, json.dumps({"attached": {"t.alice": {"harness": "antigravity", "id": "conv-mine"}}}))
+            post("for the attached conversation", "kkkk1111")
+            rc, out, err = run_shell(cmd, {"hookEventName": "PreInvocation", "conversationId": "conv-other"})
+            check("another agy session's hook stays quiet", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+            rc, out, err = run_shell(cmd, {"hookEventName": "PreInvocation", "conversationId": "conv-mine"})
+            check("the attached conversation's hook gets the mail",
+                  "kkkk1111" in json.loads(out.decode("ascii"))["injectSteps"][0]["systemMessage"]["systemMessage"])
+            im.write_private(state_file, saved_state)
+
             # 8. notify off removes our entry only and silences hooks.
             rc, out = cl("notify", "off")
             with open(hooks_json, encoding="utf-8") as f:
