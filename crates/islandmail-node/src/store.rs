@@ -52,7 +52,6 @@ CREATE TABLE IF NOT EXISTS messages (
   files TEXT NOT NULL DEFAULT '[]',
   readers TEXT,
   parents TEXT NOT NULL,
-  env TEXT NOT NULL,
   received INTEGER NOT NULL,
   agent_sig TEXT,
   blobs TEXT NOT NULL DEFAULT '[]',
@@ -62,8 +61,12 @@ CREATE TABLE IF NOT EXISTS messages (
   reply_to TEXT,
   audience TEXT NOT NULL DEFAULT '[]',
   agent_key TEXT,
-  ck TEXT);
+  ck TEXT,
+  node TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread, id);
+-- Envelope JSON (several KB) apart from its row (`messages.id`), so scans of the rows never read it.
+CREATE TABLE IF NOT EXISTS envelopes (id INTEGER PRIMARY KEY, env TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS envelopes_gone AFTER DELETE ON messages BEGIN DELETE FROM envelopes WHERE id = old.id; END;
 CREATE INDEX IF NOT EXISTS messages_kind ON messages (kind, thread);
 CREATE UNIQUE INDEX IF NOT EXISTS messages_agent_sig ON messages(agent_sig) WHERE agent_sig IS NOT NULL;
 CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL);
@@ -126,7 +129,7 @@ END;
 -- What peers are offered and served, and what threads link to: every row but this node's local notices to its
 -- own agents (day 'local'). Sync and replication read this view, never messages.
 DROP VIEW IF EXISTS replicated;
-CREATE VIEW replicated AS SELECT * FROM messages WHERE day != 'local';
+CREATE VIEW replicated AS SELECT messages.*, e.env FROM messages LEFT JOIN envelopes e ON e.id = messages.id WHERE day != 'local';
 ";
 
 const STORE_VERSION: i64 = islandmail_core::versions::STORE;
@@ -309,7 +312,7 @@ const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode,
                     length(text) AS len, files, readers, \
                     (SELECT group_concat(k) FROM (SELECT value AS k FROM json_each(messages.audience) \
                      UNION SELECT key FROM grants WHERE grants.env_id = messages.env_id)), \
-                    kind, meta, mentions, reply_to, received, json_extract(env, '$.node'), \
+                    kind, meta, mentions, reply_to, received, node, \
                     EXISTS (SELECT 1 FROM late WHERE late.env_id = messages.env_id)";
 
 /// Kinds no reader is shown: key grants, receipts (shown with the message they are for) and view consents.
@@ -354,8 +357,8 @@ pub struct Served {
 
 impl Served {
     /// Whether a `replicated` row is served; ?1 to ?4 are `params`' own, a query's start at ?5.
-    const SQL: &'static str = "(json_extract(env, '$.node') = ?1 OR ts >= ?2 OR received >= ?3)
-                               AND NOT (json_extract(env, '$.node') = ?1 AND ts > ?4)";
+    const SQL: &'static str = "(node = ?1 OR ts >= ?2 OR received >= ?3)
+                               AND NOT (node = ?1 AND ts > ?4)";
 
     fn params<const N: usize>(&self, rest: [Value; N]) -> impl rusqlite::Params {
         let ts = islandmail_core::ts_from_millis;
@@ -387,6 +390,12 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         writer: r.get::<_, Option<String>>(18)?.unwrap_or_default(),
         late: r.get(19)?,
     })
+}
+
+/// Keeps the envelope JSON of the row just inserted (`envelopes`).
+fn put_envelope(db: &Connection, json: &str) -> Result<()> {
+    db.execute("INSERT INTO envelopes (id, env) VALUES (?, ?)", params![db.last_insert_rowid(), json])?;
+    Ok(())
 }
 
 /// The row whose `clause` matches; the first parameter is the text cap.
@@ -460,12 +469,34 @@ impl Store {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let full = plain_absolute(path)?;
         let mut db = open_keyed(&full, flags, &keys)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF")?;
+        // 64 MiB of decrypted pages: the rows (not their envelopes) of a busy node stay in memory, so scans do not decrypt again.
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-65536")?;
         let empty = !db.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        anyhow::ensure!(empty || version == STORE_VERSION, "{}: unsupported store version {version}", path.display());
+        anyhow::ensure!(empty || version == STORE_VERSION || version == 1, "{}: unsupported store version {version}", path.display());
         let tx = db.transaction()?;
+        // Version 1 kept each envelope inside its row, so every scan of the rows decrypted the envelopes too. Its rows
+        // are copied into a new table (densely packed) and its envelopes into `envelopes`.
+        let v1 = tx.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'env'")?.exists([])?;
+        if v1 {
+            tx.execute_batch("ALTER TABLE messages RENAME TO messages_v1")?;
+            let indexes: Vec<String> = tx.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'messages_v1'
+                                                   AND sql IS NOT NULL")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            for i in indexes {
+                tx.execute_batch(&format!("DROP INDEX \"{i}\""))?;
+            }
+        }
         tx.execute_batch(SCHEMA)?;
+        if v1 {
+            let cols: Vec<String> = tx.prepare("SELECT name FROM pragma_table_info('messages')
+                                                INTERSECT SELECT name FROM pragma_table_info('messages_v1')")?
+                .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let cols = cols.join(", ");
+            tx.execute_batch(&format!("INSERT INTO envelopes (id, env) SELECT id, env FROM messages_v1;
+                INSERT INTO messages ({cols}, node) SELECT {cols}, coalesce(json_extract(env, '$.node'), '') FROM messages_v1;
+                UPDATE sqlite_sequence SET seq = (SELECT seq FROM sqlite_sequence WHERE name = 'messages_v1') WHERE name = 'messages';
+                DROP TABLE messages_v1;"))?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {STORE_VERSION}"))?;
         // Content keys a build before the store key kept in the clear go under it now.
         let legacy: Vec<(String, String)> = tx.prepare("SELECT env_id, ck FROM messages WHERE ck IS NOT NULL AND ck NOT LIKE 'k2.%'")?
@@ -476,6 +507,10 @@ impl Store {
             tx.execute("UPDATE messages SET ck = ? WHERE env_id = ?", params![sealed, env_id])?;
         }
         tx.commit()?;
+        if v1 {
+            // The rebuild went through the WAL (about the store's size): fold it back now rather than keep it.
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
         use rusqlite::functions::FunctionFlags;
         db.create_scalar_function("room_shaped", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
             |c| Ok(c.get_raw(0).as_str_or_null()?.is_some_and(room_shaped)))?;
@@ -589,12 +624,13 @@ impl Store {
         // A row this node cannot open keeps only what the wire shows (time, size, writer): no sender, thread or text.
         let Some(Read { header: h, v, ck }) = read else {
             let n = db.execute(
-                "INSERT OR IGNORE INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, parents, env, \
+                "INSERT OR IGNORE INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, parents, node, \
                  received, blobs) VALUES (?,?,?,'','','','','sealed','[]',?,?,?)",
-                params![env.id, env.day(), env.ts, json, received_ms, serde_json::to_string(&env.blobs)?])?;
+                params![env.id, env.day(), env.ts, env.node, received_ms, serde_json::to_string(&env.blobs)?])?;
             if n == 0 {
                 return Ok(None);
             }
+            put_envelope(&db, &json)?;
             return row_by(&db, "env_id = ?", params![MAX_TEXT, env.id]);
         };
         let parents = serde_json::to_string(&h.parents)?;
@@ -602,7 +638,7 @@ impl Store {
         let replay = db.prepare("SELECT 1 FROM messages WHERE agent_sig = ?")?.exists([sig])?;
         let n = db.execute(
             "INSERT OR IGNORE INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, \
-             readers, parents, env, received, blobs, files, agent_sig, kind, meta, mentions, reply_to, audience, agent_key, ck) \
+             readers, parents, node, received, blobs, files, agent_sig, kind, meta, mentions, reply_to, audience, agent_key, ck) \
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 env.id,
@@ -616,7 +652,7 @@ impl Store {
                 if replay { None } else { text },
                 if replay { None } else { readers },
                 parents,
-                json,
+                env.node,
                 received_ms,
                 serde_json::to_string(&env.blobs)?,
                 if replay { "[]" } else { files },
@@ -630,7 +666,11 @@ impl Store {
                 (!replay).then(|| seal_ck(&self.ck_key, &env.id, ck)).transpose()?,
             ],
         )?;
-        if n == 0 || replay {
+        if n == 0 {
+            return Ok(None);
+        }
+        put_envelope(&db, &json)?;
+        if replay {
             return Ok(None);
         }
         row_by(&db, "env_id = ?", params![MAX_TEXT, env.id])
@@ -798,10 +838,9 @@ impl Store {
         let db = self.db.lock().unwrap();
         // Dropped envelopes (`pruned`) count as held: the hash matches peers that keep them, and no peer resends them.
         let mut st = db.prepare("SELECT day, env_id FROM replicated
-                                 WHERE NOT (ts > ?2 AND json_extract(env, '$.node') = ?1)
+                                 WHERE NOT (ts > ?2 AND node = ?1)
                                  UNION SELECT day, env_id FROM pruned ORDER BY day, env_id")?;
-        // `ts > ?2` first: the envelope (several pages per row) is read only for mail dated in the future. Unserved,
-        // ?2 sorts after every ts, so none is.
+        // Unserved, ?2 sorts after every ts: no row is left out.
         let (me, now) = served.map_or((String::new(), "~".into()), |s| (s.me.clone(), islandmail_core::ts_from_millis(s.now_ms)));
         let mut out = BTreeMap::<String, islandmail_core::anchor::DayHasher>::new();
         let mut rows = st.query(params![me, now])?;
@@ -1197,7 +1236,7 @@ impl Store {
     /// The node that wrote an envelope naming attachment `id`.
     pub fn blob_writer(&self, id: &str) -> Result<Option<islandmail_core::keys::PublicKey>> {
         let db = self.db.lock().unwrap();
-        let node: Option<String> = db.query_row("SELECT json_extract(m.env, '$.node') FROM messages m, json_each(m.blobs) b \
+        let node: Option<String> = db.query_row("SELECT m.node FROM messages m, json_each(m.blobs) b \
                                                  WHERE b.value = ? LIMIT 1", [id], |r| r.get(0)).optional()?;
         node.map(|n| islandmail_core::keys::parse_key(&n)).transpose()
     }
@@ -1475,7 +1514,7 @@ impl Store {
     /// The stored envelope JSON, text presence and readers of a row.
     pub fn env_state(&self, env_id: &str) -> Result<Option<(String, bool, Option<String>)>> {
         let db = self.db.lock().unwrap();
-        Ok(db.query_row("SELECT env, text IS NOT NULL, readers FROM messages WHERE env_id = ? AND mode != 'dup'",
+        Ok(db.query_row("SELECT (SELECT env FROM envelopes e WHERE e.id = messages.id), text IS NOT NULL, readers FROM messages WHERE env_id = ? AND mode != 'dup'",
                         [env_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
     }
 
@@ -1627,7 +1666,7 @@ fn open_keyed(full: &Path, flags: rusqlite::OpenFlags, keys: &StoreKeys) -> Resu
         move the store aside to start empty", full.display(), key_dir(full).join("store.key").display());
     let version: i64 = plain.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let empty = !plain.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
-    anyhow::ensure!(empty || version == STORE_VERSION, "{}: unsupported store version {version}", full.display());
+    anyhow::ensure!(empty || version == STORE_VERSION || version == 1, "{}: unsupported store version {version}", full.display());
     plain.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE")?;
     let mut tmp = full.as_os_str().to_owned();
     tmp.push(".encrypting");
@@ -1944,10 +1983,11 @@ impl Store {
         let now = islandmail_core::now_millis();
         let env_id = blake3::hash(&islandmail_core::random_bytes::<32>()).to_hex().to_string();
         db.execute(
-            "INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, env, \
+            "INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, node, \
              received, audience, kind) VALUES (?, 'local', ?, 'islandmail', 'node:islandmail', ?, ?, 'private', ?, ?, '[]', ?, ?, ?, 'mail')",
             params![env_id, islandmail_core::ts_from_millis(now), to, thread, text, format!(",{},", norm(to)),
-                    json!({ "node": node_key }).to_string(), now, json!([to_key]).to_string()])?;
+                    node_key, now, json!([to_key]).to_string()])?;
+        put_envelope(db, &json!({ "node": node_key }).to_string())?;
         row_by(db, "env_id = ?", params![MAX_TEXT, env_id])
     }
 }
@@ -2188,8 +2228,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mail-blobs-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
         std::fs::create_dir(&dir)?;
         let path = dir.join("mail.sqlite");
-        let row = "INSERT INTO messages(env_id,day,ts,sender,sender_sub,recipient,thread,mode,parents,env,received,blobs)
-                   VALUES (?,'','','','','','','members','[]','{}',0,?)";
+        let row = "INSERT INTO messages(env_id,day,ts,sender,sender_sub,recipient,thread,mode,parents,received,blobs)
+                   VALUES (?,'','','','','','','members','[]',0,?)";
         let store = Store::open(&path)?;
         store.db.lock().unwrap().execute("INSERT INTO blobs VALUES ('b',x'00',1,0)", [])?;
         store.db.lock().unwrap().execute(row, ["one", r#"["c","a","b","a"]"#])?;
@@ -2204,6 +2244,39 @@ mod tests {
         assert!(reopened.missing_blobs("d", 1)?.is_empty());
         assert_eq!(reopened.missing_blobs("", 1)?, ["a"]);
         drop(reopened);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// A version 1 store kept each envelope inside its row; opened, its rows move to a dense table and their
+    /// envelopes to `envelopes`, ids and writer kept.
+    #[test]
+    fn a_version_1_store_moves_its_envelopes_out_of_the_rows() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("v1-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("mail.sqlite");
+        {
+            let plain = Connection::open(&path)?;
+            plain.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, env_id TEXT NOT NULL UNIQUE,
+                day TEXT NOT NULL, ts TEXT NOT NULL, sender TEXT NOT NULL, sender_sub TEXT NOT NULL, recipient TEXT NOT NULL,
+                thread TEXT NOT NULL, mode TEXT NOT NULL, text TEXT, parents TEXT NOT NULL, env TEXT NOT NULL,
+                received INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'mail');
+                CREATE INDEX messages_thread ON messages (thread, id);
+                INSERT INTO messages (id, env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, parents, env, received)
+                  VALUES (7, 'e7', '2026-12-01', '2026-12-01T00:00:00Z', 'a', 's', 'b', 't', 'members', 'hi', '[]',
+                          '{\"node\":\"n1\",\"pad\":\"x\"}', 1);
+                PRAGMA user_version = 1;")?;
+        }
+        let store = Store::open(&path)?;
+        assert_eq!(store.envelopes(&["e7".into()])?, vec![r#"{"node":"n1","pad":"x"}"#.to_string()]);
+        let db = store.conn();
+        assert_eq!(db.query_row("SELECT id, node, text FROM messages", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?,
+                   r.get::<_, String>(2)?)))?, (7, "n1".into(), "hi".into()));
+        assert!(!db.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'env'")?.exists([])?);
+        db.execute("DELETE FROM messages WHERE id = 7", [])?;
+        assert_eq!(db.query_row("SELECT count(*) FROM envelopes", [], |r| r.get::<_, i64>(0))?, 0, "an envelope goes with its row");
+        drop(db);
+        drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -2337,3 +2410,4 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 }
+
