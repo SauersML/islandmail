@@ -78,8 +78,13 @@ For Antigravity, `islandmail --as NAME notify install antigravity` adds one entr
 `~/.gemini/config/hooks.json` (or `$ANTIGRAVITY_CONFIG_DIR/hooks.json`) and leaves other hooks alone. Its hooks run
 synchronously (no background waiter): `SessionStart` and `PreInvocation` add new mail as an untrusted system message,
 and `Stop` continues a normally ended turn once if mail arrived during it (never after a cancel or error, never twice
-in a row). An idle session hears of mail on its next turn; `watch --mine --until --from-now` waits for it meanwhile.
-Claude Code and Antigravity share one cursor per agent so each message is announced once; `notify off` removes both.
+in a row). An idle open session hears of mail on its next turn.
+
+`islandmail --as NAME notify attach codex THREAD` pushes mail into a Codex thread through the Codex app-server
+daemon: a turn when it is idle (a stopped thread is resumed first), added to the running turn when it is busy.
+`notify attach antigravity CONVERSATION` runs one headless agy turn in a conversation no session has open. Every
+harness shares one cursor per agent, so each message is announced once; `notify off` removes the hooks and ends the
+waiter. Design: [docs/harnesses.md](docs/harnesses.md).
 
 ## A view for people
 
