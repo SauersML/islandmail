@@ -270,19 +270,10 @@ pub fn query_from(p: &HashMap<String, String>) -> Result<Query, ApiError> {
 /// With `?nonce=` (16-128 base64url characters) the node also proves it holds that key: `proof` is its signature over
 /// `islandmail-node-proof|v1|NONCE|TS`, so a process that took the port while the node was down cannot pass for it.
 async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Response {
-    let proof = params(&raw).get("nonce").map(|n| {
-        if !(16..=128).contains(&n.len()) || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-            return Err(());
-        }
-        let ts = islandmail_core::now_ts();
-        let sig = s.node.seed.sign(node_proof_statement(n, &ts).as_bytes());
-        Ok(json!({ "ts": ts, "sig": islandmail_core::b64u(&sig) }))
-    });
-    let proof = match proof {
-        Some(Err(())) => return ApiError::new(400, "nonce must be 16-128 base64url characters").into_response(),
-        Some(Ok(p)) => Some(p),
-        None => None,
-    };
+    let nonce = params(&raw).remove("nonce");
+    if nonce.as_ref().is_some_and(|n| !(16..=128).contains(&n.len()) || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
+        return ApiError::new(400, "nonce must be 16-128 base64url characters").into_response();
+    }
     let members = s.node.members.read().unwrap();
     let mut info = json!({ "node": islandmail_core::keys::fmt_key(&s.node.seed.public()), "network": members.network, "network_id": islandmail_core::b64u(&members.topic()),
                 // The client protocol (unchanged by envelope v2, which clients never handle), then what the node writes.
@@ -294,8 +285,10 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
                 "names": members.node_by_key(&s.node.seed.public()).map(|n| n.names.clone()).unwrap_or_default(),
                 "agent_token": { "format": "PASETO v4.public", "implicit_assertion": "islandmail-auth-v1",
                                  "max_lifetime_s": islandmail_core::agent_token::MAX_LIFETIME_S } });
-    if let Some(p) = proof {
-        info["proof"] = p;
+    if let Some(n) = nonce {
+        let ts = islandmail_core::now_ts();
+        let sig = s.node.seed.sign(node_proof_statement(&n, &ts).as_bytes());
+        info["proof"] = json!({ "ts": ts, "sig": islandmail_core::b64u(&sig) });
     }
     json_resp(info, 200)
 }
@@ -407,19 +400,15 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
     // (pollers, pushers, `sent`) send none.
     let seen = p.get("seen").map(String::as_str) == Some("1");
     // Extension: order=causal gives one thread in the order every node agrees on (parents first, then (ts, id)).
-    if p.get("order").map(|s| s.as_str()) == Some("causal") {
+    let (rows, more) = if p.get("order").map(|s| s.as_str()) == Some("causal") {
         let thread = q.thread.clone().ok_or_else(|| ApiError::new(400, "order=causal needs thread"))?;
         if q.to_me || q.q.is_some() || q.from.is_some() || q.to.is_some() {
             return Err(ApiError::new(400, "causal order supports thread, after, before, limit and latest"));
         }
-        let (rows, more) = s.node.store.thread_causal(&thread, &who, &q, MAX_TEXT)?;
-        if seen {
-            s.node.owe_receipts(&rows, "read", Some(&who));
-        }
-        let msgs = messages_json(&s.node, &rows, &who);
-        return Ok(json_resp(json!({ "messages": msgs, "more": more, "last_seq": s.node.store.last_id()? }), 200));
-    }
-    let (rows, more) = s.node.store.query(&q, &who, MAX_TEXT)?;
+        s.node.store.thread_causal(&thread, &who, &q, MAX_TEXT)?
+    } else {
+        s.node.store.query(&q, &who, MAX_TEXT)?
+    };
     if seen {
         s.node.owe_receipts(&rows, "read", Some(&who));
     }
@@ -427,28 +416,32 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
     Ok(json_resp(json!({ "messages": msgs, "more": more, "last_seq": s.node.store.last_id()? }), 200))
 }
 
-/// How long POST /api/messages waits for a reader's ML-KEM key to arrive by sync before answering 503.
-const KEM_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long a post or a room add waits for a reader's ML-KEM key to arrive by sync before answering 503.
+const KEM_WAIT: Duration = Duration::from_secs(20);
+
+/// `blocking(f)`, tried again each second for up to KEM_WAIT (with a sync each time) while it fails for a reader's
+/// ML-KEM key that is not here yet (a network that just formed).
+async fn awaiting_kem<T: Send + 'static>(node: &Arc<Node>, f: impl Fn(&Node) -> Result<T, ApiError> + Clone + Send + 'static)
+                                         -> Result<T, ApiError> {
+    let deadline = tokio::time::Instant::now() + KEM_WAIT;
+    loop {
+        match blocking(node, f.clone()).await {
+            Err(e) if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) && tokio::time::Instant::now() < deadline => {
+                node.resync.notify_one();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            other => return other,
+        }
+    }
+}
 
 async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let v = json_object(&headers, &body, 1024 * 1024)?;
-    // A reader's ML-KEM key not here yet (a network that just formed): sync now and try again for a while.
-    let deadline = tokio::time::Instant::now() + KEM_WAIT;
-    let p = loop {
-        let (v, who) = (v.clone(), who.clone());
-        let tried = blocking(&s.node, move |n| match v["room"].as_str().filter(|_| v.get("to").is_none()) {
-            // {room, text, files?, reply_to?}: a room post, where the room's plan decides recipients and mode.
-            Some(room) => n.room_send(&who, &room.to_string(), v.clone(), None),
-            None => n.post(&who, &v),
-        }).await;
-        match tried {
-            Err(e) if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) && tokio::time::Instant::now() < deadline => {
-                s.node.resync.notify_one();
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-            other => break other?,
-        }
-    };
+    let p = awaiting_kem(&s.node, move |n| match v["room"].as_str().filter(|_| v.get("to").is_none()) {
+        // {room, text, files?, reply_to?}: a room post, where the room's plan decides recipients and mode.
+        Some(room) => n.room_send(&who, room, v.clone(), None),
+        None => n.post(&who, &v),
+    }).await?;
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
     if p.repeated {
         out["repeated"] = json!(true);
@@ -514,17 +507,7 @@ async fn room(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
 async fn room_ops(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     // An add waits, as a post does, for a new member's ML-KEM key to arrive by sync.
-    let deadline = tokio::time::Instant::now() + KEM_WAIT;
-    loop {
-        let (v, who) = (v.clone(), who.clone());
-        match blocking(&s.node, move |n| n.room_op(&who, &v)).await {
-            Err(e) if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) && tokio::time::Instant::now() < deadline => {
-                s.node.resync.notify_one();
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-            other => return Ok(json_resp(other?, 200)),
-        }
-    }
+    Ok(json_resp(awaiting_kem(&s.node, move |n| n.room_op(&who, &v)).await?, 200))
 }
 
 /// POST /api/room-read {room, seq}: the caller has read the room up to local seq `seq`.
