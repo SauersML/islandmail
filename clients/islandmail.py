@@ -2725,7 +2725,7 @@ def cmd_identity_next(a):
     path, commitment = new_rotation_key(a, a.for_, a.next_out)
     sys.stderr.write("islandmail: rotation key for %s in %s (keep it here)\n" % (a.for_, path))
     for k in older:
-        sys.stderr.write("islandmail: to rotate now with the key committed before: identity rotate --reveal %s --next %s\n"
+        sys.stderr.write("islandmail: to rotate now with the key committed before: identity rotate --reveal=%s --next=%s\n"
                          % (k, commitment))
     print(commitment)
 

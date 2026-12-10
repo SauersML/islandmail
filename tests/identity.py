@@ -78,7 +78,7 @@ def main():
     def hint(err):
         # identity next's line naming the key to reveal now
         line = [l for l in err.splitlines() if "--reveal" in l][-1]
-        return line.split("--reveal ")[1].split()[0]
+        return line.split("--reveal=")[1].split()[0]
 
     offhost = os.path.join(work, "offhost")
     try:
@@ -93,7 +93,7 @@ def main():
 
         rc, c1, err = cl("standby", "identity", "next", "--for", "alice")
         check("the standby makes a rotation key and prints only its commitment", rc == 0 and len(c1) == 43, c1 + err)
-        rc, out, err = cl("a", "identity", "incept", "--next", c1)
+        rc, out, err = cl("a", "identity", "incept", "--next=" + c1)
         s = state("a")
         check("alice incepts against the standby's commitment", rc == 0 and s and s["sn"] == 0, out + err)
         check("the default witnesses are the other trusted nodes",
@@ -121,7 +121,7 @@ def main():
         rc, c2, err = cl("standby", "identity", "next", "--for", "alice")
         reveal = hint(err)
         unsigned = os.path.join(work, "rot1.event")
-        rc, out, err = cl("a", "identity", "rotate", "--reveal", reveal, "--next", c2, "--out", unsigned)
+        rc, out, err = cl("a", "identity", "rotate", "--reveal=" + reveal, "--next=" + c2, "--out", unsigned)
         check("alice builds the rotation for the standby", rc == 0 and os.path.exists(unsigned), out + err)
         rc, signed, err = cl("standby", "identity", "sign-rotation", unsigned)
         check("the standby adds the rotation key's signature", rc == 0 and len(signed) > 100, err[-300:])

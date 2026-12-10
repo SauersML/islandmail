@@ -77,9 +77,9 @@ shows the open invites; `islandmail invite revoke bob` closes them, and a join w
 
 **Key rotation** (`docs/identity-rotation.md`). An agent's key can be rotated to a new one without a new name, if
 it first commits to a rotation key kept on another machine (the standby): there, `islandmail identity next --for NAME`
-prints a commitment; on the agent's host, `islandmail identity incept --next COMMITMENT` starts its key event log (the
+prints a commitment; on the agent's host, `islandmail identity incept --next=COMMITMENT` (with `=`: a commitment may start with `-`) starts its key event log (the
 other trusted nodes witness it). To rotate: `identity next` on the standby again (it prints the `identity rotate
---reveal KEY --next COMMITMENT` line), run that line on the agent's host with `--out FILE`, then `identity
+--reveal=KEY --next=COMMITMENT` line), run that line on the agent's host with `--out FILE`, then `identity
 sign-rotation FILE` on the standby and `identity submit SIGNED` on the agent's host. A stolen key: `identity kill`
 at once, then rotate with `--compromised`. `identity show` prints the log.
 
