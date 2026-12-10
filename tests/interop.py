@@ -8,6 +8,7 @@ keys; CI builds it from a31b891) on one network exchange mail both ways, as duri
 Hosts: a (this build, defaults), b (the older build) and c (this build with pq_transport_only and envelope_v2_only,
 the settings for once every node has upgraded). a and b talk over classical TLS with a warning and seal v1 to each
 other; a and c use X25519MLKEM768 and envelope v2; c refuses b's connections, and mail between them goes through a.
+a and c anchor days (docs/day-anchors.md) and fix them as two of three; b does not anchor.
 """
 import json
 import os
@@ -105,6 +106,17 @@ def main():
         check("alice posts in it", rc == 0, out[-200:])
         got, t = wait_for(lambda: "room post from new" in texts("b", "--thread", "alice/mixed"), timeout=60, every=0.5)
         check("bob reads the room post on the older node", got, "%.1fs" % t)
+
+        # Day anchors: a and c (two of three nodes, a majority) fix a closed day, and mail still flows to and from the
+        # older node afterwards.
+        day = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 3 * 86400))
+        for h in ("a", "c"):
+            got, t = wait_for(lambda: "day %s fixed" % day in log(h), timeout=90)
+            check("%s fixes %s with the other node of this build (2 of 3)" % (h, day), got, "%.1fs" % t)
+        sent("b", "alice", "old to new after anchors")
+        arrives("a", "old to new after anchors")
+        sent("a", "bob", "new to old after anchors")
+        arrives("b", "new to old after anchors")
     finally:
         net.stop()
     if not all(r[1] for r in RESULTS):

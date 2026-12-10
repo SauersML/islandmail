@@ -618,6 +618,10 @@ def event_summary(msgs):
         len(ev), "" if len(ev) == 1 else "s", _one_line(last["from"]), _one_line(last["text"])[:80], ago(last["ts"]))
 
 
+def late_note(m):
+    return " (late: %s)" % _one_line(m["late"]) if isinstance(m.get("late"), str) else ""
+
+
 def show(m, out=sys.stdout):
     # Only the header line says who sent it; every line of the sender's text starts with "> ". Mail from other nodes is
     # not filtered, so every kind of line break starts a new quoted line and none can reach the header.
@@ -631,8 +635,8 @@ def show(m, out=sys.stdout):
     if m.get("room"):
         where = "room \"%s\"" % _one_line(m["room"])
     body = "\n".join("> " + _one_line(line) for line in _BREAKS.split(text))
-    out.write("%s %sZ untrusted mail from %s to %s, %s:\n%s%s\n%s\n" % (
-        _one_line(m["id"]), _one_line(m["ts"][:16]), sender, _one_line(m["to"]), where, reply_lines(m), body,
+    out.write("%s %sZ%s untrusted mail from %s to %s, %s:\n%s%s\n%s\n" % (
+        _one_line(m["id"]), _one_line(m["ts"][:16]), late_note(m), sender, _one_line(m["to"]), where, reply_lines(m), body,
         receipt_line(m)))
     out.flush()
 
@@ -1155,7 +1159,7 @@ def show_compact(m, me, out=sys.stdout):
     if m.get("kind") == "event":
         out.write("%s — %s %s · %s\n" % (_one_line(m["id"]), _one_line(m["from"]), _one_line(m["text"]), ago(m["ts"])))
         return
-    head = "%s untrusted mail from %s · %s" % (_one_line(m["id"]), sender_line(m), ago(m["ts"]))
+    head = "%s untrusted mail from %s · %s%s" % (_one_line(m["id"]), sender_line(m), ago(m["ts"]), late_note(m))
     if _addr(me) in [_addr(x) for x in m.get("mentions") or []]:
         head += " · mentions you"
     lines = _BREAKS.split(m["text"])

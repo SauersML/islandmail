@@ -8,8 +8,8 @@ Hosts: "mac" (names alice, s.), "pod" (names alice: a second home for alice) and
 file also lists an offline peer. Checks: an agent's first `islandmail.py send` on a host just works (key made with
 mode 600, certified by its node, mail delivered to another host) with no per-agent pins; names outside a host's names
 are refused; one agent served by two homes signs in and reads its private mail at either; a node's revocation ends
-its agent's sign-in at once and replicates; and a trust-file edit cuts off an idle stream within seconds although a
-peer is offline.
+its agent's sign-in at once and replicates; every node fixes a closed day by majority anchors; and a trust-file edit
+cuts off an idle stream within seconds although a peer is offline.
 """
 import http.client
 from concurrent.futures import ThreadPoolExecutor
@@ -135,6 +135,17 @@ def main():
         gone, t = wait_for(lambda: not [x for x in req("GET", api["mac"], "/api/agents", token=tok())[1].get("agents", [])
                                         if x["name"] == "ops.temp"], timeout=15)
         check("the revocation replicates", bool(gone), "%.1fs" % t)
+
+        # Day anchors (docs/day-anchors.md): each node signs the closed days, takes the others' over sync, and a day is
+        # fixed once a majority of its trust file's nodes signed the same hash (the mac's lists the offline peer too).
+        day = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 3 * 86400))
+
+        def log(h):
+            with open(os.path.join(work, h + ".log"), errors="replace") as f:
+                return f.read()
+        for h in ("mac", "pod", "ops"):
+            got, t = wait_for(lambda: "day %s fixed" % day in log(h), timeout=60)
+            check("%s fixes %s from its own and its peers' anchors" % (h, day), got, "%.1fs" % t)
 
         # Trust-file reload on its own timer: drop "s." from the mac's names while the ghost peer is offline; an idle
         # stream of s.idle at the mac ends within seconds.

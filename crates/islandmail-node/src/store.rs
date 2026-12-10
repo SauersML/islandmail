@@ -101,6 +101,13 @@ CREATE TABLE IF NOT EXISTS audience_since (agent TEXT PRIMARY KEY, since INTEGER
 -- Envelopes this node could not open and dropped after relay_days: only the id and day, so anti-entropy counts them
 -- as held (no peer sends them again) and day hashes still match peers that keep them.
 CREATE TABLE IF NOT EXISTS pruned (env_id TEXT PRIMARY KEY, day TEXT NOT NULL) WITHOUT ROWID;
+-- Day anchors (docs/day-anchors.md): each node's signed hash per closed day, its hybrid key pinned at first sight,
+-- and the ids that arrived for a fixed day outside its fixed set (kept and relayed, but not in the anchored hash).
+CREATE TABLE IF NOT EXISTS anchors (day TEXT NOT NULL, node TEXT NOT NULL, hash TEXT NOT NULL, ts TEXT NOT NULL,
+  sig TEXT NOT NULL, PRIMARY KEY (day, node, hash)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS anchor_keys (node TEXT PRIMARY KEY, spec TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS late (env_id TEXT PRIMARY KEY, day TEXT NOT NULL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pruned_day ON pruned (day, env_id);
 CREATE TRIGGER IF NOT EXISTS queue_missing_blobs AFTER INSERT ON messages WHEN NEW.blobs != '[]' BEGIN
   INSERT OR IGNORE INTO pending_blobs SELECT value FROM json_each(NEW.blobs)
     WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE id=value);
@@ -139,6 +146,8 @@ pub struct Row {
     pub received: i64,
     /// The key of the node that wrote (and signed) the envelope.
     pub writer: String,
+    /// It arrived after a majority anchored its day without it (docs/day-anchors.md).
+    pub late: bool,
 }
 
 /// What a node that opened an envelope knows of it.
@@ -235,6 +244,9 @@ impl Row {
             // Dated more than 5 minutes after it arrived here: sorted at that bound instead.
             m["order_ts"] = json!(islandmail_core::ts_from_millis(at));
         }
+        if self.late {
+            m["late"] = json!(LATE);
+        }
         if let Some(e) = &meta.event {
             m["event"] = serde_json::to_value(e).unwrap_or_default();
         }
@@ -269,11 +281,15 @@ pub struct Store {
     _exclusive: std::fs::File,
 }
 
+/// What a late row says (`Row::late`).
+pub const LATE: &str = "arrived after a majority of nodes had anchored its day without it: its date is the writer's claim";
+
 const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode, substr(text, 1, ?) AS text, \
                     length(text) AS len, files, readers, \
                     (SELECT group_concat(k) FROM (SELECT value AS k FROM json_each(messages.audience) \
                      UNION SELECT key FROM grants WHERE grants.env_id = messages.env_id)), \
-                    kind, meta, mentions, reply_to, received, json_extract(env, '$.node')";
+                    kind, meta, mentions, reply_to, received, json_extract(env, '$.node'), \
+                    EXISTS (SELECT 1 FROM late WHERE late.env_id = messages.env_id)";
 
 /// Kinds no reader is shown: key grants, receipts (shown with the message they are for) and view consents.
 pub const HIDDEN_KINDS: [&str; 3] = ["grant", "receipt", "consent"];
@@ -348,6 +364,7 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         reply_to: r.get(16)?,
         received: r.get(17)?,
         writer: r.get::<_, Option<String>>(18)?.unwrap_or_default(),
+        late: r.get(19)?,
     })
 }
 
@@ -758,25 +775,75 @@ impl Store {
                                    AND NOT (json_extract(env, '$.node') = ?1 AND ts > ?2)
                                  UNION SELECT day, env_id FROM pruned ORDER BY day, env_id")?;
         let (me, now) = served.map_or((String::new(), String::new()), |s| (s.me.clone(), islandmail_core::ts_from_millis(s.now_ms)));
-        let mut out = BTreeMap::new();
-        let mut cur: Option<(String, blake3::Hasher, u64)> = None;
+        let mut out = BTreeMap::<String, islandmail_core::anchor::DayHasher>::new();
         let mut rows = st.query(params![me, now])?;
         while let Some(r) = rows.next()? {
-            let day: String = r.get(0)?;
-            let id: String = r.get(1)?;
-            if cur.as_ref().map(|c| &c.0) != Some(&day) {
-                if let Some((d, h, n)) = cur.take() {
-                    out.insert(d, format!("{n}:{}", h.finalize().to_hex()));
-                }
-                cur = Some((day.clone(), blake3::Hasher::new(), 0));
-            }
-            let c = cur.as_mut().unwrap();
-            c.1.update(id.as_bytes());
-            c.1.update(b"\n");
-            c.2 += 1;
+            out.entry(r.get(0)?).or_default().add(&r.get::<_, String>(1)?);
         }
-        if let Some((d, h, n)) = cur {
-            out.insert(d, format!("{n}:{}", h.finalize().to_hex()));
+        Ok(out.into_iter().map(|(d, h)| (d, h.finish())).collect())
+    }
+
+    /// A day's ids in the set an anchor signs: every id held or dropped for it but the late ones, from `after` on.
+    pub fn anchored_ids(&self, day: &str, after: &str, limit: usize) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT env_id FROM (SELECT env_id FROM messages WHERE day = ?1 AND env_id > ?2
+                                   UNION SELECT env_id FROM pruned WHERE day = ?1 AND env_id > ?2)
+                                 WHERE env_id NOT IN (SELECT env_id FROM late) ORDER BY env_id LIMIT ?3")?;
+        let ids = st.query_map(params![day, after, limit as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// The hash of `anchored_ids` for a day.
+    pub fn anchored_hash(&self, day: &str) -> Result<String> {
+        let mut h = islandmail_core::anchor::DayHasher::default();
+        self.anchored_ids(day, "", usize::MAX >> 1)?.iter().for_each(|id| h.add(id));
+        Ok(h.finish())
+    }
+
+    /// Marks ids late (`late`): held for `day`, but outside its fixed set.
+    pub fn mark_late(&self, day: &str, ids: &[String]) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("INSERT OR IGNORE INTO late (env_id, day) VALUES (?, ?)")?;
+        for id in ids {
+            st.execute(params![id, day])?;
+        }
+        Ok(())
+    }
+
+    /// Stores a verified anchor. A node's first hybrid key is pinned; at most two hashes per node and day are kept
+    /// (two show that it equivocated). Ok(true) when new.
+    pub fn put_anchor(&self, a: &islandmail_core::anchor::Anchor) -> Result<bool> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        tx.execute("INSERT OR IGNORE INTO anchor_keys (node, spec) VALUES (?, ?)", params![a.node, a.spec])?;
+        let pinned: String = tx.query_row("SELECT spec FROM anchor_keys WHERE node = ?", [&a.node], |r| r.get(0))?;
+        anyhow::ensure!(pinned == a.spec, "anchor key differs from the one pinned for node {}", a.node);
+        let held: i64 = tx.query_row("SELECT count(*) FROM anchors WHERE day = ? AND node = ? AND hash <> ?",
+                                     params![a.day, a.node, a.hash], |r| r.get(0))?;
+        let new = held < 2 && tx.execute("INSERT OR IGNORE INTO anchors (day, node, hash, ts, sig) VALUES (?, ?, ?, ?, ?)",
+                                         params![a.day, a.node, a.hash, a.ts, a.sig])? == 1;
+        tx.commit()?;
+        Ok(new)
+    }
+
+    /// Whether `node` anchored `day` here (with `hash`, when given).
+    pub fn has_anchor(&self, day: &str, node: &str, hash: Option<&str>) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row("SELECT EXISTS (SELECT 1 FROM anchors WHERE day = ?1 AND node = ?2 AND (?3 IS NULL OR hash = ?3))",
+                        params![day, node, hash], |r| r.get(0))?)
+    }
+
+    /// Every stored anchor for these days.
+    pub fn anchors(&self, days: &[String]) -> Result<Vec<islandmail_core::anchor::Anchor>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT a.node, a.hash, a.ts, a.sig, k.spec FROM anchors a JOIN anchor_keys k USING (node)
+                                 WHERE a.day = ? ORDER BY a.node, a.hash")?;
+        let mut out = Vec::new();
+        for day in days {
+            let rows = st.query_map([day], |r| Ok(islandmail_core::anchor::Anchor {
+                v: 1, node: r.get(0)?, day: day.clone(), hash: r.get(1)?, ts: r.get(2)?, sig: r.get(3)?, spec: r.get(4)?,
+            }))?;
+            out.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
         }
         Ok(out)
     }
@@ -1344,6 +1411,13 @@ impl Store {
                         [env_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
     }
 
+    /// When a held envelope arrived here (ms), and whether it is late.
+    pub fn arrival(&self, env_id: &str) -> Result<Option<(i64, bool)>> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row("SELECT received, EXISTS (SELECT 1 FROM late l WHERE l.env_id = m.env_id) FROM messages m
+                         WHERE env_id = ?", [env_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+    }
+
     /// A row this node could not open, opened through a grant: fill in its header and body. A row whose sender
     /// signature is already here under another envelope stays sealed (a replay).
     pub fn fill_opened(&self, env_id: &str, read: Read<'_>, readers: Option<&str>, text: &str, files: &str, extra: &Extra) -> Result<()> {
@@ -1895,7 +1969,7 @@ mod tests {
             id: 1, env_id: String::new(), ts: String::new(), sender: "eve".into(), sender_sub: String::new(),
             recipient: "bob".into(), thread: thread.into(), mode: "private".into(), text: Some("x".into()), len: 1,
             files: "[]".into(), readers: None, wrapped_to: String::new(), kind: kind.into(), meta: None, mentions: None,
-            reply_to: None, received: 0, writer: String::new(),
+            reply_to: None, received: 0, writer: String::new(), late: false,
         };
         assert_eq!(row("mail", "alice/plan").room(), None);
         assert_eq!(row("mail", "dm:alice+bob").room(), None);
@@ -1928,7 +2002,7 @@ mod tests {
             id: 1, env_id: String::new(), ts: String::new(), sender: sender.into(), sender_sub: format!("agent:{sender}"),
             recipient: String::new(), thread: "t".into(), mode: mode.into(), text: Some("x".into()), len: 1,
             files: "[]".into(), readers: readers.map(String::from), wrapped_to: String::new(), kind: "mail".into(),
-            meta: None, mentions: None, reply_to: None, received: 0, writer: String::new() };
+            meta: None, mentions: None, reply_to: None, received: 0, writer: String::new(), late: false };
         assert!(!store.ui_shown(&row("alice", "members", None)));
         assert!(store.set_consent("Alice", true, "2026-11-30T00:00:01.000Z")?);
         assert!(!store.set_consent("alice", false, "2026-11-30T00:00:00.000Z")?, "an older statement loses");

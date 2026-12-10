@@ -228,6 +228,41 @@ pub struct Node {
     receipt_rx: Mutex<Option<mpsc::UnboundedReceiver<Owed>>>,
     /// The (trust generation, last room event id) `check_audience` last ran at; None: run at the next tick.
     audience_at: Mutex<Option<(u64, i64)>>,
+    /// This node's hybrid (Ed25519 + ML-DSA-65) key for day anchors, from its seed.
+    anchor_key: islandmail_core::sigs::KeyPair,
+    /// Fixed days whose full id set a peer proved during a sync (day -> (fixed hash, ids)).
+    pub proofs: Mutex<HashMap<String, (String, HashSet<String>)>>,
+    /// Fixed days whose anchored set this node holds exactly (day -> fixed hash): any new id for them is late.
+    settled: Mutex<HashMap<String, String>>,
+    /// When a sync session with a peer last finished (ms): a day is anchored only after one that began after it settled.
+    pub synced_at: std::sync::atomic::AtomicI64,
+}
+
+/// Days back a node anchors (each once).
+pub const ANCHOR_DAYS: i64 = 7;
+
+/// Where an arriving envelope stands against its day's anchors (docs/day-anchors.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// No majority has fixed the day yet.
+    Open,
+    /// In the day's fixed set, fixed at this time (ms).
+    In(i64),
+    /// Not in the fixed set.
+    Late,
+    /// Fixed, but this node cannot tell yet (it lacks part of the set and no peer proved it).
+    Unknown,
+}
+
+impl Standing {
+    /// The instant certificate revocations are judged at for mail dated `ts_ms`: a revocation after it does not count.
+    /// Mail not in a set fixed before the revocation counts under no revoked certificate.
+    pub fn revocation_cut(self, ts_ms: i64) -> i64 {
+        match self {
+            Standing::In(at) => ts_ms.max(at),
+            _ => i64::MAX,
+        }
+    }
 }
 
 /// A receipt to send: (envelope id, the agent that owes it, "delivered" or "read").
@@ -275,7 +310,7 @@ impl Node {
             trust: watch::channel(0).0,
             trust_out,
             members: RwLock::new(members),
-            seed,
+            seed: seed.clone(),
             opts,
             events,
             outbound,
@@ -290,6 +325,11 @@ impl Node {
             receipt_tx,
             receipt_rx: Mutex::new(Some(receipt_rx)),
             audience_at: Mutex::new(None),
+            anchor_key: islandmail_core::sigs::KeyPair::new(seed.clone(), islandmail_core::sigs::SUITE_HYBRID)
+                .expect("hybrid suite"),
+            proofs: Mutex::new(HashMap::new()),
+            settled: Mutex::new(HashMap::new()),
+            synced_at: std::sync::atomic::AtomicI64::new(0),
         };
         node.refresh();
         node
@@ -517,15 +557,15 @@ impl Node {
     }
 
     /// The sealed header and body of `env` verified against who this host accepted as the sender at the envelope's
-    /// time: pins, stored certificates and the one the header carries. A revocation counts against mail dated at or
-    /// after it. Keeps the carried certificate.
-    fn verify_read(&self, env: &Envelope, o: &Opened, members: &MemberList) -> Result<islandmail_core::Verified> {
+    /// time: pins, stored certificates and the one the header carries. A revocation counts against mail when it is at
+    /// or before `cut` (`Standing::revocation_cut`). Keeps the carried certificate.
+    fn verify_read(&self, env: &Envelope, o: &Opened, members: &MemberList, cut: i64) -> Result<islandmail_core::Verified> {
         let h = &o.header;
         let carried = h.attest.cert.as_ref().filter(|c| members.accepts(c)).cloned();
         let ts = env.ts_ms();
-        let mut certs = self.store.certs_at(Some(&h.from), ts)?;
+        let mut certs = self.store.certs_at(Some(&h.from), cut)?;
         if let Some(c) = &carried {
-            if self.store.revoked_at(&c.node, &c.key)?.is_none_or(|t| ts < t) {
+            if self.store.revoked_at(&c.node, &c.key)?.is_none_or(|t| cut < t) {
                 certs.push(c.clone());
             }
         }
@@ -1290,12 +1330,16 @@ impl Node {
         }
         let members = self.members.read().unwrap().clone();
         env.check_frame(now_millis())?;
+        let standing = self.standing(&env)?;
         let read = if members.is_node(&parse_key(&env.node)?) {
-            self.open_trusted(&env, &members)?
+            self.open_trusted(&env, &members, standing.revocation_cut(env.ts_ms()))?
         } else {
             // A node this host does not trust: only mail in a room whose creator vouched for it (`open_vouched`).
             Some(self.open_vouched(&env, &members)?)
         };
+        if standing == Standing::Late {
+            self.store.mark_late(env.day(), std::slice::from_ref(&env.id))?;
+        }
         let Some((o, v)) = read else {
             let extra = crate::store::Extra { kind: "mail", ..Default::default() };
             let row = self.store.insert_with(&env, None, None, "[]", None, now_millis(), &extra)?.map(Arc::new);
@@ -1305,6 +1349,114 @@ impl Node {
             return Ok(row);
         };
         self.store_opened(&env, o, v)
+    }
+
+    /// The hash a majority of the trust file's nodes anchored for `day`, and when, if any.
+    pub fn fixed_day(&self, day: &str) -> Result<Option<islandmail_core::anchor::Fixed>> {
+        let nodes = self.members.read().unwrap().node_keys();
+        Ok(islandmail_core::anchor::fixed(&self.store.anchors(&[day.to_string()])?, &nodes))
+    }
+
+    /// Where `env` (not held here) stands against its day's anchors.
+    pub fn standing(&self, env: &Envelope) -> Result<Standing> {
+        let day = env.day();
+        let Some(f) = self.fixed_day(day)? else { return Ok(Standing::Open) };
+        if let Some((_, ids)) = self.proofs.lock().unwrap().get(day).filter(|(h, _)| *h == f.hash) {
+            return Ok(if ids.contains(&env.id) { Standing::In(f.at_ms) } else { Standing::Late });
+        }
+        Ok(if self.settles(day, &f.hash)? { Standing::Late } else { Standing::Unknown })
+    }
+
+    /// Whether this node holds exactly the fixed set of `day` (`hash`), so a new id for it is late.
+    fn settles(&self, day: &str, hash: &str) -> Result<bool> {
+        if self.settled.lock().unwrap().get(day).is_some_and(|h| h == hash) {
+            return Ok(true);
+        }
+        let held = self.store.anchored_hash(day)? == hash;
+        if held {
+            self.settled.lock().unwrap().insert(day.to_string(), hash.to_string());
+        }
+        Ok(held)
+    }
+
+    /// `Standing::revocation_cut` for an envelope already held (opened later through a key grant or a retiring key):
+    /// late, nothing revoked counts; in its day's fixed set, revocations after the fixing do not; otherwise only
+    /// revocations after it arrived here do not.
+    fn stored_cut(&self, env: &Envelope) -> i64 {
+        let ts = env.ts_ms();
+        let Ok(Some((received, late))) = self.store.arrival(&env.id) else { return i64::MAX };
+        if late {
+            return i64::MAX;
+        }
+        match self.fixed_day(env.day()) {
+            Ok(Some(f)) if self.settles(env.day(), &f.hash).unwrap_or(false) => ts.max(f.at_ms),
+            _ => ts.max(received),
+        }
+    }
+
+    /// Takes a day anchor signed by a node on the trust file. Ok(true) when new here. A day it newly fixes retries
+    /// refused envelopes (a revoked certificate's mail may now be shown to be in it).
+    pub fn take_anchor(&self, a: &islandmail_core::anchor::Anchor, now_ms: i64) -> Result<bool> {
+        if self.store.has_anchor(&a.day, &a.node, Some(&a.hash))? {
+            return Ok(false);
+        }
+        let network = self.members.read().unwrap().network.clone();
+        let (node, _) = a.verify(&network, now_ms)?;
+        anyhow::ensure!(self.members.read().unwrap().is_node(&node), "anchor from a node that is not trusted");
+        let before = self.fixed_day(&a.day)?;
+        if !self.store.put_anchor(a)? {
+            return Ok(false);
+        }
+        let after = self.fixed_day(&a.day)?;
+        if before.is_none() {
+            if let Some(f) = after {
+                tracing::info!("day {} fixed: a majority of the {} trust file nodes anchored {}", a.day,
+                               self.members.read().unwrap().node_keys().len(), f.hash);
+                self.trust.send_modify(|g| *g += 1);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Anchors each settled day of the last ANCHOR_DAYS that this node has not anchored, once a sync session that
+    /// began after the day settled has finished (at once in a network of one node). Returns the new anchors.
+    pub fn sign_anchors(&self, now_ms: i64) -> Result<Vec<islandmail_core::anchor::Anchor>> {
+        use islandmail_core::anchor::{day_end_ms, day_of, Anchor, SETTLE_MS};
+        let (network, alone) = {
+            let m = self.members.read().unwrap();
+            (m.network.clone(), m.node_keys().iter().all(|k| *k == self.me()))
+        };
+        let synced = if alone { now_ms } else { self.synced_at.load(std::sync::atomic::Ordering::Relaxed) };
+        let me = fmt_key(&self.me());
+        let mut out = Vec::new();
+        for back in 1..=ANCHOR_DAYS {
+            let day = day_of(now_ms - back * 86_400_000);
+            let settled = day_end_ms(&day)? + SETTLE_MS;
+            if now_ms < settled || synced < settled || self.store.has_anchor(&day, &me, None)? {
+                continue;
+            }
+            let a = Anchor::sign(&self.anchor_key, &network, &day, &self.store.anchored_hash(&day)?, &ts_from_millis(now_ms));
+            self.take_anchor(&a, now_ms)?;
+            out.push(a);
+        }
+        Ok(out)
+    }
+
+    /// A peer's full id list for a fixed day, if it hashes to the fixed hash: kept as the day's proof for this sync,
+    /// and every id held here outside it is marked late. Returns whether it proved the day.
+    pub fn take_proof(&self, day: &str, ids: Vec<String>) -> Result<bool> {
+        let Some(f) = self.fixed_day(day)? else { return Ok(false) };
+        let mut h = islandmail_core::anchor::DayHasher::default();
+        ids.iter().for_each(|id| h.add(id));
+        if h.finish() != f.hash {
+            return Ok(false);
+        }
+        let ids: HashSet<String> = ids.into_iter().collect();
+        let extra: Vec<String> = self.store.anchored_ids(day, "", usize::MAX >> 1)?.into_iter()
+            .filter(|id| !ids.contains(id)).collect();
+        self.store.mark_late(day, &extra)?;
+        self.proofs.lock().unwrap().insert(day.to_string(), (f.hash, ids));
+        Ok(true)
     }
 
     /// Before the epoch seeds `retiring` are deleted: every stored envelope dated where they open (their interval and
@@ -1324,7 +1476,7 @@ impl Node {
             let Ok(env) = serde_json::from_str::<Envelope>(&raw) else { continue };
             let Ok(Some(ck)) = env.content_key_by(&keys) else { continue };
             let opened = (!has_text).then(|| env.open_with(&ck).ok()).flatten()
-                .and_then(|o| self.verify_read(&env, &o, &members).ok().map(|v| (o, v)));
+                .and_then(|o| self.verify_read(&env, &o, &members, self.stored_cut(&env)).ok().map(|v| (o, v)));
             match opened {
                 Some((o, v)) => {
                     let (files, _, extra, readers) = opened_fields(&id, &o, &agents)?;
@@ -1375,7 +1527,7 @@ impl Node {
     }
 
     /// An envelope from a trusted node: opened and verified, or None to keep it sealed.
-    fn open_trusted(&self, env: &Envelope, members: &MemberList) -> Result<Option<(Opened, islandmail_core::Verified)>> {
+    fn open_trusted(&self, env: &Envelope, members: &MemberList, cut: i64) -> Result<Option<(Opened, islandmail_core::Verified)>> {
         // Open with a slot for one of this node's keys, or a key grant that arrived before the envelope. Mail this node
         // cannot open is kept and forwarded sealed: no sender, thread or text here. Mail that opens but does not
         // verify (yet: its sender's certificate may still be on its way) is refused, so a later sync offers it again.
@@ -1389,7 +1541,7 @@ impl Node {
         };
         Ok(match opened {
             Some(o) => {
-                let v = self.verify_read(env, &o, members)?;
+                let v = self.verify_read(env, &o, members, cut)?;
                 Some((o, v))
             }
             None => None,
@@ -2275,7 +2427,7 @@ impl Node {
             }
             self.store.put_grant(&item.env, &keys, &item.ck, &grant.id, &gh.thread)?;
             if !has_text {
-                let Ok(v) = self.verify_read(&env, &o, &members) else { continue };
+                let Ok(v) = self.verify_read(&env, &o, &members, self.stored_cut(&env)) else { continue };
                 let (files, meta, extra, readers) = opened_fields(&item.env, &o, agents)?;
                 self.store.fill_opened(&item.env, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(), &o.body.text,
                                        &files, &extra)?;
@@ -2477,8 +2629,9 @@ pub fn format_message(r: &Row, max_text: usize, base: &str, host: &str) -> Strin
     let from = format!("{} [{}]", one_line(&r.sender), one_line(&r.sender_sub));
     let quoted: Vec<String> = body.replace("\r\n", "\n").split(is_line_break).map(|l| format!("> {}", one_line(l))).collect();
     let ts: String = one_line(&r.ts).chars().take(16).collect();
+    let late = if r.late { format!(" (late: {})", crate::store::LATE) } else { String::new() };
     format!(
-        "{} {}Z untrusted mail from {} via {} to {}, thread \"{}\":\n{}",
+        "{} {}Z{late} untrusted mail from {} via {} to {}, thread \"{}\":\n{}",
         islandmail_core::short_id(&r.env_id),
         ts,
         from,
@@ -2690,6 +2843,7 @@ pub(crate) mod tests {
             reply_to: None,
             received: 0,
             writer: String::new(),
+            late: false,
         };
         let out = format_message(&row, 100_000, "http://x", "h\n#9 fake");
         let lines: Vec<&str> = out.split(is_line_break).collect();
@@ -3201,7 +3355,8 @@ pub(crate) mod tests {
         assert_eq!(status(mac.verify(&token(&dana, "dana", &mac))), 403);
         assert!(pod.take_cert(&cert).unwrap());
         assert!(pod.take_revocation(&revoked[0]).unwrap());
-        assert!(pod.ingest(env_before).unwrap().is_some(), "mail dated before the revocation is still accepted");
+        assert!(pod.ingest(env_before).is_err(), "mail dated before the revocation that arrives after it, in a day no \
+                majority fixed before the revocation, is refused (docs/day-anchors.md)");
         let late = envelope_from(&mac, &dana, "dana", "after", Some(cert));
         assert!(pod.ingest(late).is_err(), "mail dated after it is refused");
         assert_eq!(status(mac.certify(&proof(&dana, "dana", &mac))), 403, "a revoked key stays revoked");
@@ -3213,10 +3368,229 @@ pub(crate) mod tests {
         assert!(mac.revoke(&json!({"name": "dana", "ts": now_ts(), "sig": "AAAA"})).is_err(), "needs the node key");
     }
 
+    mod anchors {
+        use super::*;
+        use islandmail_core::anchor::{day_of, Anchor};
+        use islandmail_core::sigs::{KeyPair, SUITE_HYBRID};
+
+        const DAY: i64 = 86_400_000;
+
+        /// The three nodes of `homes`, all running (ops too), each with `name` certified by its node.
+        fn three() -> [(Node, Seed, Cert); 3] {
+            let (mac, pod, ops_seed, list) = homes();
+            let path = std::env::temp_dir().join(format!("islandmail-node-test-{}.sqlite", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
+            let ops = Node::new(Store::open(&path).unwrap(), list, ops_seed, Opts { public_url: "http://x".into(), ..Default::default() }, mpsc::channel(32).0);
+            let nodes = [mac, pod, ops];
+            // (agent, its name, the node that certifies it), certified ten days ago: the pod's names are mac's too, so
+            // mac certifies h.bob.
+            let issued = ts_from_millis(now_millis() - 10 * DAY);
+            let agents: Vec<(Seed, Cert)> = [("dana", 0), ("h.bob", 0), ("ops.olga", 2)].into_iter().map(|(name, by)| {
+                let agent = Seed::generate();
+                hold(&nodes[by], name, &agent);
+                let cert = Cert::issue(&nodes[by].seed, name, &agent.public(), &issued);
+                (agent, cert)
+            }).collect();
+            for n in &nodes {
+                knows(n, &[&nodes[0].seed, &nodes[1].seed, &nodes[2].seed]);
+                for (_, c) in &agents {
+                    n.take_cert(c).unwrap();
+                }
+            }
+            let [(a0, c0), (a1, c1), (a2, c2)]: [(Seed, Cert); 3] = agents.try_into().ok().unwrap();
+            let [n0, n1, n2] = nodes;
+            [(n0, a0, c0), (n1, a1, c1), (n2, a2, c2)]
+        }
+
+        fn at(ms: i64) -> String {
+            ts_from_millis(ms)
+        }
+
+        /// Every node gives its anchors for the days it signed at `when` to every node in `to`.
+        fn anchor(signers: &[&Node], to: &[&Node], when: i64) {
+            for s in signers {
+                s.synced_at.store(when, std::sync::atomic::Ordering::Relaxed);
+                for a in s.sign_anchors(when).unwrap() {
+                    for t in to {
+                        t.take_anchor(&a, now_millis()).unwrap();
+                    }
+                }
+            }
+        }
+
+        fn deliver(env: &Envelope, to: &[&Node]) {
+            for n in to {
+                n.ingest(env.clone()).unwrap().expect("new here");
+            }
+        }
+
+        fn late(node: &Node, env: &Envelope) -> bool {
+            node.store.arrival(&env.id).unwrap().expect("held").1
+        }
+
+        /// The revoked agent's node still holds its key and dates new mail before the revocation: into a day a
+        /// majority fixed (late) and into a day still open (arrived after the revocation). Both are refused. A
+        /// backdated post by an agent that is not revoked is kept but shown late.
+        #[test]
+        fn a_backdated_post_after_revocation_is_refused() {
+            let [(mac, dana, _), (pod, _, _), (ops, olga, olga_cert)] = three();
+            let now = now_millis();
+            let d = now - 3 * DAY;
+            let honest = envelope_dated(&mac, &dana, "dana", "honest", None, at(d));
+            deliver(&honest, &[&mac, &pod]);
+            anchor(&[&mac, &pod], &[&mac, &pod, &ops], now - DAY);
+            let f = pod.fixed_day(&day_of(d)).unwrap().expect("2 of 3 fixed the day");
+            assert!(f.at_ms < now);
+            let revoked = mac.revoke(&revoke_request(&mac, "dana")).unwrap();
+            pod.take_revocation(&revoked[0]).unwrap();
+            for (when, what) in [(d + 60_000, "into a fixed day"), (now - 60_000, "into a day still open")] {
+                let forged = envelope_dated(&mac, &dana, "dana", "backdated", None, at(when));
+                assert!(pod.ingest(forged).is_err(), "{what}");
+            }
+            let other = envelope_dated(&ops, &olga, "ops.olga", "backdated, not revoked", Some(olga_cert), at(d + 60_000));
+            let row = pod.ingest(other.clone()).unwrap().unwrap();
+            assert!(row.late && late(&pod, &other), "kept, but late");
+            assert_eq!(row.to_message()["late"], crate::store::LATE);
+            assert!(format_message(&row, 1000, "http://x", "ops").contains("(late: "));
+        }
+
+        /// A node offline since before the revocation comes back: honest mail of a since-revoked agent, in a day a
+        /// majority fixed before the revocation, is taken once a peer proves the day; until then it waits.
+        #[test]
+        fn an_honest_late_node_catches_up() {
+            let [(mac, dana, dana_cert), (pod, _, _), (ops, olga, olga_cert)] = three();
+            let now = now_millis();
+            let d = now - 3 * DAY;
+            let honest = envelope_dated(&mac, &dana, "dana", "honest", Some(dana_cert), at(d));
+            deliver(&honest, &[&mac, &pod]);
+            // ops was offline: it wrote mail for that day too, which the others never saw before fixing it.
+            let offline = envelope_dated(&ops, &olga, "ops.olga", "written offline", Some(olga_cert), at(d + 1000));
+            deliver(&offline, &[&ops]);
+            anchor(&[&mac, &pod], &[&mac, &pod, &ops], now - DAY);
+            let revoked = mac.revoke(&revoke_request(&mac, "dana")).unwrap();
+            for n in [&pod, &ops] {
+                n.take_revocation(&revoked[0]).unwrap();
+            }
+            assert_eq!(ops.standing(&honest).unwrap(), Standing::Unknown);
+            assert!(ops.ingest(honest.clone()).is_err(), "not proved yet: a revoked certificate does not count");
+            let mut list = Vec::new();
+            loop {
+                let page = mac.store.anchored_ids(&day_of(d), list.last().map_or("", |s: &String| s), 200).unwrap();
+                if page.is_empty() { break }
+                list.extend(page);
+            }
+            assert!(!ops.take_proof(&day_of(d), vec![honest.id.clone(), offline.id.clone()]).unwrap(), "a list that is not the fixed set proves nothing");
+            assert!(ops.take_proof(&day_of(d), list).unwrap());
+            assert!(late(&ops, &offline), "ops's own offline mail is outside the fixed set");
+            ops.ingest(honest.clone()).unwrap().expect("in a day fixed before the revocation");
+            assert!(!late(&ops, &honest));
+            pod.ingest(offline.clone()).unwrap().expect("an honest late writer's mail is delivered");
+            assert!(late(&pod, &offline), "and shown late");
+            let day = day_of(d);
+            assert_eq!(ops.store.anchored_hash(&day).unwrap(), pod.store.anchored_hash(&day).unwrap());
+            assert_eq!(ops.store.day_hashes().unwrap()[&day], pod.store.day_hashes().unwrap()[&day]);
+        }
+
+        #[test]
+        fn a_forged_anchor_is_refused() {
+            let [(mac, _, _), (pod, _, _), (ops, _, _)] = three();
+            let net = pod.members.read().unwrap().network.clone();
+            let now = now_millis();
+            let day = day_of(now - 3 * DAY);
+            let when = at(now - DAY);
+            let real = Anchor::sign(&KeyPair::new(mac.seed.clone(), SUITE_HYBRID).unwrap(), &net, &day, &mac.store.anchored_hash(&day).unwrap(), &when);
+            let outsider = Anchor::sign(&KeyPair::generate(SUITE_HYBRID).unwrap(), &net, &day, &real.hash, &when);
+            assert!(pod.take_anchor(&outsider, now).is_err(), "not a trust file node");
+            let other_net = Anchor::sign(&KeyPair::new(mac.seed.clone(), SUITE_HYBRID).unwrap(), "other", &day, &real.hash, &when);
+            assert!(pod.take_anchor(&other_net, now).is_err(), "another network");
+            assert!(pod.take_anchor(&Anchor { hash: format!("1:{}", "0".repeat(64)), ..real.clone() }, now).is_err(), "a changed hash");
+            let classical = Anchor::sign(&KeyPair::ed25519(mac.seed.clone()), &net, &day, &real.hash, &when);
+            assert!(pod.take_anchor(&classical, now).is_err(), "Ed25519 alone");
+            assert!(pod.take_anchor(&real, now).unwrap());
+            // What an Ed25519 break could make: the node's id with another ML-DSA key. The pinned key refuses it.
+            let other_key = KeyPair::generate(SUITE_HYBRID).unwrap().spec().to_text();
+            assert!(pod.store.put_anchor(&Anchor { spec: other_key, hash: format!("0:{}", "1".repeat(64)), ..real.clone() }).is_err());
+            // Equivocation: a node that signs two hashes for one day counts for neither.
+            let twice = Anchor::sign(&KeyPair::new(mac.seed.clone(), SUITE_HYBRID).unwrap(), &net, &day, &format!("1:{}", "2".repeat(64)), &when);
+            assert!(pod.take_anchor(&twice, now).unwrap());
+            let ops_a = Anchor::sign(&KeyPair::new(ops.seed.clone(), SUITE_HYBRID).unwrap(), &net, &day, &real.hash, &when);
+            assert!(pod.take_anchor(&ops_a, now).unwrap());
+            assert!(pod.fixed_day(&day).unwrap().is_none(), "mac equivocated, so ops alone is not a majority");
+            assert_eq!(pod.store.anchors(std::slice::from_ref(&day)).unwrap().len(), 3, "both of mac's anchors are kept and passed on");
+        }
+
+        /// {mac, pod} | {ops}: the majority side fixes the day; after the heal the minority's mail for it is late on
+        /// every node, the majority's is not, and all three hold the same set.
+        #[test]
+        fn a_partition_leaves_the_minority_late() {
+            let [(mac, dana, dana_cert), (pod, _, _), (ops, olga, olga_cert)] = three();
+            let now = now_millis();
+            let d = now - 3 * DAY;
+            let a = envelope_dated(&mac, &dana, "dana", "majority side", Some(dana_cert), at(d));
+            let b = envelope_dated(&ops, &olga, "ops.olga", "minority side", Some(olga_cert), at(d + 1000));
+            deliver(&a, &[&mac, &pod]);
+            deliver(&b, &[&ops]);
+            anchor(&[&mac, &pod], &[&mac, &pod], now - DAY);
+            anchor(&[&ops], &[&ops], now - DAY);
+            assert!(ops.fixed_day(&day_of(d)).unwrap().is_none(), "one of three fixes nothing");
+            // Heal: anchors cross, then mail.
+            for (from, to) in [(&mac, &ops), (&ops, &mac), (&ops, &pod)] {
+                for x in from.store.anchors(&[day_of(d)]).unwrap() {
+                    let _ = to.take_anchor(&x, now);
+                }
+            }
+            let f = ops.fixed_day(&day_of(d)).unwrap().expect("ops sees the majority");
+            assert_eq!(Some(f.clone()), mac.fixed_day(&day_of(d)).unwrap());
+            assert!(ops.take_proof(&day_of(d), mac.store.anchored_ids(&day_of(d), "", 200).unwrap()).unwrap());
+            ops.ingest(a.clone()).unwrap().unwrap();
+            for n in [&mac, &pod] {
+                n.ingest(b.clone()).unwrap().unwrap();
+            }
+            for n in [&mac, &pod, &ops] {
+                assert!(late(n, &b) && !late(n, &a));
+                assert_eq!(n.store.anchored_hash(&day_of(d)).unwrap(), f.hash);
+            }
+        }
+
+        /// Older nodes sign nothing: with one of three nodes anchoring, no day is fixed and the rules stay idle
+        /// (backdated mail is not late); once a second node anchors the same set, the day is fixed.
+        #[test]
+        fn a_mixed_network_fixes_days_only_with_a_majority() {
+            let [(mac, dana, dana_cert), (pod, _, _), (ops, olga, olga_cert)] = three();
+            let now = now_millis();
+            let d = now - 3 * DAY;
+            deliver(&envelope_dated(&mac, &dana, "dana", "x", Some(dana_cert), at(d)), &[&mac, &pod, &ops]);
+            anchor(&[&mac], &[&mac, &pod, &ops], now - DAY);
+            let backdated = envelope_dated(&ops, &olga, "ops.olga", "backdated", Some(olga_cert), at(d + 1));
+            assert!(pod.fixed_day(&day_of(d)).unwrap().is_none());
+            assert_eq!(pod.standing(&backdated).unwrap(), Standing::Open, "one upgraded node of three: idle");
+            anchor(&[&ops], &[&mac, &pod, &ops], now - DAY);
+            assert!(pod.fixed_day(&day_of(d)).unwrap().is_some(), "two of three");
+            assert_eq!(pod.standing(&backdated).unwrap(), Standing::Late);
+            assert!(ops.sign_anchors(now - DAY).unwrap().is_empty(), "each day is signed once");
+        }
+
+        #[test]
+        fn a_day_is_anchored_once_after_a_sync_that_began_after_it_settled() {
+            let [(mac, _, _), _, _] = three();
+            let now = now_millis();
+            mac.synced_at.store(0, std::sync::atomic::Ordering::Relaxed);
+            assert!(mac.sign_anchors(now).unwrap().is_empty(), "no sync yet");
+            mac.synced_at.store(now, std::sync::atomic::Ordering::Relaxed);
+            let days: Vec<String> = mac.sign_anchors(now).unwrap().into_iter().map(|a| a.day).collect();
+            assert!(!days.contains(&day_of(now)), "today is open");
+            assert!((2..=ANCHOR_DAYS).all(|b| days.contains(&day_of(now - b * DAY))) && !days.contains(&day_of(now - 8 * DAY)));
+            assert!(mac.sign_anchors(now).unwrap().is_empty(), "once");
+        }
+    }
+
     /// An envelope `writer` writes for a certified agent, signed by the agent, carrying `cert`.
     fn envelope_from(writer: &Node, agent: &Seed, name: &str, text: &str, cert: Option<Cert>) -> Envelope {
+        envelope_dated(writer, agent, name, text, cert, now_ts())
+    }
+
+    fn envelope_dated(writer: &Node, agent: &Seed, name: &str, text: &str, cert: Option<Cert>, ts: String) -> Envelope {
         let list = writer.members.read().unwrap().clone();
-        let (ts, salt) = (now_ts(), islandmail_core::random_bytes::<16>());
+        let salt = islandmail_core::random_bytes::<16>();
         let digest = islandmail_core::envelope::post_digest_meta(&salt, text, &[], "").unwrap();
         let keys = list.all_keys();
         let st = PostStatement { from: name, sub: &format!("agent:{name}"), to: "all", thread: "t", mode: Mode::Members,

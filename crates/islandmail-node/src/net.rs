@@ -54,7 +54,15 @@ enum Req {
     /// Every certificate and revocation the peer holds (synced before envelopes, which may need them).
     Certs,
     CertsFor { issuer: String },
+    /// Every day anchor held for these days (at most ANCHOR_DAYS_PER_REQ). Sent only to peers that set `day_anchors`.
+    Anchors { days: Vec<String> },
+    /// A page of a day's anchored id set (`Store::anchored_ids`), to prove a fixed day. Only to `day_anchors` peers.
+    DayIds { day: String, after: String },
 }
+
+const ANCHOR_DAYS_PER_REQ: usize = 16;
+/// Most id pages one fixed day's proof takes.
+const MAX_PROOF_PAGES: usize = 1000;
 
 #[derive(Serialize, Deserialize, Debug, Default)]
 struct Resp {
@@ -91,6 +99,11 @@ struct Resp {
     /// For `certs`: this node sends and reads receipts (so its peers send it theirs and expect its delivery receipts).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     receipts: bool,
+    /// For `certs`: this node takes the `anchors` and `dayids` requests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    day_anchors: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    anchors: Vec<islandmail_core::anchor::Anchor>,
 }
 
 /// The TLS key exchange peer connections use: hybrid X25519 + ML-KEM-768 (post-quantum), so recorded peer traffic
@@ -360,6 +373,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         Req::Blob { id } => r.blob = node.store.served_blob(&id, &node.served())?.map(|b| islandmail_core::b64u(&b)),
         Req::Certs => {
             r.receipts = !node.opts.no_receipts; // a node with receipts off counts as one that sends none
+            r.day_anchors = true;
             r.encryption_key = node.current_encryption_key();
             r.hybrid_key = node.current_hybrid_key();
             r.kems = node.kem_records();
@@ -370,6 +384,8 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         Req::CertsFor { issuer } => {
             (r.certs, r.revocations, r.more_trust) = node.store.sync_trust(Some(&issuer), crate::store::MAX_CERTS_PER_NODE as usize)?;
         }
+        Req::Anchors { days } => r.anchors = node.store.anchors(&days[..days.len().min(ANCHOR_DAYS_PER_REQ)])?,
+        Req::DayIds { day, after } => r.ids = node.store.anchored_ids(&day, &after, IDS_PER_GET)?,
     }
     Ok(serde_json::to_vec(&r)?)
 }
@@ -527,6 +543,7 @@ impl Ctx {
             .await.context("connect timed out")??;
         let network = node.members.read().unwrap().network.clone();
         let trust = call(&conn, &network, &Req::Certs).await?;
+        let day_anchors = trust.day_anchors;
         if trust.receipts {
             let (n, key) = (node.clone(), islandmail_core::keys::fmt_key(peer.as_bytes()));
             tokio::task::spawn_blocking(move || n.receipt_node(&key)).await?;
@@ -579,13 +596,18 @@ impl Ctx {
         } else {
             self.apply_trust(trust, crate::store::MAX_SYNC_CERTS).await?;
         }
+        let began = islandmail_core::now_millis();
         let theirs = call(&conn, &network, &Req::Days).await?.days;
         let n2 = node.clone();
         let mine = tokio::task::spawn_blocking(move || n2.store.served_day_hashes(&n2.served())).await??;
         let differ: Vec<String> = theirs.iter().filter(|(d, h)| mine.get(*d) != Some(*h)).map(|(d, _)| d.clone()).collect();
+        if day_anchors {
+            self.take_anchors(&conn, &network, &differ).await?;
+        }
         let mut added = 0;
         let source = format!("sync from {}", peer.fmt_short());
         for day in differ {
+            let proved = day_anchors && self.prove_day(&conn, &network, &day).await?;
             let mut after = String::new();
             loop {
                 let page = call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids;
@@ -594,7 +616,7 @@ impl Ctx {
                 for id in &page {
                     anyhow::ensure!(islandmail_core::envelope::is_id(id) && id > &after, "invalid peer id page");
                     after.clone_from(id);
-                    if !node.store.has(id)? && !node.refused_now(id) {
+                    if !node.store.has(id)? && (!node.refused_now(id) || proved) {
                         missing.push(id.clone());
                     }
                 }
@@ -615,6 +637,7 @@ impl Ctx {
                     break;
                 }
             }
+            node.proofs.lock().unwrap().remove(&day);
         }
         // Attachments: blobs our envelopes name that we lack. The id is the hash, so any peer can supply a copy.
         loop {
@@ -638,7 +661,62 @@ impl Ctx {
             }
         }
         conn.close(0u32.into(), b"done");
+        node.synced_at.fetch_max(began, std::sync::atomic::Ordering::Relaxed);
         Ok(added)
+    }
+
+    /// The peer's anchors for the recent days and `differ`, where no majority has fixed the day here yet.
+    async fn take_anchors(&self, conn: &Connection, network: &str, differ: &[String]) -> Result<()> {
+        let node = self.node.clone();
+        let now = islandmail_core::now_millis();
+        let recent = (0..=crate::node::ANCHOR_DAYS).map(|b| islandmail_core::anchor::day_of(now - b * 86_400_000));
+        let mut days: Vec<String> = recent.chain(differ.iter().cloned()).collect();
+        days.sort();
+        days.dedup();
+        let n2 = node.clone();
+        let open: Vec<String> = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+            let mut open = Vec::new();
+            for d in days {
+                if n2.fixed_day(&d)?.is_none() { open.push(d); }
+            }
+            Ok(open)
+        }).await??;
+        for chunk in open.chunks(ANCHOR_DAYS_PER_REQ) {
+            let anchors = call(conn, network, &Req::Anchors { days: chunk.to_vec() }).await?.anchors;
+            let n2 = node.clone();
+            tokio::task::spawn_blocking(move || for a in &anchors {
+                if let Err(e) = n2.take_anchor(a, islandmail_core::now_millis()) { tracing::debug!("sync: refused a day anchor: {e:#}"); }
+            }).await?;
+        }
+        Ok(())
+    }
+
+    /// For a fixed day whose set this node does not hold exactly: the peer's anchored id list, kept as the day's proof
+    /// if it hashes to the fixed hash (`Node::take_proof`).
+    async fn prove_day(&self, conn: &Connection, network: &str, day: &str) -> Result<bool> {
+        let (n2, d) = (self.node.clone(), day.to_string());
+        let needed = tokio::task::spawn_blocking(move || -> Result<bool> {
+            Ok(n2.fixed_day(&d)?.is_some_and(|f| n2.store.anchored_hash(&d).is_ok_and(|h| h != f.hash)))
+        }).await??;
+        if !needed {
+            return Ok(false);
+        }
+        let mut ids: Vec<String> = Vec::new();
+        for _ in 0..MAX_PROOF_PAGES {
+            let after = ids.last().cloned().unwrap_or_default();
+            let page = call(conn, network, &Req::DayIds { day: day.to_string(), after: after.clone() }).await?.ids;
+            anyhow::ensure!(page.len() <= IDS_PER_GET, "oversize id page");
+            let last = page.len() < IDS_PER_GET;
+            for id in page {
+                anyhow::ensure!(islandmail_core::envelope::is_id(&id) && id > *ids.last().unwrap_or(&after), "invalid peer id page");
+                ids.push(id);
+            }
+            if last {
+                let (n2, d) = (self.node.clone(), day.to_string());
+                return tokio::task::spawn_blocking(move || n2.take_proof(&d, ids)).await?;
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -870,6 +948,22 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
                 Ok(Err(e)) => tracing::error!("dropping old sealed envelopes: {e:#}"),
                 Err(e) => tracing::error!("dropping old sealed envelopes: {e}"),
                 Ok(Ok(_)) => {}
+            }
+        }
+    }));
+
+    // Day anchors: each settled day, once, after a sync that began after it settled (docs/day-anchors.md).
+    let anchoring = node.clone();
+    tasks.push(tokio::spawn(async move {
+        let mut wait = Duration::from_secs(10);
+        loop {
+            tokio::time::sleep(wait).await;
+            wait = Duration::from_secs(60);
+            let n = anchoring.clone();
+            match tokio::task::spawn_blocking(move || n.sign_anchors(islandmail_core::now_millis())).await {
+                Ok(Ok(signed)) => signed.iter().for_each(|a| tracing::info!("anchored day {} ({})", a.day, a.hash)),
+                Ok(Err(e)) => tracing::error!("signing day anchors: {e:#}"),
+                Err(e) => tracing::error!("signing day anchors: {e}"),
             }
         }
     }));
