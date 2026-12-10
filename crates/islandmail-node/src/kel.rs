@@ -500,13 +500,13 @@ impl Node {
         Ok(())
     }
 
-    /// A home node revokes its certificate for each key a log presumes stolen (killed, or replaced without its
-    /// co-signature or by a recovery), from that time, so pre-KEL nodes stop accepting it too. A key replaced by a
-    /// co-signed rotation is not revoked: its mail keeps the relay window.
+    /// A home node revokes its certificate for each key a log replaced or killed, so pre-KEL nodes follow too: from
+    /// the event or kill for a key presumed stolen, and relay_days after a co-signed rotation (mail arriving before
+    /// then still counts, as here).
     fn revoke_replaced(&self, s: &State) -> Result<()> {
         let me = fmt_key(&self.me());
         for era in &s.eras {
-            let replaced = era.until.filter(|(_, how)| *how != kel::Ended::CosignedRotation).map(|(t, _)| t);
+            let replaced = era.until.map(|(t, how)| if how == kel::Ended::CosignedRotation { t.saturating_add(self.relay_ms()) } else { t });
             let end = [replaced, era.killed].into_iter().flatten().min();
             let Some(end) = end else { continue };
             let key = fmt_key(&era.key.id());
@@ -1002,9 +1002,10 @@ mod tests {
         hold(&mac, "dana", &k1);
         let rot = rotate(&icp, Some(&dana), &r1, &k1, &r2, Witnesses::default(), now());
         mac.take_kel(&rot.encode(), true).unwrap();
-        // A co-signed rotation is no theft: the old key is not revoked (its mail keeps the relay window). The home node
-        // certifies the new key (it holds it).
-        assert!(mac.store.revoked_at(&fmt_key(&mac.me()), &fmt_key(&dana.public())).unwrap().is_none());
+        // A co-signed rotation is no theft: the old key is revoked only relay_days on (its mail keeps that window). The
+        // home node certifies the new key (it holds it).
+        let at = mac.store.revoked_at(&fmt_key(&mac.me()), &fmt_key(&dana.public())).unwrap().unwrap();
+        assert!(at >= rot.ts as i64 + mac.relay_ms() as i64, "dated after the relay window");
         mac.certify_identities();
         let new_cert = mac.store.cert(&fmt_key(&mac.me()), &fmt_key(&k1.public())).unwrap().expect("certified the new key");
         mac.verify(&token(&k1, "dana", &mac)).unwrap();

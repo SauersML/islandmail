@@ -351,8 +351,9 @@ the new key.
 counts only for the KEL's current key; certs for earlier keys stop adding homes when the rotation is accepted. The home
 node issues the new cert itself (`certify_identities` with the new held seed). A kill also makes the home node issue
 its existing `Revocation` for the killed key, so pre-KEL nodes stop accepting it too; so does a rotation without the
-old key's co-signature, or a recovery, for the replaced key, dated at that event. A co-signed rotation revokes nothing:
-the old key is not presumed stolen, and its mail keeps the relay window everywhere. Certify proofs for a hybrid key
+old key's co-signature, or a recovery, for the replaced key, dated at that event. A co-signed rotation's revocation is dated
+`relay_days` after it: the old key is not presumed stolen, and mail by it arriving before then still counts
+everywhere (a revocation counts against mail arriving after it, docs/day-anchors.md). Certify proofs for a hybrid key
 use the hybrid signature over the same statement.
 
 **Members lists.** `Member` gains optional `aid` (and `kel_sn`, the lowest `sn` this host will accept). With `aid`,
