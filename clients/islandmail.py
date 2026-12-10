@@ -700,10 +700,17 @@ def cmd_send(a):
     sealed_note(r)
 
 
+def sealing_time(files):
+    # A post with attachments: the node seals each one afresh before it answers, work in proportion to the bytes. The
+    # usual minute, plus 4 s per MiB (256 KiB/s, far below any machine's speed, a loaded one included): a 100 MiB post
+    # no longer times out here while the node is still sealing it.
+    return 60 + 4 * sum(f.get("size", 0) for f in files) // (1024 * 1024)
+
+
 def post(ident, to, thread, text, files, mode, reply_to=None):
     # The node signs with this agent's key (identities_dir); its answer holds the stored message and who it reaches.
     body = {"to": to, "thread": thread, "text": text, "files": [f["id"] for f in files], "mode": mode, "reply_to": reply_to}
-    return api(ident, "POST", "/api/messages", body)
+    return api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
 
 
 def sealed_note(r):
@@ -766,8 +773,9 @@ def upload(ident, paths):
 
 def room_post(ident, room, text, paths=None, reply_to=None, quiet=False):
     # Post in a room: the node decides where it goes (to, mode, keys) from the room's membership.
-    body = {"room": room, "text": text, "files": [f["id"] for f in upload(ident, paths)], "reply_to": reply_to}
-    r = api(ident, "POST", "/api/messages", body)
+    files = upload(ident, paths)
+    body = {"room": room, "text": text, "files": [f["id"] for f in files], "reply_to": reply_to}
+    r = api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
     m, who = r["message"], r.get("reaches")
     if not quiet:
         print("posted %s in %s%s" % (m["id"], room_label(ident, room), " for " + name_list(who) if who else ""), flush=True)
