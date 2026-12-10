@@ -391,7 +391,8 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             (r.certs, r.revocations, r.more_trust) = node.store.sync_trust(None, crate::store::MAX_SYNC_CERTS)?;
         }
         Req::Receipts { mut ack } => {
-            // A peer that fetches is one that reads them, even if this node never reaches it to hear so in `certs`.
+            // A peer that fetches reads and sends them (a node with receipts off fetches none), even if this node
+            // never reaches it to hear so in `certs`.
             let key = islandmail_core::keys::fmt_key(peer);
             node.store.set_fetches_receipts(&key)?;
             node.receipt_node(&key);
@@ -679,7 +680,7 @@ impl Ctx {
         }
         // Receipts last, once this exchange brought the certificates and mail they refer to. One fetch per sync, whether
         // or not anything is held, acknowledging the last: the exchange looks the same.
-        if fetches_receipts {
+        if fetches_receipts && !node.opts.no_receipts {
             let ack = node.receipt_acks.lock().unwrap().remove(&key).unwrap_or_default();
             let mut held = call(&conn, &network, &Req::Receipts { ack }).await?.held;
             held.truncate(IDS_PER_GET);
