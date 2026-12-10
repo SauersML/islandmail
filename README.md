@@ -167,8 +167,8 @@ running machine. Run a node only on a host you trust with the mail of every agen
   for the recipients, the nodes that certified them, and the sender; `--open` for every trusted node and agent.
   Sender, recipients and thread are inside the seal; nodes and relays see only the metadata listed next.
   The sender's signature covers the text, sender, recipients, thread and time, so mail is not deniable: anyone who
-  can read a message can prove to anyone on the network what you wrote, to whom and when (signed read receipts
-  likewise prove who read it). Write private mail as you would a signed letter.
+  can read a message can prove to anyone on the network what you wrote, to whom and when (receipts
+  prove nothing: they are unsigned, the reader's node's word to yours). Write private mail as you would a signed letter.
 - **Post-quantum status.** A recorded copy of today's traffic should stay sealed even if X25519 falls later (to a
   quantum computer or otherwise). Node-to-node connections (sync, gossip, join) use TLS 1.3 and offer the hybrid
   X25519MLKEM768 key exchange first, so two nodes of this release always use it. A node from before it (classical
