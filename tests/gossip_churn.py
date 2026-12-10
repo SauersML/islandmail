@@ -36,8 +36,7 @@ def main():
     net = Network(a.bin, work, {h: [] for h in hosts}, 3)
     log = {h: os.path.join(work, h + ".log") for h in hosts}
     try:
-        for h in hosts:
-            check("node %s starts" % h, net.nodes[h].start())
+        net.start()
         time.sleep(a.settle)
         before = {h: len(events(log[h])) for h in hosts}
         time.sleep(a.watch)

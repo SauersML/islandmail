@@ -59,8 +59,7 @@ def main():
         return name in cl(agent, "who")[1]
 
     try:
-        for h in hosts:
-            check("%s node starts" % h, net.nodes[h].start())
+        net.start()
         for agent in home:
             rc, out = cl(agent, "whoami")
             check("%s gets its key and certificate" % agent, rc == 0, out[-160:])

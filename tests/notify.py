@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from two_nodes import Network, agent_token, check, report, suite_args, wait_for
+from two_nodes import Network, check, report, suite_args, wait_for
 
 # Claude Code runs hooks with Git Bash on Windows; a bare "bash" there is WSL's (System32 comes before PATH).
 BASH = shutil.which("bash") or "bash"
@@ -76,7 +76,7 @@ def main():
         return p.returncode, p.stdout.read(), p.stderr.read()
 
     try:
-        check("node starts", node.start())
+        net.start()
         check("agents", all(cl(n, "whoami")[0] == 0 for n in ("alice", "bob", "s.peer")))
         # Each new agent's node tells it once who can read its mail (thread readers); let that land before waking tests.
         check("each agent gets its readers summary", wait_for(lambda: all("now that you are here" in cl(n, "read", "--thread", "readers", "--peek")[1]
@@ -276,8 +276,7 @@ def main():
             check("MCPL (websockets not installed: skipped)", True)
         if connect:
             def mcpl(who):
-                tok = agent_token(client_dir, port, who)
-                ws = connect("ws://127.0.0.1:%d/mcpl" % port, additional_headers={"Authorization": "Bearer " + tok.strip()})
+                ws = connect("ws://127.0.0.1:%d/mcpl" % port, additional_headers={"Authorization": "Bearer " + net.token("n", who)})
                 ws.send(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                     "protocolVersion": "2024-11-05", "capabilities": {"experimental": {"mcpl": {"version": "0.4"}}}}}))
                 json.loads(ws.recv(timeout=5))

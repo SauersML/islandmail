@@ -41,8 +41,7 @@ def main():
             return re.findall(r"refused envelope ([0-9a-f]{12})", f.read())
 
     try:
-        for h in net.nodes:
-            check("%s node starts" % h, net.nodes[h].start())
+        net.start()
         for agent in home:
             rc, out = cl(agent, "whoami")
             check("%s gets its key and certificate" % agent, rc == 0, out[-160:])

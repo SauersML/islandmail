@@ -52,8 +52,7 @@ def main():
         return [m.get("text") for m in json.loads(out)] if rc == 0 else []
 
     try:
-        for h in hosts:
-            check("node %s starts" % h, net.nodes[h].start())
+        net.start()
         for h in hosts:
             check("%s is certified at %s" % (hosts[h], h), cl(h, "whoami")[0] == 0)
         # Certificates replicate first, so alice's node knows bob's key.

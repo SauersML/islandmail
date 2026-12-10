@@ -8,69 +8,42 @@ sync adds in at most one more notice, never a notice per item. Then bob adds her
 the trust file adds node C, which certifies another key under her name: each home tells her each of these once, a
 restart repeats none of them, and `readers` shows the other key.
 """
-import json
-import os
-import socket
 import time
 
-from two_nodes import Node, check, client_env, free_port, report, req, run, run_client, suite_args, wait_for, write_private_json
+from two_nodes import Network, check, report, req, suite_args, wait_for
 
 
 def main():
     a, work = suite_args("islandmail")
-    k = lambda n: os.path.join(work, "keys", n + ".seed")
-    os.makedirs(os.path.join(work, "keys"))
-    pub = {n: run(a.bin, "keygen", k(n)) for n in ["nodeA", "nodeB", "nodeC", "alice", "bob", "alice2"]}
-    ports = {"api" + h: free_port() for h in "ABC"}
-    ports.update({"udp" + h: free_port(socket.SOCK_DGRAM) for h in "ABC"})
-    node = lambda h, names: {"name": h, "key": pub["node" + h], "addrs": ["127.0.0.1:%d" % ports["udp" + h]], "names": names}
-    roster = {"v": 1, "network": run(a.bin, "network-id"), "seq": 1, "members": [],
-              "nodes": [node("A", ["t.alice"]), node("B", ["t.bob", "t.alice"])]}
-    members = os.path.join(work, "members.json")
-    with open(members, "w") as f:
-        json.dump(roster, f)
-
-    def ident(host, name, seed):
-        d = os.path.join(work, "ids" + host, "identities")
-        os.makedirs(d, exist_ok=True)
-        path = os.path.join(d, name + ".json")
-        write_private_json(path, {"name": name, "sub": "agent:" + name, "id": pub[seed], "seed": open(k(seed)).read().strip()})
-        return path
-    alice_a, alice_b = ident("A", "t.alice", "alice"), ident("B", "t.alice", "alice")
-    bob_b = ident("B", "t.bob", "bob")
-    ident("C", "t.alice", "alice2")  # another key under alice's name, on C
-
-    def cfg(host):
-        return {"data_dir": os.path.join(work, "data" + host), "api_listen": "127.0.0.1:%d" % ports["api" + host],
-                "iroh_port": ports["udp" + host], "node_key_file": k("node" + host), "members_file": members,
-                "identities_dir": os.path.join(work, "ids" + host, "identities"), "sync_secs": 2}
-
-    def token(path, host):
-        return run(a.bin, "agent-token", path, pub["node" + host])
+    net = Network(a.bin, work, {"A": ["t.alice"], "B": ["t.bob", "t.alice"], "C": ["t.alice"]}, 2, a.islandmail,
+                  trusts={h: "AB" for h in "ABC"})
+    net.agent("A", "t.alice")
+    net.agent("B", "t.alice", like="A")
+    net.agent("B", "t.bob")
+    alice2 = net.agent("C", "t.alice")["id"]  # another key under alice's name, on C
 
     def im(host, who, *args):
-        return run_client(a.islandmail, client_env(os.path.join(work, "ids" + host), ports["api" + host]), "--as", who, *args)
+        return net.client(host, "--as", who, *args)
 
-    def notices(port, path, host):
-        st, r = req("GET", port, "/api/messages?to_me=1&thread=readers&latest=100", token(path, host))
+    def notices(host, who="t.alice"):
+        st, r = req("GET", net.api[host], "/api/messages?to_me=1&thread=readers&latest=100", net.token(host, who))
         return [m["text"] for m in r.get("messages", [])] if st == 200 else None
 
-    def readers(port, path, host):
-        return req("GET", port, "/api/readers", token(path, host))[1]
+    def readers(host):
+        return req("GET", net.api[host], "/api/readers", net.token(host, "t.alice"))[1]
 
-    A, B, C = Node(a.bin, work, "A", cfg("A")), Node(a.bin, work, "B", cfg("B")), Node(a.bin, work, "C", cfg("C"))
+    A = net.nodes["A"]
     try:
-        check("nodes start", A.start() and B.start())
-        pa, pb = A.port, B.port
-        two, dt = wait_for(lambda: len(readers(pa, alice_a, "A").get("certs", [])) == 2, timeout=40, every=1)
+        net.start("A", "B")
+        two, dt = wait_for(lambda: len(readers("A").get("certs", [])) == 2, timeout=40, every=1)
         check("A knows both of alice's homes (A and B, one key)", two, "%.1fs" % dt)
         time.sleep(12)  # past several audience checks (every 5 s)
-        for host, port, path in (("A", pa, alice_a), ("B", pb, alice_b)):
-            texts = notices(port, path, host)
+        for host in "AB":
+            texts = notices(host)
             check("%s: a summary on arrival, the first sync in at most one more notice" % host, texts and len(texts) <= 2
                   and "now that you are here" in texts[0] and texts[0].count("your key, issued") + "".join(texts[1:]).count("certified your key") == 2, texts)
-        summaries = {h: len(notices(p, path, h)) for h, p, path in (("A", pa, alice_a), ("B", pb, alice_b))}
-        r = readers(pa, alice_a, "A")
+        summaries = {h: len(notices(h)) for h in "AB"}
+        r = readers("A")
         check("readers: both certificates are her key", all(c["yours"] for c in r["certs"])
               and {c["host"] for c in r["certs"]} == {"A", "B"}, r["certs"])
         rc, out = im("A", "t.alice", "readers")
@@ -82,42 +55,37 @@ def main():
 
         rc, out = im("B", "t.bob", "room", "new", "plan", "@t.alice")
         check("bob makes a private room with alice", rc == 0, out)
-        got, dt = wait_for(lambda: [t for t in notices(pa, alice_a, "A") or [] if "t.bob/plan" in t], timeout=40, every=1)
+        got, dt = wait_for(lambda: [t for t in notices("A") or [] if "t.bob/plan" in t], timeout=40, every=1)
         check("A tells alice that bob added her to t.bob/plan", got and '- t.bob reads your posts in the private room "t.bob/plan"' in got[0], got)
-        got, _ = wait_for(lambda: [t for t in notices(pb, alice_b, "B") or [] if "t.bob/plan" in t], timeout=20, every=1)
+        got, _ = wait_for(lambda: [t for t in notices("B") or [] if "t.bob/plan" in t], timeout=20, every=1)
         check("and so does B, her other home", got, got)
-        check("bob is not told about his own room", not [t for t in notices(pb, bob_b, "B") if "t.bob/plan" in t], notices(pb, bob_b, "B"))
+        check("bob is not told about his own room", not [t for t in notices("B", "t.bob") if "t.bob/plan" in t], notices("B", "t.bob"))
         rc, out = im("A", "t.alice", "readers")
         check("readers lists the room with its members", rc == 0 and '"t.bob/plan" [private]: t.alice, t.bob' in out and "t.bob" in out, out)
 
-        roster["seq"] = 2
-        roster["nodes"].append(node("C", ["t.alice"]))
-        with open(members + ".tmp", "w") as f:
-            json.dump(roster, f)
-        os.replace(members + ".tmp", members)
-        check("node C starts", C.start())
+        for h in "ABC":
+            net.trust(h, "ABC", 2)
+        net.start("C")
         want = lambda texts: [t for t in texts or [] if "now trusts node C" in t], \
             lambda texts: [t for t in texts or [] if "node C" in t and "ANOTHER key" in t]
-        for host, port, path in (("A", pa, alice_a), ("B", pb, alice_b)):
-            got, dt = wait_for(lambda: all(w(notices(port, path, host)) for w in want), timeout=60, every=1)
-            texts = notices(port, path, host)
+        for host in "AB":
+            got, dt = wait_for(lambda: all(w(notices(host)) for w in want), timeout=60, every=1)
+            texts = notices(host)
             check("%s tells alice: her host trusts C, and C certified another key under her name" % host,
                   got and all(len(w(texts)) == 1 for w in want) and len(texts) - summaries[host] in (2, 3), texts)
-        r = readers(pa, alice_a, "A")
+        r = readers("A")
         check("readers on A shows C's other key", any(c["host"] == "C" and not c["yours"] for c in r["certs"]), r["certs"])
         rc, out = im("A", "t.alice", "readers")
-        check("islandmail readers: ANOTHER key on C", rc == 0 and "ANOTHER key " + pub["alice2"] in out, out)
+        check("islandmail readers: ANOTHER key on C", rc == 0 and "ANOTHER key " + alice2 in out, out)
 
-        before = notices(pa, alice_a, "A")
+        before = notices("A")
         A.stop()
         check("A restarts", A.start())
         time.sleep(15)  # a sync with B and C brings every certificate again
-        after = notices(pa, alice_a, "A")
+        after = notices("A")
         check("a restart and the same certificates again are not news", after == before, (len(before), len(after)))
     finally:
-        A.stop()
-        B.stop()
-        C.stop()
+        net.stop()
     report(work)
 
 
