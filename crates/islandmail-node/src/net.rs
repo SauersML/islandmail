@@ -684,14 +684,22 @@ impl Ctx {
 
     /// The peer's anchors for `days` where its set differs from this node's (`anchor::digest`).
     async fn take_anchors(&self, conn: &Connection, network: &str, days: &[String]) -> Result<()> {
-        let nodes = self.node.members.read().unwrap().node_keys().len();
+        let trusted: std::collections::HashSet<String> =
+            self.node.members.read().unwrap().node_keys().iter().map(islandmail_core::keys::fmt_key).collect();
         for chunk in days.chunks(ANCHOR_DAYS_PER_REQ) {
             let (n2, c) = (self.node.clone(), chunk.to_vec());
             let mine = tokio::task::spawn_blocking(move || -> Result<Vec<(String, String)>> {
                 c.into_iter().map(|d| Ok((d.clone(), islandmail_core::anchor::digest(&n2.store.anchors(&[d])?)))).collect()
             }).await??;
-            let anchors = call(conn, network, &Req::Anchors { days: mine }).await?.anchors;
-            anyhow::ensure!(anchors.len() <= chunk.len() * 2 * nodes, "oversize anchor list");
+            // A peer whose trust file lists more nodes sends their anchors too: only this trust file's count, and an
+            // answer over two per node and day is cut, not the session (it carries mail too).
+            let mut anchors: Vec<_> = call(conn, network, &Req::Anchors { days: mine }).await?.anchors.into_iter()
+                .filter(|a| trusted.contains(&a.node)).collect();
+            let cap = chunk.len() * 2 * trusted.len();
+            if anchors.len() > cap {
+                tracing::warn!("a peer sent {} day anchors for {} days; taking {cap}", anchors.len(), chunk.len());
+                anchors.truncate(cap);
+            }
             let n2 = self.node.clone();
             tokio::task::spawn_blocking(move || for a in &anchors {
                 if let Err(e) = n2.take_anchor(a, islandmail_core::now_millis()) { tracing::debug!("sync: refused a day anchor: {e:#}"); }
@@ -1377,6 +1385,135 @@ mod tests {
         let (got, taken) = get_within(&node, &ids, usize::MAX).unwrap();
         assert_eq!((got.len(), taken), (5, 6));
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Running nodes on loopback whose trust files are `lists[i]`, syncing every second.
+    async fn running(lists: &[islandmail_core::MemberList], seeds: &[Seed], certs: &[islandmail_core::Cert])
+        -> Result<Vec<(Arc<Node>, Net)>> {
+        let dir = std::env::temp_dir().join(format!("islandmail-anchor-loop-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
+        let mut out = Vec::new();
+        for (i, (list, seed)) in lists.iter().zip(seeds).enumerate() {
+            std::fs::create_dir_all(dir.join(format!("n{i}")))?;
+            let cfg: Config = serde_json::from_value(serde_json::json!({
+                "data_dir": dir.join(format!("n{i}")), "members_file": dir.join("unused.json"), "node_key_file": "unused", "sync_secs": 1 }))?;
+            let (tx, rx) = mpsc::channel(32);
+            let node = Arc::new(Node::new(Store::open(&dir.join(format!("{i}.sqlite")))?, list.clone(), seed.clone(), Opts::default(), tx));
+            certs.iter().for_each(|c| { node.take_cert(c).unwrap(); });
+            let addr: SocketAddrV4 = list.nodes.iter().find(|n| n.key == fmt_key(&seed.public())).unwrap().addrs[0].parse()?;
+            out.push((node.clone(), (addr, cfg, rx)));
+        }
+        let mut nets = Vec::new();
+        for (node, (addr, cfg, rx)) in out {
+            let net = start_with(endpoint_builder(false).bind_addr(addr)?, &cfg, node.clone(), rx).await?;
+            nets.push((node, net));
+        }
+        Ok(nets)
+    }
+
+    fn free_udp() -> String {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.local_addr().unwrap().to_string()
+    }
+
+    fn day_anchor(seed: &Seed, network: &str, day: &str, hash: &str, ms: i64) -> islandmail_core::anchor::Anchor {
+        let key = islandmail_core::sigs::KeyPair::new(seed.clone(), islandmail_core::sigs::SUITE_HYBRID).unwrap();
+        islandmail_core::anchor::Anchor::sign(&key, network, day, hash, &islandmail_core::ts_from_millis(ms))
+    }
+
+    async fn until(what: &str, f: impl Fn() -> bool) {
+        let ok = tokio::time::timeout(Duration::from_secs(40), async {
+            while !f() { tokio::time::sleep(Duration::from_millis(200)).await; }
+        }).await;
+        assert!(ok.is_ok(), "{what}");
+    }
+
+    /// Nodes a and c run the real sync loop; b, the third node of the trust file, stays offline. Two days:
+    /// - day 1 is fixed at a (a and b anchored {e}). a and c both hold e and x, so their day hashes match: a has x as
+    ///   late, c took it before it knew of the fixing. Only proving a fixed day whose hash matches marks x late at c.
+    /// - day 2 is fixed at a (a and b anchored the empty day), while c holds another hash from b. Only fetching anchors
+    ///   for a day already fixed here shows a that b equivocated, so the day is fixed nowhere.
+    #[tokio::test]
+    async fn the_sync_loop_refetches_fixed_days_and_proves_matching_ones() -> Result<()> {
+        use crate::node::tests::envelope_dated;
+        let (a, b, c, dana) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        let addrs = [free_udp(), String::new(), free_udp()];
+        let list = islandmail_core::MemberList {
+            v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
+            nodes: [&a, &b, &c].iter().zip(&addrs).enumerate().map(|(i, (s, addr))| NodeEntry {
+                name: format!("n{i}"), key: fmt_key(&s.public()), addrs: if addr.is_empty() { vec![] } else { vec![addr.clone()] },
+                names: if i == 0 { vec!["dana".into()] } else { vec![] } }).collect(),
+        };
+        let now = islandmail_core::now_millis();
+        let day = 86_400_000;
+        let cert = islandmail_core::Cert::issue(&a, "dana", &dana.public(), &islandmail_core::ts_from_millis(now - 10 * day));
+        let nodes = running(&[list.clone(), list.clone()], &[a.clone(), c.clone()], std::slice::from_ref(&cert)).await?;
+        let (na, nc) = (&nodes[0].0, &nodes[1].0);
+        let net = &list.network;
+        let d1 = islandmail_core::anchor::day_of(now - 3 * day);
+        let e = envelope_dated(na, &dana, "dana", "e", Some(cert.clone()), islandmail_core::ts_from_millis(now - 3 * day));
+        let x = envelope_dated(na, &dana, "dana", "x", Some(cert), islandmail_core::ts_from_millis(now - 3 * day + 1));
+        nc.ingest(e.clone())?.context("e at c")?;
+        nc.ingest(x.clone())?.context("x at c")?;
+        na.ingest(e)?.context("e at a")?;
+        let fixed = na.store.anchored_hash(&d1)?;
+        na.take_anchor(&day_anchor(&a, net, &d1, &fixed, now - day), now)?;
+        na.take_anchor(&day_anchor(&b, net, &d1, &fixed, now - day), now)?;
+        na.ingest(x.clone())?.context("x at a")?;
+        assert!(na.store.arrival(&x.id)?.unwrap().1, "late at a");
+        assert_eq!(na.store.served_day_hashes(&na.served())?.get(&d1), nc.store.served_day_hashes(&nc.served())?.get(&d1));
+        let d2 = islandmail_core::anchor::day_of(now - 4 * day);
+        let empty = na.store.anchored_hash(&d2)?;
+        let other = |n: u8| format!("1:{}", format!("{n:x}").repeat(64));
+        na.take_anchor(&day_anchor(&a, net, &d2, &empty, now - day), now)?;
+        na.take_anchor(&day_anchor(&b, net, &d2, &empty, now - day), now)?;
+        nc.take_anchor(&day_anchor(&b, net, &d2, &other(1), now - day), now)?;
+        nc.take_anchor(&day_anchor(&c, net, &d2, &other(2), now - day), now)?;
+        assert!(na.fixed_day(&d2)?.is_some());
+        until("c marks x late, proving day 1 although its day hash matches a's",
+              || nc.store.arrival(&x.id).unwrap().unwrap().1).await;
+        until("a fetches day 2's anchors though the day is fixed there, and sees b equivocate",
+              || na.fixed_day(&d2).unwrap().is_none()).await;
+        for (_, net) in nodes {
+            net.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// c's trust file lists 40 more nodes than a's, and c holds their anchors for a day. a takes only its own trust
+    /// file's anchors from c, so the over-long answer neither aborts the session nor costs a verification each, and
+    /// mail that only sync carries (written before a was up) still arrives.
+    #[tokio::test]
+    async fn anchors_from_a_wider_trust_file_do_not_stop_a_sync() -> Result<()> {
+        use crate::node::tests::envelope_dated;
+        let (a, c, olga) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let extra: Vec<Seed> = (0..40).map(|_| Seed::generate()).collect();
+        let addrs = [free_udp(), free_udp()];
+        let entry = |i: usize, s: &Seed, addrs: Vec<String>, names: Vec<String>| NodeEntry {
+            name: format!("n{i}"), key: fmt_key(&s.public()), addrs, names };
+        let base = islandmail_core::MemberList {
+            v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
+            nodes: vec![entry(0, &a, vec![addrs[0].clone()], vec![]), entry(1, &c, vec![addrs[1].clone()], vec!["olga".into()])],
+        };
+        let mut wide = base.clone();
+        wide.nodes.extend(extra.iter().enumerate().map(|(i, s)| entry(i + 2, s, vec![], vec![])));
+        let now = islandmail_core::now_millis();
+        let day = 86_400_000;
+        let cert = islandmail_core::Cert::issue(&c, "olga", &olga.public(), &islandmail_core::ts_from_millis(now - 10 * day));
+        let nodes = running(&[base.clone(), wide], &[a, c], std::slice::from_ref(&cert)).await?;
+        let (na, nc) = (&nodes[0].0, &nodes[1].0);
+        let d = islandmail_core::anchor::day_of(now - 3 * day);
+        let h = nc.store.anchored_hash(&d)?;
+        for s in &extra {
+            assert!(nc.take_anchor(&day_anchor(s, &base.network, &d, &h, now - day), now)?);
+        }
+        let m = envelope_dated(nc, &olga, "olga", "only sync carries this", Some(cert), islandmail_core::ts_from_millis(now - 5 * day));
+        nc.ingest(m.clone())?.context("m at c")?;
+        until("a gets m from c by sync", || na.store.has(&m.id).unwrap()).await;
+        assert!(na.store.anchors(std::slice::from_ref(&d))?.iter().all(|x| x.node != fmt_key(&extra[0].public())));
+        for (_, net) in nodes {
+            net.shutdown().await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]
