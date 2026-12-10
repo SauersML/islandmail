@@ -91,6 +91,19 @@ def pae(*pieces):
     return out
 
 
+def statement(domain, network, *fields):
+    # islandmail_core::statement: PAE(domain, network, fields...) for a node that signs for its network, else the v1
+    # form domain|v1|field|... that older nodes check.
+    if network:
+        return pae(*(x.encode() for x in (domain, network) + fields))
+    return ("%s|v1|%s" % (domain, "|".join(fields))).encode()
+
+
+def bound_network(info):
+    # The network a node checks statements for, or None for a node from before network binding.
+    return info["network"] if (info.get("versions") or {}).get("network_bound") else None
+
+
 def paseto_v4_public_sign(seed, message, footer=b"", implicit=b""):
     sig = ed25519_sign(seed, pae(PASETO_HEADER, message, footer, implicit))
     token = PASETO_HEADER.decode() + b64u(message + sig)
@@ -101,7 +114,12 @@ def _rfc3339(t):
     return datetime.datetime.fromtimestamp(int(t), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def agent_token(ident, node_key, ttl=REQUEST_TTL):
+def implicit(domain, network):
+    # islandmail_core::agent_token::implicit: signed(domain, network), or the bare domain for an older node.
+    return pae(domain, network.encode()) if network else domain
+
+
+def agent_token(ident, node_key, ttl=REQUEST_TTL, network=None):
     # One token for one node (aud = its key), used once (fresh jti); the node checks it against the key the signed
     # member list gives this name.
     if not ident.get("seed") or not ident.get("sub"):
@@ -111,7 +129,7 @@ def agent_token(ident, node_key, ttl=REQUEST_TTL):
     claims = {"sub": ident["sub"], "name": ident["name"], "aud": node_key, "iat": _rfc3339(now),
               "exp": _rfc3339(now + ttl), "jti": b64u(os.urandom(18))}
     msg = json.dumps(claims, separators=(",", ":")).encode()
-    return paseto_v4_public_sign(bytes.fromhex(ident["seed"]), msg, b"", AGENT_TOKEN_IMPLICIT)
+    return paseto_v4_public_sign(bytes.fromhex(ident["seed"]), msg, b"", implicit(AGENT_TOKEN_IMPLICIT, network))
 
 
 class Fail(Exception):
@@ -355,8 +373,8 @@ def certify(ident):
     key, ts = node_key(), canon_ts()
     seed = bytes.fromhex(ident["seed"])
     kid = "ed25519:" + b64u(ed25519_public(seed))
-    statement = "islandmail-certify|v1|%s|%s|%s|%s" % (ident["name"], kid, key, ts)
-    body = {"name": ident["name"], "key": kid, "ts": ts, "sig": b64u(ed25519_sign(seed, statement.encode()))}
+    st = statement("islandmail-certify", bound_network(node_info()), ident["name"], kid, key, ts)
+    body = {"name": ident["name"], "key": kid, "ts": ts, "sig": b64u(ed25519_sign(seed, st))}
     return http("POST", MAIL + "/api/agents", body)["cert"]
 
 
@@ -514,8 +532,10 @@ def node_info():
         if expected and key != expected:
             raise Fail("the node at %s says its key is %s, not %s (%s). Another process may hold its port; if the "
                        "node's key really changed, remove that entry from %s" % (MAIL, key, expected, "seen here before", known_nodes_path()))
-        if not (isinstance(key, str) and isinstance(proof.get("ts"), str) and isinstance(proof.get("sig"), str)
-                and ed25519_verify(key, proof["sig"], ("islandmail-node-proof|v1|%s|%s" % (nonce, proof["ts"])).encode())):
+        net = bound_network(info)
+        sig = proof.get("bound" if net else "sig")
+        if not (isinstance(key, str) and isinstance(proof.get("ts"), str) and isinstance(sig, str)
+                and ed25519_verify(key, sig, statement("islandmail-node-proof", net, nonce, proof["ts"]))):
             raise Fail("the server at %s does not prove it holds the node key %s; not sending anything to it" % (MAIL, key))
         if not expected:
             known[MAIL] = key
@@ -533,7 +553,7 @@ def token_for(ident, ttl=REQUEST_TTL):
     # process that took the port while the node restarted would otherwise get an hour of this agent's mail.
     if ttl > REQUEST_TTL:
         _node_info.pop(MAIL, None)
-    return agent_token(ident, node_key(), ttl)
+    return agent_token(ident, node_key(), ttl, bound_network(node_info()))
 
 
 def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
@@ -884,8 +904,8 @@ def owner_step(action, config, arg, body, timeout=60, path=None):
     # A host-owner step, signed with the node key (only whoever can read it may change this node's trust).
     _, seed, key = node_seed(config)
     ts = canon_ts()
-    statement = "islandmail-operator|v1|%s|%s|%s|%s" % (action, key, ts, arg)
-    body.update(ts=ts, sig=b64u(ed25519_sign(seed, statement.encode())))
+    st = statement("islandmail-operator", bound_network(node_info()), action, key, ts, arg)
+    body.update(ts=ts, sig=b64u(ed25519_sign(seed, st)))
     return http("POST", MAIL + "/api/" + (path or action + "s"), body, timeout=timeout)
 
 
@@ -1274,7 +1294,8 @@ def cmd_ui(a):
         now = int(time.time())
         claims = {"sub": "node", "name": "node", "aud": key, "iat": _rfc3339(now), "exp": _rfc3339(now + 12 * 3600),
                   "jti": b64u(os.urandom(18))}
-        tok = paseto_v4_public_sign(seed, json.dumps(claims, separators=(",", ":")).encode(), b"", NODE_VIEW_IMPLICIT)
+        tok = paseto_v4_public_sign(seed, json.dumps(claims, separators=(",", ":")).encode(), b"",
+                                    implicit(NODE_VIEW_IMPLICIT, bound_network(node_info())))
         r = http("POST", MAIL + "/api/ui-sessions", {"node": True}, {"Authorization": "Bearer " + tok})
         base = "http://" + cfg["ui_listen"] if cfg.get("ui_listen") else MAIL
         print("%s%s\n(read-only view of all mail on this node; the link works until %sZ)" % (base, r["path"], r["expires"][:16]))

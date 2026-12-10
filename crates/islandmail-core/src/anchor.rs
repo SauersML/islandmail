@@ -63,8 +63,7 @@ pub fn day_of(ms: i64) -> String {
 }
 
 fn message(network: &str, node: &str, day: &str, hash: &str, ts: &str) -> Vec<u8> {
-    crate::paseto::pae(&[DOMAIN.as_bytes(), network.as_bytes(), node.as_bytes(), day.as_bytes(), hash.as_bytes(),
-                         ts.as_bytes()])
+    crate::signed(DOMAIN, network, &[node.as_bytes(), day.as_bytes(), hash.as_bytes(), ts.as_bytes()])
 }
 
 fn is_hash(h: &str) -> bool {

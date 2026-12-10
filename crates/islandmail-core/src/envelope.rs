@@ -300,7 +300,7 @@ impl Envelope {
         if v >= V2 {
             env.id = env.id_v2();
         }
-        env.sig = b64u(&node.sign(&env.signing_bytes()));
+        env.sign(node, None);
         Ok(env)
     }
 
@@ -314,14 +314,16 @@ impl Envelope {
         h.finalize().to_hex().to_string()
     }
 
-    /// The node signs the JSON of the envelope with `sig` empty. Field order is fixed by the struct and every value is
-    /// a string, number or list, so re-serializing a parsed envelope gives the same bytes on every node.
-    pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut e = self.clone();
-        e.sig.clear();
-        let mut out = SIG_CONTEXT.to_vec();
-        out.extend(serde_json::to_vec(&e).expect("json"));
-        out
+    /// The node signs the JSON of the envelope with `sig` empty (`crate::signed` for `network`, or v1). Field order is
+    /// fixed by the struct and every value is a string, number or list, so re-serializing a parsed envelope gives the
+    /// same bytes on every node.
+    pub fn signing_bytes(&self, network: Option<&str>) -> Vec<u8> {
+        let json = serde_json::to_vec(&Envelope { sig: String::new(), ..self.clone() }).expect("json");
+        network.map_or_else(|| [SIG_CONTEXT, &json].concat(), |n| crate::signed("islandmail/envelope", n, &[&json]))
+    }
+
+    pub fn sign(&mut self, node: &Seed, network: Option<&str>) {
+        self.sig = b64u(&node.sign(&self.signing_bytes(network)));
     }
 
     pub fn day(&self) -> &str {
@@ -395,15 +397,16 @@ impl Envelope {
     /// What any trusted node checks before keeping and forwarding an envelope it may not be able to read: framing,
     /// sizes, time and the writing node's signature and membership.
     pub fn check(&self, members: &MemberList, now_ms: i64) -> Result<()> {
-        self.check_frame(now_ms)?;
+        self.check_frame(members, now_ms)?;
         if !members.is_node(&parse_key(&self.node)?) {
             bail!("written by a node that is not a member");
         }
         Ok(())
     }
 
-    /// `check` without the membership of the writing node: framing, sizes, time and the node's signature.
-    pub fn check_frame(&self, now_ms: i64) -> Result<()> {
+    /// `check` without the membership of the writing node: framing, sizes, time and the node's signature, in a form
+    /// `members` takes.
+    pub fn check_frame(&self, members: &MemberList, now_ms: i64) -> Result<()> {
         // v1 dated before V1_CLOSES stays readable for good; v2 is read by every build that writes either.
         let kem_ct = match self.v {
             V1 => 0,
@@ -453,7 +456,7 @@ impl Envelope {
         }
         let node = parse_key(&self.node)?;
         let sig = b64u_decode(&self.sig).ok_or_else(|| anyhow!("bad sig"))?;
-        if !keys::verify(&node, &self.signing_bytes(), &sig) {
+        if members.signed_by(&node, &sig, |n| self.signing_bytes(n)).is_none() {
             bail!("node signature does not verify");
         }
         Ok(())
@@ -765,7 +768,7 @@ mod tests {
         let w = world();
         let now = crate::now_millis();
         let resign = |mut e: Envelope| {
-            e.sig = b64u(&w.node.sign(&e.signing_bytes()));
+            e.sig = b64u(&w.node.sign(&e.signing_bytes(None)));
             e
         };
         let base = env(&w, "a.alice", "all", Mode::Members);
@@ -805,8 +808,24 @@ mod tests {
         if e.v >= V2 {
             e.id = e.id_v2();
         }
-        e.sig = b64u(&w.node.sign(&e.signing_bytes()));
+        e.sig = b64u(&w.node.sign(&e.signing_bytes(None)));
         e
+    }
+
+    #[test]
+    fn the_node_signature_binds_the_network() {
+        let w = world();
+        let now = crate::now_millis();
+        let mut e = hybrid_env(&w, &[OpeningKey::identity(&w.node).target()]);
+        e.sign(&w.node, Some(&w.members.network));
+        e.check(&w.members, now).unwrap();
+        let other = MemberList { network: b64u(&crate::random_bytes::<32>()), ..w.members.clone() };
+        assert!(e.check(&other, now).unwrap_err().to_string().contains("signature"), "replayed onto another network");
+        let mut strict = w.members.clone();
+        strict.network_bound_only = true;
+        e.check(&strict, now).unwrap();
+        e.sign(&w.node, None);
+        assert!(e.check(&strict, now).is_err() && e.check(&w.members, now).is_ok());
     }
 
     #[test]
@@ -815,19 +834,19 @@ mod tests {
         let now = crate::now_millis();
         let node2 = Seed::generate();
         let good = hybrid_env(&w, &[OpeningKey::identity(&w.node).target()]);
-        good.check_frame(now).unwrap();
+        good.check_frame(&w.members, now).unwrap();
         // The honest ciphertext under another node's junk slots, re-signed by it, keeping the honest id.
         let mut copy = good.clone();
         copy.node = fmt_key(&node2.public());
         let junk = hybrid_env(&w, &[OpeningKey::identity(&Seed::generate()).target()]);
         copy.keys = junk.keys.clone();
         copy.epk = junk.epk.clone();
-        copy.sig = b64u(&node2.sign(&copy.signing_bytes()));
-        assert!(copy.check_frame(now).unwrap_err().to_string().contains("id is not the hash"));
+        copy.sig = b64u(&node2.sign(&copy.signing_bytes(None)));
+        assert!(copy.check_frame(&w.members, now).unwrap_err().to_string().contains("id is not the hash"));
         // With the id it must carry, it is another envelope and the honest one keeps its own.
         copy.id = copy.id_v2();
-        copy.sig = b64u(&node2.sign(&copy.signing_bytes()));
-        copy.check_frame(now).unwrap();
+        copy.sig = b64u(&node2.sign(&copy.signing_bytes(None)));
+        copy.check_frame(&w.members, now).unwrap();
         assert_ne!(copy.id, good.id);
         assert!(copy.open_for([&w.node]).unwrap().is_none());
         // Any change to a signed field changes the id.
@@ -852,7 +871,7 @@ mod tests {
         }
         // The same JSON on every node, slot ciphertexts included.
         let back: Envelope = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
-        assert_eq!(back.signing_bytes(), e.signing_bytes());
+        assert_eq!(back.signing_bytes(None), e.signing_bytes(None));
         // Slots: a power of two, each with a ciphertext of the same length; one to four recipients look alike.
         for (n, slots) in [(1, 4), (2, 4), (4, 4), (5, 8)] {
             let targets: Vec<Target> = (0..n).map(|_| id(&Seed::generate()).target()).collect();
@@ -945,7 +964,7 @@ mod tests {
         let closes = crate::versions::v1_closes_ms();
         let dated = |ms: i64, mut e: Envelope| { e.ts = crate::ts_from_millis(ms); resigned(&w, e) };
         let late = dated(closes, env(&w, "a.alice", "all", Mode::Members));
-        assert!(late.check_frame(closes).unwrap_err().to_string().contains("v1 closed"));
+        assert!(late.check_frame(&w.members, closes).unwrap_err().to_string().contains("v1 closed"));
         assert!(late.check(&w.members, closes + 1).is_err());
         dated(closes - 1, env(&w, "a.alice", "all", Mode::Members)).check(&w.members, closes + 1).unwrap();
         dated(closes, hybrid_env(&w, &[OpeningKey::identity(&w.node).target()])).check(&w.members, closes).unwrap();
@@ -1018,7 +1037,7 @@ mod tests {
         let wire = serde_json::to_string(&e).unwrap();
         let back: Envelope = serde_json::from_str(&wire).unwrap();
         assert_eq!(back, e);
-        assert_eq!(back.signing_bytes(), e.signing_bytes());
+        assert_eq!(back.signing_bytes(None), e.signing_bytes(None));
         let (v, o) = back.verify(&w.members, &pinned(&w.members), crate::now_millis(), [&w.node]).unwrap();
         assert_eq!(v.sender_sub, "agent:a.alice@test");
         assert_eq!(o.body.text, "hi from a.alice");
@@ -1032,7 +1051,7 @@ mod tests {
         let mut e = env(&w, "a.alice", "all", Mode::Members);
         let stranger = Seed::generate();
         e.node = fmt_key(&stranger.public());
-        e.sig = b64u(&stranger.sign(&e.signing_bytes()));
+        e.sig = b64u(&stranger.sign(&e.signing_bytes(None)));
         assert!(e.check(&w.members, now).unwrap_err().to_string().contains("not a member"));
         // public field changed after the node signed
         let mut e = env(&w, "a.alice", "all", Mode::Members);
@@ -1046,7 +1065,7 @@ mod tests {
         // the same ciphertext under another node's or time's signature does not open (bound as associated data)
         let mut e = env(&w, "a.alice", "all", Mode::Members);
         e.ts = crate::ts_from_millis(now - 5);
-        e.sig = b64u(&w.node.sign(&e.signing_bytes()));
+        e.sig = b64u(&w.node.sign(&e.signing_bytes(None)));
         e.check(&w.members, now).unwrap();
         assert!(e.open_for([&w.node]).is_err());
     }
@@ -1097,8 +1116,8 @@ mod tests {
         l.validate().unwrap();
         let now = crate::now_millis();
         let ts = crate::ts_from_millis(now - 1000);
-        let mac_cert = Cert::issue(&mac, "dana", &dana.public(), &ts);
-        let pod_cert = Cert::issue(&pod, "dana", &dana.public(), &ts);
+        let mac_cert = Cert::issue(&mac, None, "dana", &dana.public(), &ts);
+        let pod_cert = Cert::issue(&pod, None, "dana", &dana.public(), &ts);
         let none = |_: &Cert| None;
 
         // A cert from a pinned node within its namespace is accepted, from the envelope alone.
@@ -1117,16 +1136,16 @@ mod tests {
         }
 
         // Out of namespace: ops's node cannot vouch for eng.x, nor can an untrusted node.
-        let rogue = Cert::issue(&ops, "eng.x", &bob.public(), &ts);
+        let rogue = Cert::issue(&ops, None, "eng.x", &bob.public(), &ts);
         assert!(!l.accepts(&rogue));
-        assert!(!l.accepts(&Cert::issue(&Seed::generate(), "dana", &bob.public(), &ts)));
+        assert!(!l.accepts(&Cert::issue(&Seed::generate(), None, "dana", &bob.public(), &ts)));
         let agents = l.agents(std::slice::from_ref(&rogue), &none, now);
         assert!(members::named(&agents, "eng.x").next().is_none());
         assert!(certified_env(&l, &agents, &ops, "eng.x", &bob, "all", Mode::Members, crate::now_ts(), Some(rogue))
             .verify(&l, &agents, now, [&ops]).is_err());
 
         // A pin takes precedence: a cert for a pinned name with another key does not count.
-        let squat = Cert::issue(&mac, "b.carol", &bob.public(), &ts);
+        let squat = Cert::issue(&mac, None, "b.carol", &bob.public(), &ts);
         let mut l2 = l.clone();
         l2.nodes[0].names.push("b.".into());
         let agents = l2.agents(&[squat], &none, now);

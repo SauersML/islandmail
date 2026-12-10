@@ -597,9 +597,9 @@ impl Ctx {
         // Only records of identities this node may wrap to: a member node minting identities cannot fill the table.
         let known = node.known_identities();
         for record in trust.kems.iter().take(MAX_KEMS) {
-            let checked = record.verify().and_then(|(key, _)| {
+            let checked = record.verify(&node.members.read().unwrap()).and_then(|(key, _, bound)| {
                 anyhow::ensure!(known.contains(&key), "not an identity this node knows");
-                node.store.put_identity_kem(record)
+                node.store.put_identity_kem(record, bound)
             });
             if let Err(e) = checked {
                 tracing::debug!("refused an ML-KEM key record from {}: {e:#}", peer.fmt_short());
@@ -1087,7 +1087,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("islandmail-join-cap-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
         std::fs::create_dir(&dir)?;
         let key = Seed::generate();
-        let list = islandmail_core::MemberList {
+        let list = islandmail_core::MemberList { network_bound_only: false,
             v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: Default::default(),
             nodes: vec![NodeEntry { name: "n0".into(), key: fmt_key(&key.public()), addrs: vec![], names: vec![] }],
         };
@@ -1221,7 +1221,7 @@ mod tests {
         }
         // The network's relays come first; a node's config adds its own (n0 only when it opts in).
         let me = Seed::generate();
-        let list = islandmail_core::MemberList { v: 1, network: islandmail_core::b64u(&[1u8; 32]), seq: 1, members: vec![],
+        let list = islandmail_core::MemberList { network_bound_only: false, v: 1, network: islandmail_core::b64u(&[1u8; 32]), seq: 1, members: vec![],
             nodes: vec![NodeEntry { name: "n".into(), key: fmt_key(&me.public()), addrs: vec![], names: vec![] }],
             relays: vec![custom.into()] };
         assert_eq!(relay_entries(&list, &[]), vec![custom.to_string()]);
@@ -1242,7 +1242,7 @@ mod tests {
         let keys = [Seed::generate(), Seed::generate()];
         let agents = [Seed::generate(), Seed::generate()];
         let network = islandmail_core::b64u(&islandmail_core::random_bytes::<32>());
-        let list = islandmail_core::MemberList {
+        let list = islandmail_core::MemberList { network_bound_only: false,
             v: 1, network: network.clone(), seq: 1,
             members: vec![islandmail_core::Member { name: "a1".into(), sub: "agent:a1".into(), key: fmt_key(&agents[1].public()) }],
             nodes: keys.iter().enumerate().map(|(i, key)| NodeEntry {
@@ -1272,7 +1272,7 @@ mod tests {
         }
         std::fs::write(&file, serde_json::to_vec(&with_relay)?)?;
         let (sender, _) = &hosts[0];
-        let tok = islandmail_core::agent_token::mint(&agents[0], "a0", "agent:a0", &sender.seed.public(), islandmail_core::now_millis(), 60);
+        let tok = islandmail_core::agent_token::mint(&agents[0], None, "a0", "agent:a0", &sender.seed.public(), islandmail_core::now_millis(), 60);
         let who = sender.verify(&tok).map_err(|e| anyhow::anyhow!(e.message))?;
         // A v2-only writer holds mail until it has every reader's ML-KEM key (node 1's, from a sync).
         let mail = tokio::time::timeout(Duration::from_secs(30), async {
@@ -1294,7 +1294,7 @@ mod tests {
             anyhow::Ok(())
         }).await.context("the mail did not cross the relay")??;
         let (reader, net) = &hosts[1];
-        let tok = islandmail_core::agent_token::mint(&agents[1], "a1", "agent:a1", &reader.seed.public(), islandmail_core::now_millis(), 60);
+        let tok = islandmail_core::agent_token::mint(&agents[1], None, "a1", "agent:a1", &reader.seed.public(), islandmail_core::now_millis(), 60);
         let who = reader.verify(&tok).map_err(|e| anyhow::anyhow!(e.message))?;
         assert_eq!(reader.store.get(1, &who)?.unwrap().text.as_deref(), Some("relay delivery"));
         // The default node answers in v2 too: node 0's ML-KEM keys reached it.
@@ -1302,7 +1302,7 @@ mod tests {
             .map_err(|e| anyhow::anyhow!(e.message))?;
         let back: Envelope = serde_json::from_str(&reader.store.envelopes(std::slice::from_ref(&answer.row.env_id))?[0])?;
         assert_eq!(back.v, islandmail_core::envelope::V2);
-        let a0 = sender.verify(&islandmail_core::agent_token::mint(&agents[0], "a0", "agent:a0", &sender.seed.public(),
+        let a0 = sender.verify(&islandmail_core::agent_token::mint(&agents[0], None, "a0", "agent:a0", &sender.seed.public(),
                                                                     islandmail_core::now_millis(), 60))
             .map_err(|e| anyhow::anyhow!(e.message))?;
         let got = tokio::time::timeout(Duration::from_secs(30), async {
@@ -1324,7 +1324,7 @@ mod tests {
         let hybrid = reply.hybrid_key.context("peer did not publish a hybrid encryption key")?;
         let target = hybrid.verify(remote.id().as_bytes(), &network, islandmail_core::now_millis())?;
         assert_eq!(islandmail_core::b64u(&target.x), record.x25519, "the same epoch X25519 key in both records");
-        let published: Vec<_> = reply.kems.iter().map(|r| r.verify().map(|(k, _)| k)).collect::<Result<_>>()?;
+        let published: Vec<_> = reply.kems.iter().map(|r| r.verify(&hosts[0].1.node.members.read().unwrap()).map(|(k, ..)| k)).collect::<Result<_>>()?;
         assert!(published.contains(&reader.seed.public()) && published.contains(&agents[1].public()));
         let certs = reply.certs;
         assert!(certs.iter().any(|c| c.name == "a1"));
@@ -1363,7 +1363,7 @@ mod tests {
     #[test]
     fn get_answers_stay_within_the_byte_budget() {
         let me = Seed::generate();
-        let list = islandmail_core::MemberList {
+        let list = islandmail_core::MemberList { network_bound_only: false,
             v: 1,
             network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()),
             seq: 1,
@@ -1468,7 +1468,7 @@ mod tests {
         use crate::node::tests::envelope_dated;
         let (a, b, c, dana) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
         let addrs = [free_udp(), String::new(), free_udp()];
-        let list = islandmail_core::MemberList {
+        let list = islandmail_core::MemberList { network_bound_only: false,
             v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
             nodes: [&a, &b, &c].iter().zip(&addrs).enumerate().map(|(i, (s, addr))| NodeEntry {
                 name: format!("n{i}"), key: fmt_key(&s.public()), addrs: if addr.is_empty() { vec![] } else { vec![addr.clone()] },
@@ -1476,7 +1476,7 @@ mod tests {
         };
         let now = islandmail_core::now_millis();
         let day = 86_400_000;
-        let cert = islandmail_core::Cert::issue(&a, "dana", &dana.public(), &islandmail_core::ts_from_millis(now - 10 * day));
+        let cert = islandmail_core::Cert::issue(&a, None, "dana", &dana.public(), &islandmail_core::ts_from_millis(now - 10 * day));
         let nodes = running(&[list.clone(), list.clone()], &[a.clone(), c.clone()], std::slice::from_ref(&cert)).await?;
         let (na, nc) = (&nodes[0].0, &nodes[1].0);
         let net = &list.network;
@@ -1521,7 +1521,7 @@ mod tests {
         let addrs = [free_udp(), free_udp()];
         let entry = |i: usize, s: &Seed, addrs: Vec<String>, names: Vec<String>| NodeEntry {
             name: format!("n{i}"), key: fmt_key(&s.public()), addrs, names };
-        let base = islandmail_core::MemberList {
+        let base = islandmail_core::MemberList { network_bound_only: false,
             v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
             nodes: vec![entry(0, &a, vec![addrs[0].clone()], vec![]), entry(1, &c, vec![addrs[1].clone()], vec!["olga".into()])],
         };
@@ -1529,7 +1529,7 @@ mod tests {
         wide.nodes.extend(extra.iter().enumerate().map(|(i, s)| entry(i + 2, s, vec![], vec![])));
         let now = islandmail_core::now_millis();
         let day = 86_400_000;
-        let cert = islandmail_core::Cert::issue(&c, "olga", &olga.public(), &islandmail_core::ts_from_millis(now - 10 * day));
+        let cert = islandmail_core::Cert::issue(&c, None, "olga", &olga.public(), &islandmail_core::ts_from_millis(now - 10 * day));
         let nodes = running(&[base.clone(), wide], &[a, c], std::slice::from_ref(&cert)).await?;
         let (na, nc) = (&nodes[0].0, &nodes[1].0);
         let d = islandmail_core::anchor::day_of(now - 3 * day);
@@ -1554,7 +1554,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("members.json");
         let network = islandmail_core::b64u(&islandmail_core::random_bytes::<32>());
-        let list = |seq: u64, with_alice: bool| islandmail_core::MemberList {
+        let list = |seq: u64, with_alice: bool| islandmail_core::MemberList { network_bound_only: false,
             v: 1, network: network.clone(), seq,
             members: if with_alice {
                 vec![islandmail_core::Member { name: "a.alice".into(), sub: "agent:a.alice".into(), key: fmt_key(&alice.public()) }]
@@ -1569,7 +1569,7 @@ mod tests {
         let store = Store::open(&dir.join("mail.sqlite")).unwrap();
         store.bind_roster(&me.public(), &list(1, true)).unwrap();
         let node = Arc::new(Node::new(store, list(1, true), me.clone(), Opts::default(), tx));
-        let tok = islandmail_core::agent_token::mint(&alice, "a.alice", "agent:a.alice", &me.public(), islandmail_core::now_millis(), 600);
+        let tok = islandmail_core::agent_token::mint(&alice, None, "a.alice", "agent:a.alice", &me.public(), islandmail_core::now_millis(), 600);
         let who = node.verify(&tok).unwrap();
         let mut trust = node.trust.subscribe();
         trust.mark_unchanged();

@@ -294,7 +294,9 @@ pub fn query_from(p: &HashMap<String, String>) -> Result<Query, ApiError> {
 
 /// Public facts a client needs before it can sign in: the node key (an agent token's aud) and which tokens it takes.
 /// With `?nonce=` (16-128 base64url characters) the node also proves it holds that key: `proof` is its signature over
-/// `islandmail-node-proof|v1|NONCE|TS`, so a process that took the port while the node was down cannot pass for it.
+/// `islandmail_core::statement(NODE_PROOF)` over NONCE and TS for its network (`bound`), and, until the trust file
+/// says `network_bound_only`, in the v1 form too (`sig`), so a process that took the port while the node was down
+/// cannot pass for it.
 async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Response {
     let nonce = params(&raw).remove("nonce");
     if nonce.as_ref().is_some_and(|n| !(16..=128).contains(&n.len()) || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
@@ -312,16 +314,17 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
                                  "max_lifetime_s": islandmail_core::agent_token::MAX_LIFETIME_S } });
     if let Some(n) = nonce {
         let ts = islandmail_core::now_ts();
-        let sig = s.node.seed.sign(node_proof_statement(&n, &ts).as_bytes());
-        info["proof"] = json!({ "ts": ts, "sig": islandmail_core::b64u(&sig) });
+        let sign = |net: Option<&str>| islandmail_core::b64u(&s.node.seed.sign(&islandmail_core::statement(NODE_PROOF, net, &[&n, &ts])));
+        info["proof"] = json!({ "ts": ts, "bound": sign(Some(&members.network)) });
+        if !members.network_bound_only {
+            info["proof"]["sig"] = sign(None).into();
+        }
     }
     json_resp(info, 200)
 }
 
-/// What a node signs to show a client it holds its key (GET /api/node?nonce=).
-pub fn node_proof_statement(nonce: &str, ts: &str) -> String {
-    format!("islandmail-node-proof|v1|{nonce}|{ts}")
-}
+/// The domain of what a node signs to show a client it holds its key (GET /api/node?nonce=).
+pub const NODE_PROOF: &str = "islandmail-node-proof";
 
 pub async fn blocking<T: Send + 'static>(node: &Arc<Node>, f: impl FnOnce(&Node) -> Result<T, ApiError> + Send + 'static)
                                         -> Result<T, ApiError> {
@@ -811,7 +814,7 @@ mod tests {
             let c = Claims { sub: "node".into(), name: "node".into(), aud: islandmail_core::keys::fmt_key(&node.seed.public()),
                              iat: islandmail_core::ts_from_millis(now - 1000), exp: islandmail_core::ts_from_millis(exp), nbf: None,
                              jti: islandmail_core::b64u(&islandmail_core::random_bytes::<18>()) };
-            islandmail_core::paseto::sign(seed, &serde_json::to_vec(&c).unwrap(), NODE_VIEW_IMPLICIT)
+            islandmail_core::paseto::sign(seed, &serde_json::to_vec(&c).unwrap(), NODE_VIEW_IMPLICIT.as_bytes())
         };
         let good = token(&node.seed, now + 3_600_000);
         assert!(node.verify(&good).is_err(), "a node view token is not an agent token");

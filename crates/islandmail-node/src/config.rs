@@ -60,11 +60,15 @@ pub struct Config {
     /// classical peer (an older islandmail-node) is accepted with a warning. Env ISLANDMAIL_PQ_TRANSPORT_ONLY=1 too.
     #[serde(default)]
     pub pq_transport_only: bool,
+    /// Sign certificates, revocations and key records for this network (`islandmail_core::signed`); unset: this
+    /// build's default (`WRITE_NETWORK_BOUND`). Env ISLANDMAIL_NETWORK_BOUND=1 too.
+    #[serde(default)]
+    pub network_bound: Option<bool>,
 }
 
-const KEYS: [&str; 16] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
+const KEYS: [&str; 17] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
                           "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "receipts", "relay_days",
-                          "envelope_v2_only", "pq_transport_only", "send_delay_s"];
+                          "envelope_v2_only", "pq_transport_only", "send_delay_s", "network_bound"];
 
 /// Whether env var `name` is set to a true value (1, true, yes, on).
 pub fn env_on(name: &str) -> bool {
@@ -75,6 +79,10 @@ impl Config {
     /// Config "envelope_v2_only", or ISLANDMAIL_ENVELOPE_V2_ONLY.
     pub fn v2_only(&self) -> bool {
         self.envelope_v2_only || env_on("ISLANDMAIL_ENVELOPE_V2_ONLY")
+    }
+
+    pub fn network_bound(&self) -> Option<bool> {
+        if env_on("ISLANDMAIL_NETWORK_BOUND") { Some(true) } else { self.network_bound }
     }
 
     /// Config "pq_transport_only", or ISLANDMAIL_PQ_TRANSPORT_ONLY.

@@ -8,7 +8,7 @@
 //! (GET /api/invites/joined lists the joins it has not seen), since only that agent can sign it.
 //!
 //! Host-owner steps (invite, join, accept) arrive over the loopback API signed with this node's key
-//! (`operator_statement`). The node writes its own trust file (seq + 1, other entries kept) and adopts it at once.
+//! (`OPERATOR`). The node writes its own trust file (seq + 1, other entries kept) and adopts it at once.
 //!
 //! Both strings are base58 of raw bytes (str = u8 length + UTF-8; u32 big-endian):
 //!
@@ -309,16 +309,15 @@ pub fn init(db: &rusqlite::Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What the host owner signs with the node key to ask for one step: action is invite, join, accept, invites or revoke.
-pub fn operator_statement(action: &str, node_key: &str, ts: &str, arg: &str) -> String {
-    format!("islandmail-operator|v1|{action}|{node_key}|{ts}|{arg}")
-}
+/// The domain of what the host owner signs with the node key to ask for one step (`islandmail_core::statement` over
+/// action, node key, ts, arg): action is invite, join, accept, invites or revoke.
+pub const OPERATOR: &str = "islandmail-operator";
 
 fn operator(node: &Node, body: &Value, action: &str, arg: &str) -> Result<(), ApiError> {
     let (me, ts) = (node.seed.public(), arg_str(body, "ts"));
     let ok = islandmail_core::parse_ts(ts).is_some_and(|t| (t - now_millis()).abs() <= SKEW_MS)
-        && islandmail_core::keys::verify(&me, operator_statement(action, &fmt_key(&me), ts, arg).as_bytes(),
-                                          &b64u_decode(arg_str(body, "sig")).unwrap_or_default());
+        && node.members.read().unwrap().signed_by(&me, &b64u_decode(arg_str(body, "sig")).unwrap_or_default(),
+                                                   |n| islandmail_core::statement(OPERATOR, n, &[action, &fmt_key(&me), ts, arg])).is_some();
     if ok { Ok(()) } else {
         Err(ApiError::new(401, format!("{action} requests are signed by this node's key (islandmail.py {action} --config CONFIG)")))
     }
@@ -774,7 +773,7 @@ mod tests {
 
     fn node_on(network: [u8; 32], names: &[&str]) -> Node {
         let seed = islandmail_core::keys::Seed::generate();
-        let list = MemberList { v: 1, network: b64u(&network), seq: 1, members: vec![], relays: vec![],
+        let list = MemberList { network_bound_only: false, v: 1, network: b64u(&network), seq: 1, members: vec![], relays: vec![],
             nodes: vec![NodeEntry { name: "a".into(), key: fmt_key(&seed.public()), addrs: vec!["192.0.2.7:4433".into()],
                                     names: names.iter().map(|n| n.to_string()).collect() }] };
         let tag = b64u(&islandmail_core::random_bytes::<9>());
@@ -790,9 +789,9 @@ mod tests {
 
     fn signed(n: &Node, action: &str, arg: &str, mut body: Value) -> Value {
         let ts = islandmail_core::now_ts();
-        let st = operator_statement(action, &fmt_key(&n.seed.public()), &ts, arg);
+        let st = islandmail_core::statement(OPERATOR, Some(&n.members.read().unwrap().network), &[action, &fmt_key(&n.seed.public()), &ts, arg]);
         body["ts"] = ts.into();
-        body["sig"] = b64u(&n.seed.sign(st.as_bytes())).into();
+        body["sig"] = b64u(&n.seed.sign(&st)).into();
         body
     }
 
@@ -1016,14 +1015,31 @@ mod tests {
         }
     }
     #[test]
+    fn operator_statements_are_bound_and_v1_is_refused_under_network_bound_only() {
+        let n = node_on([7u8; 32], &["alice"]);
+        let me = fmt_key(&n.seed.public());
+        let req = |net: Option<&str>, name: &str| {
+            let (ts, arg) = (islandmail_core::now_ts(), format!("{name}||alice|604800|"));
+            let st = islandmail_core::statement(OPERATOR, net, &["invite", &me, &ts, &arg]);
+            json!({ "name": name, "room": "", "from": "alice", "ttl_s": 604800, "ts": ts, "sig": b64u(&n.seed.sign(&st)) })
+        };
+        let net = n.members.read().unwrap().network.clone();
+        assert!(invite(&n, &req(Some(&net), "bob")).is_ok() && invite(&n, &req(None, "bob")).is_ok());
+        assert_eq!(invite(&n, &req(Some("another network"), "bob")).unwrap_err().status, 401);
+        n.members.write().unwrap().network_bound_only = true;
+        assert_eq!(invite(&n, &req(None, "bob")).unwrap_err().status, 401);
+        assert!(invite(&n, &req(Some(&net), "bob")).is_ok());
+    }
+
+    #[test]
     fn invites_round_trip_and_refuse_tampering_and_expiry() {
         let n = node_on([7u8; 32], &["alice"]);
         let now = now_millis();
         // Signed by hand in the v1 pipe form of an operator statement, not through `signed`.
         let make = |name: &str, room: &str| {
             let ts = islandmail_core::now_ts();
-            let st = operator_statement("invite", &fmt_key(&n.seed.public()), &ts, &format!("{name}|{room}|alice|604800|"));
-            let body = json!({ "name": name, "room": room, "from": "alice", "ttl_s": 604800, "ts": ts, "sig": b64u(&n.seed.sign(st.as_bytes())) });
+            let st = islandmail_core::statement(OPERATOR, None, &["invite", &fmt_key(&n.seed.public()), &ts, &format!("{name}|{room}|alice|604800|")]);
+            let body = json!({ "name": name, "room": room, "from": "alice", "ttl_s": 604800, "ts": ts, "sig": b64u(&n.seed.sign(&st)) });
             invite(&n, &body).unwrap()["invite"].as_str().unwrap().to_string()
         };
         let s = make("bob", "alice/plan");

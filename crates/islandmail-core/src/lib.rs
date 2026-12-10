@@ -30,6 +30,20 @@ const B64: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_encode_padding(false).with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
+/// What every islandmail signature covers: PAE(domain, network, fields…), so nothing signed for one purpose or one
+/// network verifies as another.
+pub fn signed(domain: &str, network: &str, fields: &[&[u8]]) -> Vec<u8> {
+    paseto::pae(&[&[domain.as_bytes(), network.as_bytes()][..], fields].concat())
+}
+
+/// A request statement over text fields: `signed` for `network`, or with None the v1 form `domain|v1|f1|f2…`.
+pub fn statement(domain: &str, network: Option<&str>, fields: &[&str]) -> Vec<u8> {
+    match network {
+        Some(n) => signed(domain, n, &fields.iter().map(|f| f.as_bytes()).collect::<Vec<_>>()),
+        None => format!("{domain}|v1|{}", fields.join("|")).into_bytes(),
+    }
+}
+
 /// base64url without padding (decoding accepts padding too).
 pub fn b64u(bytes: &[u8]) -> String {
     B64.encode(bytes)
@@ -123,4 +137,15 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     getrandom::getrandom(&mut b).expect("OS randomness");
     b
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn signed_binds_domain_and_network_and_statement_keeps_v1() {
+        assert_eq!(super::signed("d", "n", &[b"x"]), super::paseto::pae(&[b"d", b"n", b"x"]));
+        assert_ne!(super::signed("d", "n", &[b"x"]), super::signed("d", "m", &[b"x"]));
+        assert_eq!(super::statement("d", None, &["a", "b|c"]), b"d|v1|a|b|c");
+        assert_eq!(super::statement("d", Some("n"), &["a"]), super::signed("d", "n", &[b"a"]));
+    }
 }

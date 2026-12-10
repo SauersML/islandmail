@@ -15,7 +15,7 @@ fn node() -> &'static Node {
         for i in 0..5 {
             n.ingest(world::plain(&format!("hello {i}"), "t", now - 1000 * i, i as u8)).unwrap();
         }
-        let c = islandmail_core::Cert::issue(&world::node_a(), "c.carol", &world::carol().public(), &islandmail_core::now_ts());
+        let c = islandmail_core::Cert::issue(&world::node_a(), None, "c.carol", &world::carol().public(), &islandmail_core::now_ts());
         let _ = n.take_cert(&c);
         let blob = vec![9u8; 64];
         n.store.put_blob(&blake3::hash(&blob).to_hex(), &blob, now).unwrap();

@@ -87,6 +87,11 @@ pub struct MemberList {
     /// carries. iroh's public relays (`n0`) are not listed here; a node opts in to them in its config.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relays: Vec<String>,
+
+    /// Take only signatures bound to this network (`crate::signed`). Set once every node writes them (config
+    /// `network_bound`); builds before network binding refuse a trust file with this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_bound_only: bool,
 }
 
 pub const MAX_RELAYS: usize = 8;
@@ -161,7 +166,17 @@ impl MemberList {
     /// Whether this host trusts `c`: well formed, signed by a node on this list whose namespace covers its name.
     pub fn accepts(&self, c: &Cert) -> bool {
         self.nodes.iter().any(|n| n.key == c.node && n.covers(&c.name))
-            && c.agent_key().is_ok_and(|k| self.permits_agent_key(&c.name, &k)) && c.check().is_ok()
+            && c.agent_key().is_ok_and(|k| self.permits_agent_key(&c.name, &k)) && c.check(self).is_ok()
+    }
+
+    /// The signature forms this host takes: bound to its network, then v1 (None) until `network_bound_only`.
+    pub fn forms(&self) -> impl Iterator<Item = Option<&str>> {
+        std::iter::once(Some(self.network.as_str())).chain((!self.network_bound_only).then_some(None))
+    }
+
+    /// Some(bound) when `sig` by `key` covers `bytes(form)` for a form this host takes.
+    pub fn signed_by(&self, key: &PublicKey, sig: &[u8], bytes: impl Fn(Option<&str>) -> Vec<u8>) -> Option<bool> {
+        self.forms().find(|n| keys::verify(key, &bytes(*n), sig)).map(|n| n.is_some())
     }
 
     /// Every agent this host accepts at `at_ms`. `revoked_at(cert)` is when the cert's own node revoked its key, if
@@ -242,6 +257,7 @@ pub(crate) mod tests {
                 .map(|(i, s)| NodeEntry { name: format!("node{i}"), key: fmt_key(&s.public()), addrs: vec![], names: vec![] })
                 .collect(),
             relays: vec![],
+            network_bound_only: false,
         };
         l.validate().unwrap();
         l
@@ -279,7 +295,7 @@ pub(crate) mod tests {
         let mut l = list(&[("a.bob", &agent)], &[&home]);
         l.members[0].sub = "agent:a.reserved".into();
         l.nodes[0].names = vec!["a.".into()];
-        let accepts = |name, key| l.accepts(&Cert::issue(&home, name, &key, &crate::now_ts()));
+        let accepts = |name, key| l.accepts(&Cert::issue(&home, None, name, &key, &crate::now_ts()));
         assert!(accepts("a.bob", agent.public()));
         assert!(!accepts("a.reserved", Seed::generate().public()));
         assert!(!accepts("a.Reserved", Seed::generate().public()));

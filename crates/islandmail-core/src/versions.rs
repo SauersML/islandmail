@@ -6,6 +6,9 @@
 pub const ENVELOPE: u32 = 2;
 /// Envelope versions this build opens.
 pub const ENVELOPES_READ: [u32; 2] = [1, 2];
+/// Whether a node signs certificates, revocations and key records for its network (`crate::signed`) when its config
+/// does not say (`network_bound`). Off while networks mix releases: builds before network binding refuse them.
+pub const WRITE_NETWORK_BOUND: bool = false;
 /// When envelope v1 closes, for every node of this build at once: none writes v1 from then, and none accepts or
 /// forwards a v1 envelope dated then or later, so an envelope's version no longer tells anything about its audience.
 pub const V1_CLOSES: &str = "2027-01-15T00:00:00Z";
@@ -31,7 +34,7 @@ pub const GOSSIP_TOPIC: &str = "islandmail/local-trust/v2";
 /// The versions a node reports (GET /api/node).
 pub fn report() -> serde_json::Value {
     serde_json::json!({ "envelope": ENVELOPE, "envelopes_read": ENVELOPES_READ, "trust_file": TRUST_FILE, "store": STORE,
-                        "sync": String::from_utf8_lossy(SYNC), "v1_closes": V1_CLOSES })
+                        "sync": String::from_utf8_lossy(SYNC), "v1_closes": V1_CLOSES, "network_bound": true })
 }
 
 #[cfg(test)]

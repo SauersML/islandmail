@@ -967,8 +967,9 @@ impl Store {
     }
 
     /// Keeps an identity's self-signed ML-KEM key (checked by the caller). The first one for a key stays: an identity
-    /// derives exactly one, so another record for the same key is refused. Ok(true) when new.
-    pub fn put_identity_kem(&self, r: &islandmail_core::kem::IdentityKem) -> Result<bool> {
+    /// derives exactly one, so another record for the same key is refused; a network-bound record (`bound`) of the
+    /// same key replaces a v1 one. Ok(true) when new.
+    pub fn put_identity_kem(&self, r: &islandmail_core::kem::IdentityKem, bound: bool) -> Result<bool> {
         let db = self.db.lock().unwrap();
         let held: i64 = db.query_row("SELECT count(*) FROM identity_kems", [], |row| row.get(0))?;
         let known: Option<String> = db.query_row("SELECT record->>'mlkem' FROM identity_kems WHERE key = ?", [&r.key],
@@ -976,6 +977,9 @@ impl Store {
         match known {
             Some(k) => {
                 anyhow::ensure!(k == r.mlkem, "another ML-KEM key is already known for {}", r.key);
+                if bound {
+                    db.execute("UPDATE identity_kems SET record = ? WHERE key = ?", params![serde_json::to_string(r)?, r.key])?;
+                }
                 Ok(false)
             }
             None => {
@@ -995,13 +999,15 @@ impl Store {
     }
 
     /// The ML-KEM key an identity published, if this node has its record.
-    pub fn identity_kem(&self, key: &islandmail_core::keys::PublicKey) -> Result<Option<islandmail_core::kem::KemPublic>> {
+    pub fn identity_kem(&self, key: &islandmail_core::keys::PublicKey, list: &islandmail_core::MemberList)
+                        -> Result<Option<islandmail_core::kem::KemPublic>> {
         let db = self.db.lock().unwrap();
         let record: Option<String> = db.query_row("SELECT record FROM identity_kems WHERE key = ?",
             [islandmail_core::keys::fmt_key(key)], |row| row.get(0)).optional()?;
         drop(db);
         let Some(record) = record else { return Ok(None) };
-        let (signer, ek) = serde_json::from_str::<islandmail_core::kem::IdentityKem>(&record)?.verify()?;
+        // A v1 record once the trust file takes only bound ones counts as no record (its identity re-issues it bound).
+        let Ok((signer, ek, _)) = serde_json::from_str::<islandmail_core::kem::IdentityKem>(&record)?.verify(list) else { return Ok(None) };
         anyhow::ensure!(signer == *key, "stored ML-KEM key record is for another key");
         Ok(Some(ek))
     }
@@ -1017,9 +1023,14 @@ impl Store {
     /* Certificates, keyed by (issuing node, agent key): one node's certificate never displaces another's. */
 
     /// Ok(true) when new. A second certificate from the same node for the same key is ignored, and so is anything
-    /// past MAX_CERTS_PER_NODE from one node, so no node can crowd out the others'.
+    /// past MAX_CERTS_PER_NODE from one node, so no node can crowd out the others'; except that a network-bound one
+    /// replaces the same node's v1 certificate for that key and name.
     pub fn put_cert(&self, c: &islandmail_core::Cert) -> Result<bool> {
         let db = self.db.lock().unwrap();
+        if c.bound() && db.execute("UPDATE certs SET json = ? WHERE node = ? AND key = ? AND lname = ? AND json->>'v' = 1",
+                                   params![serde_json::to_string(c)?, c.node, c.key, norm(&c.name)])? > 0 {
+            return Ok(true);
+        }
         let held: i64 = db.query_row("SELECT count(*) FROM certs WHERE node = ?", [&c.node], |r| r.get(0))?;
         anyhow::ensure!(held < MAX_CERTS_PER_NODE, "this node already holds {MAX_CERTS_PER_NODE} certificates from {}", c.node);
         Ok(db.execute("INSERT OR IGNORE INTO certs (node, key, lname, json) VALUES (?, ?, ?, ?)",
@@ -1041,6 +1052,11 @@ impl Store {
             Some(name) => self.trust_rows("certs", &format!("{eligible} AND lname = ?2"), &[&at_ms, &norm(name)], -1),
             None => self.trust_rows("certs", eligible, &[&at_ms], -1),
         }
+    }
+
+    /// `node`'s v1 (unbound) rows of `table` (certs or revocations).
+    pub fn v1_trust<T: serde::de::DeserializeOwned>(&self, table: &str, node: &str) -> Result<Vec<T>> {
+        self.trust_rows(table, "WHERE node = ? AND json->>'v' = 1", &[&node], -1)
     }
 
     pub fn cert(&self, node: &str, key: &str) -> Result<Option<islandmail_core::Cert>> {
@@ -1069,13 +1085,15 @@ impl Store {
         anyhow::ensure!(held < MAX_CERTS_PER_NODE, "this node already holds {MAX_CERTS_PER_NODE} revocations from {}", r.node);
         Ok(db.execute("INSERT INTO revocations (node, key, ts, json) VALUES (?, ?, ?, ?)
                        ON CONFLICT (node, key) DO UPDATE SET ts = excluded.ts, json = excluded.json
-                       WHERE excluded.ts < revocations.ts",
+                       WHERE excluded.ts < revocations.ts
+                          OR (excluded.ts = revocations.ts AND revocations.json->>'v' = 1 AND excluded.json->>'v' = 2)",
                       params![r.node, r.key, r.ts_ms(), serde_json::to_string(r)?])? > 0)
     }
 
     /// Consume the owner's signed timestamp and revoke this generation in one durable transaction.
     /// Returning None means the same or a newer request has already been applied to this name.
-    pub fn revoke_local(&self, seed: &islandmail_core::keys::Seed, name: &str, signed_ms: i64) -> Result<Option<Vec<islandmail_core::Revocation>>> {
+    pub fn revoke_local(&self, seed: &islandmail_core::keys::Seed, network: Option<&str>, name: &str, signed_ms: i64)
+                        -> Result<Option<Vec<islandmail_core::Revocation>>> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         let name = norm(name);
@@ -1096,7 +1114,7 @@ impl Store {
         for raw in certs {
             let c: islandmail_core::Cert = serde_json::from_str(&raw)?;
             if islandmail_core::parse_ts(&c.issued).context("invalid stored issuance time")? > signed_ms { continue; }
-            let r = islandmail_core::Revocation::sign(seed, &c.name, &c.agent_key()?, &now);
+            let r = islandmail_core::Revocation::sign(seed, network, &c.name, &c.agent_key()?, &now);
             Self::insert_revocation(&tx, &r)?;
             out.push(r);
         }
@@ -2191,8 +2209,8 @@ mod tests {
         let ts = islandmail_core::now_ts();
         for issuer in &issuers {
             let key = Seed::generate().public();
-            store.put_cert(&islandmail_core::Cert::issue(issuer, "x", &key, &ts))?;
-            store.put_revocation(&islandmail_core::Revocation::sign(issuer, "x", &key, &ts))?;
+            store.put_cert(&islandmail_core::Cert::issue(issuer, None, "x", &key, &ts))?;
+            store.put_revocation(&islandmail_core::Revocation::sign(issuer, None, "x", &key, &ts))?;
         }
         let (certs, revs, more) = store.sync_trust(None, 1)?;
         assert!(more && certs.len() == 1 && revs.len() == 1);
@@ -2215,14 +2233,14 @@ mod tests {
         let path = std::env::temp_dir().join(format!("revoke-{}.sqlite", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
         let now = islandmail_core::now_millis();
         let store = Store::open(&path)?;
-        assert!(store.revoke_local(&node, "x", now)?.unwrap().is_empty());
+        assert!(store.revoke_local(&node, None, "x", now)?.unwrap().is_empty());
         drop(store);
         let store = Store::open(&path)?;
-        let cert = islandmail_core::Cert::issue(&node, "x", &key.public(), &islandmail_core::ts_from_millis(now + 2));
+        let cert = islandmail_core::Cert::issue(&node, None, "x", &key.public(), &islandmail_core::ts_from_millis(now + 2));
         store.put_cert(&cert)?;
-        assert!(store.revoke_local(&node, "X", now)?.is_none());
-        assert!(store.revoke_local(&node, "x", now + 1)?.unwrap().is_empty());
-        assert_eq!(store.revoke_local(&node, "x", now + 2)?.unwrap().len(), 1);
+        assert!(store.revoke_local(&node, None, "X", now)?.is_none());
+        assert!(store.revoke_local(&node, None, "x", now + 1)?.unwrap().is_empty());
+        assert_eq!(store.revoke_local(&node, None, "x", now + 2)?.unwrap().len(), 1);
         drop(store);
         std::fs::remove_file(path)?;
         Ok(())
@@ -2231,7 +2249,7 @@ mod tests {
     #[test]
     fn store_rejects_network_switches_and_local_trust_rollback() {
         let key = islandmail_core::keys::Seed::generate().public();
-        let mut list = islandmail_core::MemberList { v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()),
+        let mut list = islandmail_core::MemberList { network_bound_only: false, v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()),
             seq: 1, members: vec![], nodes: vec![islandmail_core::NodeEntry { name: "me".into(),
                     key: islandmail_core::keys::fmt_key(&key), addrs: vec![], names: vec![] }], relays: vec![] };
         let path = std::env::temp_dir().join(format!("islandmail-node-store-{}.sqlite", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));

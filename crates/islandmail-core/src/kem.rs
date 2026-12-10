@@ -10,7 +10,7 @@ use ml_kem::{Decapsulate, DecapsulationKey, EncapsulationKey, KeyExport, MlKem10
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::keys::{self, fmt_key, parse_key, PublicKey, Seed};
+use crate::keys::{fmt_key, parse_key, PublicKey, Seed};
 use crate::{b64u, b64u_decode};
 
 /// Encapsulation (public) key bytes.
@@ -132,9 +132,9 @@ impl Seed {
         KemSecret::derive(IDENTITY_CONTEXT, self.bytes())
     }
 
-    /// The signed record of this identity's ML-KEM key, for peers to wrap to it.
-    pub fn kem_record(&self) -> IdentityKem {
-        IdentityKem::issue(self)
+    /// The signed record of this identity's ML-KEM key, for peers to wrap to it: bound to `network`, or v1.
+    pub fn kem_record(&self, network: Option<&str>) -> IdentityKem {
+        IdentityKem::issue(self, network)
     }
 }
 
@@ -151,18 +151,22 @@ pub struct IdentityKem {
 }
 
 impl IdentityKem {
-    pub fn issue(seed: &Seed) -> Self {
+    pub fn issue(seed: &Seed, network: Option<&str>) -> Self {
         let mut r = IdentityKem { key: fmt_key(&seed.public()), mlkem: b64u(seed.kem().public().bytes()), sig: String::new() };
-        r.sig = b64u(&seed.sign(&r.statement()));
+        r.sig = b64u(&seed.sign(&r.bytes(network)));
         r
     }
 
-    fn statement(&self) -> Vec<u8> {
-        crate::paseto::pae(&[b"islandmail/identity-mlkem1024/v2", self.key.as_bytes(), self.mlkem.as_bytes()])
+    /// `crate::signed`, or for v1 the same PAE without the network.
+    fn bytes(&self, network: Option<&str>) -> Vec<u8> {
+        const D: &str = "islandmail/identity-mlkem1024/v2";
+        let f: [&[u8]; 2] = [self.key.as_bytes(), self.mlkem.as_bytes()];
+        network.map_or_else(|| crate::paseto::pae(&[D.as_bytes(), f[0], f[1]]), |n| crate::signed(D, n, &f))
     }
 
-    /// The signer and its key, if the record is canonical and signed by `key`.
-    pub fn verify(&self) -> Result<(PublicKey, KemPublic)> {
+    /// The signer, its key, and whether the record is bound to `list`'s network, if it is canonical and signed by
+    /// `key` in a form `list` takes.
+    pub fn verify(&self, list: &crate::MemberList) -> Result<(PublicKey, KemPublic, bool)> {
         let key = parse_key(&self.key)?;
         if fmt_key(&key) != self.key {
             bail!("noncanonical identity key");
@@ -173,10 +177,8 @@ impl IdentityKem {
         }
         let ek = KemPublic::from_bytes(&raw)?;
         let sig = b64u_decode(&self.sig).ok_or_else(|| anyhow!("bad ML-KEM key signature"))?;
-        if !keys::verify(&key, &self.statement(), &sig) {
-            bail!("ML-KEM key signature does not verify");
-        }
-        Ok((key, ek))
+        let bound = list.signed_by(&key, &sig, |n| self.bytes(n)).ok_or_else(|| anyhow!("ML-KEM key signature does not verify"))?;
+        Ok((key, ek, bound))
     }
 }
 
@@ -274,16 +276,23 @@ mod tests {
         assert_eq!(seed.kem().public(), seed.kem().public());
         assert_ne!(seed.kem().public(), KemSecret::derive(EPOCH_CONTEXT, seed.bytes()).public());
         assert_ne!(seed.kem().public(), Seed::generate().kem().public());
-        let r = seed.kem_record();
-        let (key, ek) = r.verify().unwrap();
-        assert_eq!((key, ek), (seed.public(), seed.kem().public()));
+        let mut l = crate::members::tests::list(&[], &[&Seed::generate()]);
+        let r = seed.kem_record(Some(&l.network));
+        assert_eq!(r.verify(&l).unwrap(), (seed.public(), seed.kem().public(), true));
         // Another identity's key under this one's name, or a changed key, does not verify.
-        let mut forged = Seed::generate().kem_record();
+        let mut forged = Seed::generate().kem_record(Some(&l.network));
         forged.key = r.key.clone();
-        assert!(forged.verify().is_err());
+        assert!(forged.verify(&l).is_err());
         let mut changed = r.clone();
         changed.mlkem = b64u(Seed::generate().kem().public().bytes());
-        assert!(changed.verify().is_err());
+        assert!(changed.verify(&l).is_err());
+        // Bound to one network: refused on another. v1: taken until network_bound_only.
+        let mut other = l.clone();
+        other.network = b64u(&crate::random_bytes::<32>());
+        assert!(r.verify(&other).is_err());
+        assert!(!seed.kem_record(None).verify(&l).unwrap().2);
+        l.network_bound_only = true;
+        assert!(seed.kem_record(None).verify(&l).is_err() && r.verify(&l).is_ok());
         assert!(KemPublic::from_bytes(&[0u8; 100]).is_err());
     }
 }
