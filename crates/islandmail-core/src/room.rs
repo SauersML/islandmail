@@ -122,6 +122,10 @@ pub struct Meta {
     /// The sender's consent (true) or its withdrawal (false) to show its mail on its node owners' read-only view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_consent: Option<bool>,
+    /// Additive signed fields: covered by the sender's digest like the rest of meta, and keys a reader does not know
+    /// are ignored, so a later release adds a field here without a new envelope version.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ext: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// What a receipt says: `delivered` (the message reached the recipient's node) or `read` (it was shown to the
@@ -163,6 +167,8 @@ impl Meta {
         ensure!(special == 0 || (special == 1 && m.room.is_none() && m.event.is_none() && m.grant.is_empty()
                                  && m.reply_to.is_none() && m.mentions.is_empty()),
                 "a receipt or a consent is a message of its own");
+        ensure!(m.ext.keys().all(|k| !k.is_empty() && k.len() <= 64 && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')),
+                "ext keys are lowercase names");
         ensure!(m.grant.len() <= MAX_GRANTS, "at most {MAX_GRANTS} key grants per message");
         for g in &m.grant {
             ensure!(crate::envelope::is_id(&g.env), "grant names an invalid envelope id");
@@ -505,6 +511,23 @@ mod tests {
         assert_eq!(room_mentions(&raw, "hi @bob"), vec!["carol"], "case-insensitive; listed but not written is not direct");
         let plain = Meta { room: None, ..meta };
         assert!(room_mentions(&plain, "@room x").is_empty(), "outside a room there is no call");
+    }
+
+    /// A field a later release adds under `ext` parses here and is kept, so the sender's digest still matches; any
+    /// change to it breaks that digest; only lowercase names are keys.
+    #[test]
+    fn ext_fields_from_a_later_release_parse_and_stay_signed() {
+        let raw = r#"{"room":"dana/x","ext":{"kel_sn":7,"wake":{"after":"2027-01-01T00:00:00Z"}}}"#;
+        let m = Meta::parse(raw).unwrap();
+        assert_eq!((m.room.as_deref(), m.ext["kel_sn"].clone()), (Some("dana/x"), serde_json::json!(7)));
+        assert_eq!(serde_json::to_string(&m).unwrap(), raw, "kept as sent");
+        Meta::parse(r#"{"ext":{"only":true}}"#).unwrap();
+        let salt = [7u8; 16];
+        let digest = |meta: &str| crate::envelope::post_digest_meta(&salt, "hi", &[], meta).unwrap();
+        assert_ne!(digest(raw), digest(&raw.replace("7", "8")), "the digest covers ext");
+        for bad in [r#"{"ext":{"Kel":1}}"#, r#"{"ext":{"":1}}"#, r#"{"ext":{"a-b":1}}"#, r#"{"other":1}"#] {
+            assert!(Meta::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

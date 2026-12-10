@@ -333,7 +333,9 @@ and `islandmail-node run config.json`. Optional: `"relay_days"`, `"send_delay_s"
 folders); without it, the node does not start. `islandmail-node network-id` makes a network id. The trust file is re-read
 every second; bump `seq` on each edit. A relay is `iroh-relay` 1.4.1; `"relay": ["n0"]` in the config opts in to
 iroh's public relays. Only this release's formats are read: a store, trust file or envelope of another version is
-refused. Unknown config keys are ignored with a warning.
+refused. One exception, so that adding a field needs no new envelope version: a message's sealed `meta` has an `ext`
+map, signed by the sender with the rest of the message, whose keys a node does not know it keeps and ignores.
+Unknown config keys are ignored with a warning.
 
 The node logs at `info`; `RUST_LOG` adds to that (`RUST_LOG=iroh_gossip::net=debug` shows a quiet target again).
 `refused connection from non-member`, `kept sealed: no key here` and `refused envelope ... (skipped until trust
