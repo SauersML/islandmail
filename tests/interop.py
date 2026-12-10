@@ -109,8 +109,8 @@ def main():
         check("a gets bob's receipt from the older node", delivered("a", "bob"))
         check("the older node gets alice's receipt from a", delivered("b", "alice"))
         check("a gets carol's receipt from c", delivered("a", "carol"))
-        fetched = "SELECT count(*) FROM receipts_out WHERE node = '%s' AND acked = 1" % pub["a"]
-        got, _ = wait_for(lambda: json.loads(run(new_bin, "query", os.path.join(work, "c.json"), fetched))[0] > 0 or None,
+        fetched = "SELECT count(*) FROM receipts_out WHERE node = '%s' AND acked = 1" % net.pub["a"]
+        got, _ = wait_for(lambda: json.loads(run(a.bin, "query", os.path.join(work, "c.json"), fetched))[0] > 0 or None,
                           timeout=30, every=1)
         check("a fetched it from c in sync (and acknowledged it with the next)", got)
 
