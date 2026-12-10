@@ -121,6 +121,9 @@ struct Resp {
     /// For `receipts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     held: Vec<crate::store::HeldReceipt>,
+    /// For `receipts`: filler bringing every answer to RECEIPTS_ANSWER bytes.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pad: String,
 }
 
 /// The TLS key exchange peer connections use: hybrid X25519 + ML-KEM-768 (post-quantum), so recorded peer traffic
@@ -413,6 +416,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             node.receipt_node(&key);
             ack.truncate(IDS_PER_GET);
             r.held = node.store.fetch_receipts(&key, &ack, IDS_PER_GET)?;
+            pad_receipts(&mut r)?;
         }
         Req::CertsFor { issuer } => {
             (r.certs, r.revocations, r.more_trust) = node.store.sync_trust(Some(&issuer), crate::store::MAX_CERTS_PER_NODE as usize)?;
@@ -432,6 +436,20 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         }
     }
     Ok(serde_json::to_vec(&r)?)
+}
+
+/// Every `receipts` answer is this many bytes, held receipts or none, so its size shows nothing.
+const RECEIPTS_ANSWER: usize = 4 << 10;
+
+/// Keeps the held receipts that fit in RECEIPTS_ANSWER (the rest stay unacknowledged, for the next fetch) and pads.
+fn pad_receipts(r: &mut Resp) -> Result<()> {
+    r.pad = "0".into();
+    while serde_json::to_vec(r)?.len() > RECEIPTS_ANSWER {
+        anyhow::ensure!(r.held.pop().is_some(), "empty receipts answer over its size");
+    }
+    let len = serde_json::to_vec(r)?.len();
+    r.pad = "0".repeat(1 + RECEIPTS_ANSWER - len);
+    Ok(())
 }
 
 /// The stored envelopes among `ids`, in order, until `budget` bytes (at least one), and how many ids that covered.

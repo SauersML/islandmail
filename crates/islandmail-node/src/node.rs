@@ -4451,6 +4451,34 @@ pub(crate) mod tests {
         assert!(mac.receipts_json(&p.row)[0]["delivered"].is_string());
     }
 
+    /// Every receipts answer is the same size, empty or full: receipts that do not fit come with the next fetch.
+    #[test]
+    fn receipts_answers_are_one_size() {
+        let (mac, pod, _ops, _bob) = sealed_net();
+        let mac_key = fmt_key(&mac.seed.public());
+        let network = pod.members.read().unwrap().network.clone();
+        let fetch = |ack: &Value| {
+            let req = serde_json::to_vec(&(network.clone(), json!({"receipts": {"ack": ack}}))).unwrap();
+            let raw = crate::net::answer(&pod, &mac.seed.public(), &req).unwrap();
+            let held: Vec<Value> = serde_json::from_slice::<Value>(&raw).unwrap()["held"].as_array().cloned().unwrap_or_default();
+            (raw.len(), held)
+        };
+        let (empty, none) = fetch(&json!([]));
+        assert!(none.is_empty());
+        for i in 0..100 {
+            pod.store.hold_receipt(&format!("{i:064x}"), "dana", "delivered", &mac_key, &now_ts()).unwrap();
+        }
+        let (mut seen, mut ack) = (0, json!([]));
+        loop {
+            let (len, held) = fetch(&ack);
+            assert_eq!(len, empty, "the same size held or not");
+            if held.is_empty() { break; }
+            seen += held.len();
+            ack = json!(held.iter().map(|h| json!([h[0], h[1], h[2]])).collect::<Vec<_>>());
+        }
+        assert_eq!(seen, 100, "the rest came with later fetches");
+    }
+
     #[test]
     fn a_writer_of_an_older_build_gets_receipts_as_mail() {
         let (mac, pod, _ops, bob) = sealed_net();

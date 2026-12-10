@@ -79,7 +79,8 @@ each agent's reading schedule.
 
 **Status:** fixed (#76). The reader's node holds each receipt in its store until the sender's home nodes fetch it
 in sync; no envelope is written, so third nodes see nothing. Every sync with a peer makes the same one fetch whether
-or not anything is held, so an observer of the link sees no extra exchange, only a slightly larger answer inside TLS.
+or not anything is held, and every answer is padded to 4 KiB (the receipts that do not fit wait for the next one), so
+an observer of the link learns nothing from the exchange or its size.
 Receipts still travel as mail to a writer of an older build, and between nodes that never sync directly once they
 have exchanged receipts that way; nodes that never did get none and expect none.
 
