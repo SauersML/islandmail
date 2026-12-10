@@ -597,7 +597,7 @@ impl Conn {
                    else if v["node_sends"] == json!(false) { "This node sends no receipts for anyone (its config).".to_string() }
                    else { "Your node sends no read receipts for you (delivered ones still go out).".to_string() })
             }
-            "readers" => Ok(format!("{}\n{}", crate::node::UNTRUSTED, readers_text(&n.readers(me)?))),
+            "readers" => Ok(format!("{}\n{}", crate::node::UNTRUSTED, n.readers(me)?["text"].as_str().unwrap_or_default())),
             other => Err(ApiError::new(400, format!("no tool named {}", other.chars().take(80).collect::<String>()))),
         }
     }
@@ -779,7 +779,8 @@ fn capability_in(grant: &[String], cap: &str) -> bool {
 }
 
 /// Who can read the caller's mail, as `Node::readers` verifies it, in lines (the `readers` tool, after the
-/// untrusted-content notice: room ids and member names are other agents' words; and the readers summary notice).
+/// untrusted-content notice: room ids and member names are other agents' words; the readers summary notice; and
+/// `islandmail readers`, which prints what the node serves).
 pub fn readers_text(r: &Value) -> String {
     let s = |v: &Value| crate::node::one_line(v.as_str().unwrap_or("?"));
     let mut out = vec![format!("Who can read the mail of {} (node {}):", s(&r["name"]), s(&r["host"]))];

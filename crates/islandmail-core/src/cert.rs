@@ -16,14 +16,15 @@ pub const CERTIFY_SKEW_MS: i64 = 300_000;
 const CERT_CONTEXT: &[u8] = b"islandmail/agent-cert/v1\n";
 const REVOKE_CONTEXT: &[u8] = b"islandmail/agent-revoke/v1\n";
 
-/// An agent name: 1-48 of [A-Za-z0-9._-], starting with a letter, digit or '_', not ending with '.', not "all".
+/// An agent name: 1-48 of [A-Za-z0-9._-], starting with a letter, digit or '_', not ending with '.', not a reserved
+/// word: "all" (everyone), "islandmail" (the node's own notices), "room" (room addresses).
 pub fn valid_name(name: &str) -> bool {
     let b = name.as_bytes();
     b.first().is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
         && b.len() <= 48
         && b.iter().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c))
         && !name.ends_with('.')
-        && !name.eq_ignore_ascii_case("all")
+        && !["all", "islandmail", "room"].iter().any(|r| name.eq_ignore_ascii_case(r))
 }
 
 /// A namespace entry in a trust file: an exact agent name, or a prefix ending in '.' (e.g. "ops.").
@@ -192,6 +193,8 @@ mod tests {
         assert!(valid_name("eng.lead") && valid_name("alice") && valid_name("_x-1"));
         assert!(!valid_name("all") && !valid_name("ALL") && !valid_name("a.") && !valid_name(".a") && !valid_name("a/b"));
         assert!(!valid_name("") && !valid_name(&"a".repeat(49)));
+        assert!(!valid_name("islandmail") && !valid_name("IslandMail") && !valid_name("room") && !valid_name("Room"));
+        assert!(valid_name("islandmail.ops") && valid_name("rooms"));
         assert!(valid_namespace_entry("ops.") && valid_namespace_entry("alice"));
         assert!(!valid_namespace_entry("*") && !valid_namespace_entry("all") && !valid_namespace_entry("all.")
                 && !valid_namespace_entry(".") && !valid_namespace_entry("a b."));
