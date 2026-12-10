@@ -796,13 +796,19 @@ mod tests {
         body
     }
 
-    fn make(n: &Node, name: &str, room: &str) -> String {
-        make_for(n, name, room, "").unwrap()
+    /// An invite from `n`, signed as its owner would sign it.
+    fn issue(n: &Node, name: &str, room: &str, from: &str, ttl: i64, key: &str) -> Result<String, ApiError> {
+        let body = json!({ "name": name, "room": room, "from": from, "ttl_s": ttl, "key": key });
+        Ok(invite(n, &signed(n, "invite", &format!("{name}|{room}|{from}|{ttl}|{key}"), body))?["invite"].as_str().unwrap().into())
     }
 
-    fn make_for(n: &Node, name: &str, room: &str, key: &str) -> Result<String, ApiError> {
-        let body = json!({ "name": name, "room": room, "from": "alice", "ttl_s": 0, "key": key });
-        Ok(invite(n, &signed(n, "invite", &format!("{name}|{room}|alice|0|{key}"), body))?["invite"].as_str().unwrap().into())
+    fn make(n: &Node, name: &str, room: &str) -> String {
+        issue(n, name, room, "alice", 0, "").unwrap()
+    }
+
+    /// A key-less week-long invite with no room or inviting agent.
+    fn week(n: &Node, name: &str) -> String {
+        issue(n, name, "", "", 604800, "").unwrap()
     }
 
     /// A joining node's reply to `inv`, presenting `name`.
@@ -810,6 +816,11 @@ mod tests {
         let i = read_invite(inv, now_millis()).unwrap();
         encode_reply(&Reply { network: i.network, node: NodeEntry { name: name.into(), key: fmt_key(&j.seed.public()),
                               addrs: vec!["192.0.2.9:4433".into()], names: vec![] }, name: name.into(), nonce: i.nonce }, j)
+    }
+
+    /// `j` joins with `inv`, its inviting node unreachable.
+    fn join(j: &Node, inv: &str) -> Result<Value, ApiError> {
+        join_finish(j, join_prepare(j, &signed(j, "join", inv, json!({ "invite": inv })))?, Outcome::Unreachable("test".into()))
     }
 
     fn answer(a: &Node, j: &Node, reply: &str) -> Value {
@@ -824,7 +835,7 @@ mod tests {
         let r = reply_of(&b, &inv, "bob");
         assert!(r.starts_with("imr1") && r.len() <= 260, "{} chars", r.len());
         // Presented by another key than the connection's: refused.
-        let v: Value = serde_json::from_slice(&handshake(&a, &c.seed.public(), r.as_bytes())).unwrap();
+        let v = answer(&a, &c, &r);
         assert!(v["error"].as_str().unwrap().contains("another node key"), "{v}");
         let v = answer(&a, &b, &r);
         assert_eq!((v["ok"].as_bool(), v["name"].as_str(), v["room"].as_str()), (Some(true), Some("bob"), Some("alice/plan")), "{v}");
@@ -857,7 +868,7 @@ mod tests {
         assert!(answer(&a, &d, &reply_of(&d, &inv2, "carol"))["error"].as_str().unwrap().contains("already held"));
         // Key-bound: only that node may join, and the invite lasts a week (key-less: a day).
         let (e, f) = (fresh(), fresh());
-        let bound = make_for(&a, "morel,skizy", "", &fmt_key(&e.seed.public())).unwrap();
+        let bound = issue(&a, "morel,skizy", "", "alice", 0, &fmt_key(&e.seed.public())).unwrap();
         let i = read_invite(&bound, now_millis()).unwrap();
         println!("key-bound invite for two names: {} chars", bound.len());
         assert!(bound.len() <= 280 && i.for_key == Some(e.seed.public()[..4].try_into().unwrap()), "{} chars", bound.len());
@@ -868,7 +879,7 @@ mod tests {
         assert_eq!(answer(&a, &e, &reply_of(&e, &bound, "morel,skizy"))["ok"], true);
         let names = a.members.read().unwrap().node_by_key(&e.seed.public()).unwrap().names.clone();
         assert_eq!(names, vec!["morel".to_string(), "skizy".to_string()]);
-        assert!(make_for(&a, "x,x", "", "").is_err() && make_for(&a, "a.", "", "").is_err() && make_for(&a, "q", "", "ed25519:no").is_err());
+        assert!(["x,x", "a."].iter().all(|n| issue(&a, n, "", "alice", 0, "").is_err()) && issue(&a, "q", "", "alice", 0, "ed25519:no").is_err());
         // A flood from one key is cut off after a few tries.
         let d = fresh();
         let flood: Vec<Value> = (0..8).map(|_| answer(&a, &d, "imr1junk")).collect();
@@ -937,15 +948,9 @@ mod tests {
         let a = node_on([6u8; 32], &["alice"]);
         let url = "https://relay.example.org".to_string();
         a.members.write().unwrap().relays = vec![url.clone()];
-        let make = |name: &str| invite(&a, &signed(&a, "invite", &format!("{name}|||604800|"), json!({ "name": name, "ttl_s": 604800, "key": "" })))
-            .unwrap()["invite"].as_str().unwrap().to_string();
-        let join = |j: &Node, inv: &str| {
-            let plan = join_prepare(j, &signed(j, "join", inv, json!({ "invite": inv }))).map_err(|e| e.message).unwrap();
-            join_finish(j, plan, Outcome::Unreachable("test".into())).map_err(|e| e.message).unwrap()
-        };
         // A fresh host: this node alone on its trust file.
         let fresh = node_on([6u8; 32], &[]);
-        let out = join(&fresh, &make("bob"));
+        let out = join(&fresh, &week(&a, "bob")).unwrap();
         assert_eq!(fresh.members.read().unwrap().relays, vec![url.clone()]);
         assert!(out["relay"]["suggested"].as_array().unwrap().is_empty(), "{out}");
         // An existing host (it trusts another node already) keeps its relays; the inviter's are only suggested.
@@ -955,7 +960,7 @@ mod tests {
             list.nodes.push(NodeEntry { name: "x".into(), key: fmt_key(&other.public()), addrs: vec![], names: vec!["x".into()] });
             Ok(())
         }).unwrap();
-        let out = join(&old, &make("dave"));
+        let out = join(&old, &week(&a, "dave")).unwrap();
         assert!(old.members.read().unwrap().relays.is_empty());
         assert_eq!(out["relay"]["suggested"], json!([url]), "{out}");
     }
@@ -971,29 +976,20 @@ mod tests {
             list.nodes.push(NodeEntry { name: "ops".into(), key: fmt_key(&other.public()), addrs: vec![], names: vec!["ops.".into()] });
             Ok(())
         }).unwrap();
-        let inv = invite(&a, &signed(&a, "invite", "bob|||604800|", json!({ "name": "bob", "ttl_s": 604800, "key": "" })))
-            .unwrap()["invite"].as_str().unwrap().to_string();
-        let err = join_prepare(&j, &signed(&j, "join", &inv, json!({ "invite": inv }))).err().expect("refused");
+        let err = join(&j, &week(&a, "bob")).err().expect("refused");
         assert_eq!(err.status, 409, "{}", err.message);
         assert!(err.message.contains("carol"), "{}", err.message);
         // Nothing changed: the inviting node is not trusted here.
         assert!(j.members.read().unwrap().node_by_key(&a.seed.public()).is_none());
         // An inviter that claims only names nobody here holds is fine.
         let a2 = node_on([5u8; 32], &["dave"]);
-        let inv2 = invite(&a2, &signed(&a2, "invite", "bob|||604800|", json!({ "name": "bob", "ttl_s": 604800, "key": "" })))
-            .unwrap()["invite"].as_str().unwrap().to_string();
-        let plan = join_prepare(&j, &signed(&j, "join", &inv2, json!({ "invite": inv2 }))).map_err(|e| e.message).unwrap();
-        join_finish(&j, plan, Outcome::Unreachable("test".into())).map_err(|e| e.message).unwrap();
+        join(&j, &week(&a2, "bob")).unwrap();
         assert!(j.members.read().unwrap().node_by_key(&a2.seed.public()).is_some());
-    }
-
-    fn node() -> Node {
-        node_on([7u8; 32], &["alice"])
     }
 
     #[test]
     fn malformed_invites_and_replies_are_refused_without_panicking() {
-        let n = node();
+        let n = node_on([7u8; 32], &["alice"]);
         let now = now_millis();
         let inv = make(&n, "bob", "alice/plan");
         let rep = reply_of(&n, &inv, "bob");
@@ -1021,15 +1017,16 @@ mod tests {
     }
     #[test]
     fn invites_round_trip_and_refuse_tampering_and_expiry() {
-        let n = node();
+        let n = node_on([7u8; 32], &["alice"]);
         let now = now_millis();
-        let body = |name: &str, room: &str| {
+        // Signed by hand in the v1 pipe form of an operator statement, not through `signed`.
+        let make = |name: &str, room: &str| {
             let ts = islandmail_core::now_ts();
-            let arg = format!("{name}|{room}|alice|604800|");
-            let st = operator_statement("invite", &fmt_key(&n.seed.public()), &ts, &arg);
-            json!({ "name": name, "room": room, "from": "alice", "ttl_s": 604800, "ts": ts, "sig": b64u(&n.seed.sign(st.as_bytes())) })
+            let st = operator_statement("invite", &fmt_key(&n.seed.public()), &ts, &format!("{name}|{room}|alice|604800|"));
+            let body = json!({ "name": name, "room": room, "from": "alice", "ttl_s": 604800, "ts": ts, "sig": b64u(&n.seed.sign(st.as_bytes())) });
+            invite(&n, &body).unwrap()["invite"].as_str().unwrap().to_string()
         };
-        let s = invite(&n, &body("bob", "alice/plan")).unwrap()["invite"].as_str().unwrap().to_string();
+        let s = make("bob", "alice/plan");
         assert!(s.starts_with("im1") && s.len() <= 260, "{} chars: {s}", s.len());
         let inv = read_invite(&s, now).unwrap();
         assert_eq!((inv.name.as_str(), inv.room.as_deref(), inv.from.as_deref()), ("bob", Some("alice/plan"), Some("alice")));
@@ -1045,10 +1042,10 @@ mod tests {
         assert!(read_invite(&s.replace("im1", "imr1"), now).is_err());
         let rs = reply_of(&n, &s, "bob");
         assert_eq!(read_reply(&rs).unwrap().nonce, inv.nonce);
-        let plain = invite(&n, &body("bob", "")).unwrap()["invite"].as_str().unwrap().len();
+        let plain = make("bob", "").len();
         // An invite carries the network's relays (trust file) and the node's own (here n0, opted in).
         n.members.write().unwrap().relays = vec!["https://relay.example.org".into()];
-        let s2 = invite(&n, &body("dave", "")).unwrap()["invite"].as_str().unwrap().to_string();
+        let s2 = make("dave", "");
         assert_eq!(read_invite(&s2, now).unwrap().relay, vec!["n0".to_string(), "https://relay.example.org".into()]);
         println!("invite {} chars with a room, {plain} without; reply {} chars", s.len(), rs.len());
     }

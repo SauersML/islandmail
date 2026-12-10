@@ -19,6 +19,7 @@ use crate::node::{ApiError, Caller, Node};
 use crate::store::{Query, Row};
 
 const PUSH_TEXT: usize = 20_000;
+const EXPIRED: &str = "session expired or membership changed";
 const MAX_WS_FRAME: usize = 1_000_000;
 const MAX_RPCS_PER_FRAME: usize = 20;
 const MAX_SOCKETS_PER_SUB: usize = 4;
@@ -187,24 +188,24 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
     while !c.closed {
         tokio::select! {
             m = stream.next() => match m {
-                _ if !c.node.active(&c.who) => c.close(4001, "session expired or membership changed"),
+                _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
                 Some(Ok(Message::Text(t))) => c.frame(t.as_str()),
                 Some(Ok(Message::Binary(b))) => c.frame(&String::from_utf8_lossy(&b)),
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 Some(Ok(_)) => {}
             },
             ev = events.recv() => match ev {
-                _ if !c.node.active(&c.who) => c.close(4001, "session expired or membership changed"),
+                _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => { c.sync_channels(); c.flush_backlog() }
                 Err(_) => break,
             },
-            _ = trust.changed() => if !c.node.active(&c.who) { c.close(4001, "session expired or membership changed") },
+            _ = trust.changed() => if !c.node.active(&c.who) { c.close(4001, EXPIRED) },
             r = &mut replaced => match r {
                 Ok(()) => c.close(4000, "replaced by a newer connection from the same agent"),
                 Err(_) => break,
             },
             _ = tick.tick() => {
-                if !c.node.active(&c.who) { c.close(4001, "session expired or membership changed"); }
+                if !c.node.active(&c.who) { c.close(4001, EXPIRED); }
                 else if c.pending.as_ref().is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_secs(60)) {
                     c.close(4008, "push acknowledgement timed out");
                 }
@@ -338,18 +339,13 @@ impl Conn {
             }
             "notifications/initialized" => {
                 self.ready = true;
-                if self.push_allowed() {
-                    self.flush_backlog();
-                }
+                self.flush_backlog();
             }
             "featureSets/update" => {
-                let eff: Option<Vec<String>> = params["effectiveCapabilities"]
-                    .as_array()
-                    .map(|a| a.iter().take(64).map(|c| c.as_str().map(|s| s.to_string()).unwrap_or_else(|| c.to_string())).collect());
-                let denied: Vec<String> = params["deniedCapabilities"]
-                    .as_array()
-                    .map(|a| a.iter().take(64).map(|c| c.as_str().map(|s| s.to_string()).unwrap_or_else(|| c.to_string())).collect())
-                    .unwrap_or_default();
+                let caps = |k: &str| -> Option<Vec<String>> {
+                    params[k].as_array().map(|a| a.iter().take(64).map(|c| c.as_str().map(String::from).unwrap_or_else(|| c.to_string())).collect())
+                };
+                let (eff, denied) = (caps("effectiveCapabilities"), caps("deniedCapabilities").unwrap_or_default());
                 if let Some(e) = &eff {
                     if e.iter().any(|c| denied.contains(c)) {
                         return fail(self, -32602, "a capability is in both effectiveCapabilities and deniedCapabilities".into());
@@ -382,12 +378,13 @@ impl Conn {
                 if !self.channels_allowed() {
                     return fail(self, -32017, "channels are not granted".into());
                 }
-                let cid = params["channelId"].as_str().map(String::from)
-                    .or_else(|| params["address"]["room"].as_str().map(|r| format!("room:{r}")));
-                let Some(room) = cid.as_deref().and_then(|c| c.strip_prefix("room:")).map(String::from) else {
+                let room = match params["channelId"].as_str() {
+                    Some(c) => c.strip_prefix("room:"),
+                    None => params["address"]["room"].as_str(),
+                };
+                let Some((room, d)) = room.and_then(|r| self.channels.get_key_value(r)).map(|(k, d)| (k.clone(), d.clone())) else {
                     return fail(self, -32023, "unknown channel".into());
                 };
-                let Some(d) = self.channels.get(&room).cloned() else { return fail(self, -32023, "unknown channel".into()) };
                 self.open.insert(room.clone());
                 let mut r = json!({ "channel": d });
                 let limit = params["history"]["limit"].as_i64().unwrap_or(0).clamp(0, 100);
@@ -403,18 +400,17 @@ impl Conn {
                 self.flush_backlog();
             }
             "channels/close" => {
-                let room = params["channelId"].as_str().and_then(|c| c.strip_prefix("room:")).unwrap_or("").to_string();
-                let closed = self.open.remove(&room);
+                let closed = self.open.remove(channel_room(params));
                 reply(self, json!({ "closed": closed }))
             }
             "channels/publish" => {
                 if !self.channels_allowed() {
                     return fail(self, -32017, "channels are not granted".into());
                 }
-                let room = params["channelId"].as_str().and_then(|c| c.strip_prefix("room:")).unwrap_or("").to_string();
+                let room = channel_room(params);
                 let text: Vec<&str> = params["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect())
                     .unwrap_or_default();
-                match self.node.room_send(&self.who, &room, json!({ "text": text.join("\n"), "reply_to": params["replyTo"] }), None) {
+                match self.node.room_send(&self.who, room, json!({ "text": text.join("\n"), "reply_to": params["replyTo"] }), None) {
                     Ok(p) => {
                         let mut r = json!({ "delivered": true, "messageId": islandmail_core::short_id(&p.row.env_id) });
                         if let Some(sealed) = &p.sealed {
@@ -611,10 +607,9 @@ impl Conn {
         }
         // MCPL 0.5: nothing capability-dependent until the host's featureSets/update arrives; older hosts keep the
         // older meaning.
-        let v = self.version.clone().unwrap_or_else(|| "0.0".into());
-        let mut it = v.split('.').map(|x| x.parse::<i64>().unwrap_or(0));
+        let mut it = self.version.as_deref().unwrap_or("").split('.').map(|x| x.parse::<i64>().unwrap_or(0));
         let (major, minor) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
-        !(major > 0 || minor >= 5)
+        major <= 0 && minor < 5
     }
 
     fn channels_allowed(&self) -> bool {
@@ -685,16 +680,17 @@ impl Conn {
     /// MCPL RFC-001 tags and discord-parity wake flags.
     fn tags(&self, r: &Row) -> (Vec<&'static str>, Value) {
         let (addressed, mention, dm, reply) = self.address(r);
+        let to_me = addressed || mention || dm || reply;
         let mut t = vec!["mail"];
         if mention { t.push("chat:mention"); }
         if reply { t.push("chat:reply"); }
         if dm { t.extend(["chat:dm", "chat:private"]); }
-        if addressed || mention || dm || reply { t.push("chat:addressed"); } else { t.push("chat:ambient"); }
+        t.push(if to_me { "chat:addressed" } else { "chat:ambient" });
         if !dm { t.push("chat:group"); }
         t.push("chat:from-agent");
         if r.files != "[]" { t.push("chat:has-file"); }
         if r.kind == "event" { t.push("islandmail:membership"); }
-        let meta = json!({ "addressed": addressed || mention || dm || reply, "isMention": mention || reply,
+        let meta = json!({ "addressed": to_me, "isMention": mention || reply,
                            "isExplicitMention": mention, "isReplyToBot": reply, "isDM": dm, "isBot": false,
                            "room": r.room(), "kind": r.kind });
         (t, meta)
@@ -718,9 +714,9 @@ impl Conn {
         loop {
             let rows = self.node.store.cursor(&self.who.key).and_then(|cursor| {
                 let q = Query { after: Some(cursor), limit: Some(50), ..Default::default() };
-                self.node.store.query(&q, &self.who, PUSH_TEXT as i64).map(|r| (cursor, r))
+                self.node.store.query(&q, &self.who, PUSH_TEXT as i64)
             });
-            let (_, (rows, more)) = match rows {
+            let (rows, more) = match rows {
                 Ok(x) => x,
                 Err(_) => return self.close(1011, "cannot read delivery cursor"),
             };
@@ -771,6 +767,11 @@ impl Conn {
         tracing::info!("mcpl {}: push/event {event_id}", self.who.name);
         self.pending = Some((rpc, r.id, std::time::Instant::now()));
     }
+}
+
+/// The room of a `room:ID` channel id ("" for any other).
+fn channel_room(params: &Value) -> &str {
+    params["channelId"].as_str().and_then(|c| c.strip_prefix("room:")).unwrap_or("")
 }
 
 /// MCPL capability paths: a grant of "channels" covers "channels.incoming".
