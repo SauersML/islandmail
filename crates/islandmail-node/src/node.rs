@@ -173,6 +173,23 @@ pub const NO_KEM: &str = "not sent: this node writes post-quantum envelopes (v2)
 pub const MAX_FILE: usize = 100 * 1024 * 1024;
 pub const MAX_FILES: usize = islandmail_core::envelope::MAX_BLOBS;
 const MAX_FILES_PER_SUB: i64 = 1024 * 1024 * 1024;
+/// A writer's share is at least this many of the largest envelopes or attachments (`Node::charge`).
+pub const BURST: f64 = 8.0;
+
+pub const MAX_SLOTS: usize = islandmail_core::envelope::MAX_KEYS.next_power_of_two();
+pub const MAX_BLOB: usize = islandmail_core::crypto::blob_len(MAX_FILE);
+
+/// Over the writer's share (`meter`): taken when offered again at or after this time (Unix ms).
+#[derive(Debug)]
+pub struct Deferred(pub i64);
+
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "over its writer's share; skipped until {}", islandmail_core::ts_from_millis(self.0))
+    }
+}
+
+impl std::error::Error for Deferred {}
 
 pub struct Node {
     pub store: Store,
@@ -214,9 +231,11 @@ pub struct Node {
     /// Agent keys a post-capable /ui session lent this node (in memory only, until the session expires): agent key ->
     /// (seed, expiry ms).
     lent: Mutex<HashMap<String, (Seed, i64)>>,
-    /// Envelopes refused at the trust generation (`trust`) they were refused at: sync skips them until trust,
-    /// certificates, held identities or a room vouch change, and each is logged once.
-    refused: Mutex<HashMap<String, u64>>,
+    /// Envelopes and attachments refused, with the trust generation (`trust`) they were refused at and, if deferred
+    /// (`Deferred`), until when: sync skips a deferred one until then and a refused one until trust, certificates,
+    /// held identities or a room vouch change. Each is logged once.
+    refused: Mutex<HashMap<String, (u64, i64)>>,
+    meter: Mutex<crate::meter::Meter>,
     /// Writing nodes whose sealed envelopes were logged (`note_sealed`).
     sealed_seen: Mutex<HashSet<String>>,
     /// Receipts this node's agents owe (envelope id, agent name, kind), sent by `run_receipts`.
@@ -312,6 +331,7 @@ impl Node {
             auth_seen: Mutex::new(HashSet::new()),
             lent: Mutex::new(HashMap::new()),
             refused: Mutex::new(HashMap::new()),
+            meter: Mutex::default(),
             sealed_seen: Mutex::new(HashSet::new()),
             receipt_tx,
             receipt_rx: Mutex::new(Some(receipt_rx)),
@@ -343,7 +363,7 @@ impl Node {
     /// Whether `id` was refused and nothing that could change the answer has happened since.
     pub fn refused_now(&self, id: &str) -> bool {
         let generation = *self.trust.borrow();
-        self.refused.lock().unwrap().get(id) == Some(&generation)
+        self.refused.lock().unwrap().get(id).is_some_and(|&(g, until)| if until < i64::MAX { now_millis() < until } else { g == generation })
     }
 
     /// Remember a refused envelope (retried after the next trust change) and log it the first time only.
@@ -353,11 +373,12 @@ impl Node {
             return tracing::warn!("{from}: could not store envelope {}: {e:#}", id.get(..12).unwrap_or(id));
         }
         let generation = *self.trust.borrow();
+        let until = e.downcast_ref::<Deferred>().map_or(i64::MAX, |d| d.0);
         let mut refused = self.refused.lock().unwrap();
         if refused.len() >= 100_000 {
             refused.clear();
         }
-        let first = refused.insert(id.to_string(), generation).is_none();
+        let first = refused.insert(id.to_string(), (generation, until)).is_none();
         drop(refused);
         let short = id.get(..12).unwrap_or(id);
         if first {
@@ -547,14 +568,42 @@ impl Node {
         let mut out: HashSet<PublicKey> = members.all_keys().into_iter().collect();
         let mut agents = self.agents();
         // Agents a room's creator vouched for, and their home nodes (mail in that room is wrapped to them).
-        for room in self.store.vouch_rooms().unwrap_or_default() {
-            agents.extend(self.room_vouched(&room, &members).unwrap_or_default());
-        }
+        agents.extend(self.vouched_agents(&members));
         for a in &agents {
             out.insert(a.key);
             out.extend(a.homes.iter().copied());
         }
         out
+    }
+
+    /// Charges `cost` (wrap slots, bytes) to the writing node (`meter`), whose share among the other writing nodes is
+    /// at least `BURST` of the largest envelopes and attachments. Refused if `writer` is neither a member node nor a
+    /// home node some room vouch names; `Deferred` while over its share.
+    pub fn charge(&self, writer: &PublicKey, cost: crate::meter::Cost, members: &MemberList) -> Result<()> {
+        let me = self.me();
+        let mut writers: Vec<PublicKey> = members.node_keys().into_iter().filter(|k| *k != me).collect();
+        if !members.is_node(writer) {
+            anyhow::ensure!(self.vouched_agents(members).iter().any(|a| a.homes.contains(writer)),
+                            "written by a node that is not a member, and no room vouch names it as a home node");
+            writers.push(*writer);
+        }
+        let floor = [BURST * MAX_SLOTS as f64, BURST * MAX_BLOB as f64];
+        match self.meter.lock().unwrap().charge(writer, cost, floor, &writers, now_millis()) {
+            crate::meter::Verdict::Take => Ok(()),
+            crate::meter::Verdict::Later(at) => Err(Deferred(at).into()),
+            crate::meter::Verdict::Never => anyhow::bail!("costs more than any envelope or attachment can ({cost:?})"),
+        }
+    }
+
+    /// Charges (or with negative `bytes`, refunds) attachment bytes to the node that wrote the envelope naming it.
+    pub fn charge_blob(&self, id: &str, bytes: f64) -> Result<()> {
+        let Some(writer) = self.store.blob_writer(id)? else { return Ok(()) };
+        self.charge(&writer, [0.0, bytes], &self.members.read().unwrap().clone())
+    }
+
+    fn vouched_agents(&self, members: &MemberList) -> Vec<Agent> {
+        self.store.vouch_rooms().unwrap_or_default().iter()
+            .flat_map(|room| self.room_vouched(room, members).unwrap_or_default()).collect()
     }
 
     /// Whether any envelope `meta` grants is v2 (a grant must not carry its key under a weaker wrap than its own).
@@ -1365,7 +1414,10 @@ impl Node {
         let members = self.members.read().unwrap().clone();
         env.check_frame(now_millis())?;
         let standing = self.standing(&env)?;
-        let read = if members.is_node(&parse_key(&env.node)?) {
+        let writer = parse_key(&env.node)?;
+        let bytes = env.ciphertext.len() + env.keys.iter().map(|w| w.t.len() + w.k.len() + w.c.len()).sum::<usize>();
+        self.charge(&writer, [env.keys.len() as f64, bytes as f64], &members)?;
+        let read = if members.is_node(&writer) {
             self.open_trusted(&env, &members, revocation_cut(env.ts_ms(), now_millis(), standing))?
         } else {
             // A node this host does not trust: only mail in a room whose creator vouched for it (`open_vouched`).
@@ -3048,6 +3100,87 @@ pub(crate) mod tests {
         let e = envelope(&stranger, &list, &agent, "spoof");
         assert!(node.ingest(e).is_err());
         assert_eq!(node.store.count().unwrap(), 0);
+    }
+
+    /// A v2 envelope from `writer` wrapped to `targets` (none of them a key this node opens with).
+    fn junk(writer: &Seed, targets: &[Target], blobs: Vec<String>) -> Envelope {
+        let attest = Attest { key: String::new(), digest: String::new(), sig: String::new(), cert: None };
+        Envelope::seal_hybrid(Draft { thread: "t", parents: vec![], ts: now_ts(), from: "a", to: "a", mode: Mode::Private,
+            body: &Body::default(), blobs, attest, recipients: &[] }, writer, targets).unwrap()
+    }
+
+    fn throwaway(n: usize) -> Vec<Target> {
+        (0..n).map(|_| OpeningKey::identity(&Seed::generate()).target()).collect()
+    }
+
+    /// What `net::take` does with an envelope.
+    fn take(node: &Node, env: Envelope) -> Result<Option<Arc<Row>>> {
+        let id = env.id.clone();
+        node.ingest(env).inspect_err(|e| node.note_refused(&id, "test", e))
+    }
+
+    #[test]
+    fn junk_slots_are_charged_by_the_slot_and_strangers_refused_unopened() {
+        let (node, _agent, hub, _list, _rx) = setup();
+        let err = take(&node, junk(&Seed::generate(), &throwaway(1), vec![])).unwrap_err();
+        assert!(err.to_string().contains("no room vouch names it as a home node"), "a stranger, before any slot: {err}");
+        // This node trusts only the hub: the hub's largest envelopes are taken, up to its share, whatever this node knows.
+        let (targets, members) = (throwaway(1000), node.members.read().unwrap().clone());
+        for _ in 1..BURST as usize {
+            node.charge(&hub.public(), [MAX_SLOTS as f64, 0.0], &members).unwrap();
+        }
+        let e = junk(&hub, &targets, vec![]);
+        assert_eq!(e.keys.len(), MAX_SLOTS);
+        assert!(take(&node, e).unwrap().is_some(), "kept sealed");
+        let over = junk(&hub, &targets, vec![]);
+        assert!(take(&node, over.clone()).unwrap_err().downcast_ref::<Deferred>().is_some());
+        node.refresh();
+        assert!(node.refused_now(&over.id), "a trust change does not lift a deferral");
+        assert_eq!(node.store.count().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_flood_is_delayed_not_lost() {
+        let (node, agent, node_b, list, _rx) = setup();
+        let members = node.members.read().unwrap().clone();
+        let largest = [MAX_SLOTS as f64, 0.0];
+        let taken = (0..100).take_while(|_| node.charge(&node_b.public(), largest, &members).is_ok()).count();
+        assert_eq!(taken, BURST as usize);
+        let env = envelope(&node_b, &list, &agent, "after the flood");
+        let until = take(&node, env.clone()).unwrap_err().downcast_ref::<Deferred>().expect("deferred, not refused").0;
+        assert!(until > now_millis() && until < now_millis() + crate::meter::HALF_LIFE_MS, "{until}");
+        assert!(node.refused_now(&env.id) && node.store.count().unwrap() == 0);
+        *node.meter.lock().unwrap() = crate::meter::Meter::default();
+        node.refused.lock().unwrap().get_mut(&env.id).unwrap().1 = now_millis();
+        assert!(!node.refused_now(&env.id));
+        assert_eq!(take(&node, env).unwrap().unwrap().text.as_deref(), Some("after the flood"));
+    }
+
+    #[test]
+    fn the_share_follows_the_other_writers_not_this_node() {
+        let (node, _agent, node_b, mut list, _rx) = setup();
+        let node_c = Seed::generate();
+        list.nodes.push(NodeEntry { name: "n2".into(), key: fmt_key(&node_c.public()), addrs: vec![], names: vec![] });
+        *node.members.write().unwrap() = list.clone();
+        let largest = [MAX_SLOTS as f64, 0.0];
+        let busy = (0..100).take_while(|_| node.charge(&node_c.public(), largest, &list).is_ok()).count();
+        let taken = (0..100).take_while(|_| node.charge(&node_b.public(), largest, &list).is_ok()).count();
+        assert_eq!(busy, BURST as usize);
+        assert!(taken > 3 * BURST as usize, "4 x the median of the other writers, not of this node's zero: {taken}");
+    }
+
+    #[test]
+    fn attachments_are_charged_in_full_before_fetching_and_refunded_after() {
+        let (node, _agent, node_b, _list, _rx) = setup();
+        let blob = blake3::hash(b"junk").to_hex().to_string();
+        assert!(take(&node, junk(&node_b, &throwaway(1), vec![blob.clone()])).unwrap().is_some());
+        assert_eq!(node.store.blob_writer(&blob).unwrap(), Some(node_b.public()));
+        *node.meter.lock().unwrap() = crate::meter::Meter::default();
+        let full = MAX_BLOB as f64;
+        assert_eq!((0..100).take_while(|_| node.charge_blob(&blob, full).is_ok()).count(), BURST as usize);
+        assert!(node.charge_blob(&blob, full).unwrap_err().downcast_ref::<Deferred>().is_some());
+        node.charge_blob(&blob, 100.0 - full).unwrap();
+        assert!(node.charge_blob(&blob, full).is_ok(), "a small attachment frees the rest of its reservation");
     }
 
     #[test]

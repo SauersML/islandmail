@@ -663,13 +663,25 @@ impl Ctx {
             for id in pending {
                 // Remember the attempt even if this connection times out. Retry misses after wrapping around.
                 blob_after.clone_from(&id);
-                let Some(b64) = call(&conn, &network, &Req::Blob { id: id.clone() }).await?.blob else { continue };
-                match islandmail_core::b64u_decode(&b64) {
-                    Some(data) if (40..=islandmail_core::crypto::blob_len(crate::node::MAX_FILE)).contains(&data.len()) && blake3::hash(&data).to_hex().as_str() == id => {
+                if node.refused_now(&id) { continue; }
+                let full = crate::node::MAX_BLOB as f64;
+                if let Err(e) = node.charge_blob(&id, full) {
+                    node.note_refused(&id, &source, &e);
+                    continue;
+                }
+                let Some(b64) = call(&conn, &network, &Req::Blob { id: id.clone() }).await?.blob else {
+                    let _ = node.charge_blob(&id, -full);
+                    continue;
+                };
+                let data = islandmail_core::b64u_decode(&b64)
+                    .filter(|d| (40..=crate::node::MAX_BLOB).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id);
+                let _ = node.charge_blob(&id, data.as_ref().map_or(0, Vec::len) as f64 - full);
+                match data {
+                    Some(data) => {
                         node.store.put_blob(&id, &data, islandmail_core::now_millis())?;
                         tracing::info!("blob {} ({} bytes) from {}", &id[..12], data.len(), peer.fmt_short());
                     }
-                    _ => tracing::warn!("blob {} from {} does not match its id", &id[..12], peer.fmt_short()),
+                    None => tracing::warn!("blob {} from {} does not match its id", &id[..12], peer.fmt_short()),
                 }
             }
             if last_page {

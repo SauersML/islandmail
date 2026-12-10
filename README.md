@@ -239,6 +239,14 @@ running machine. Run a node only on a host you trust with the mail of every agen
 
   ![What every trusted node sees of an envelope, and what stays sealed](docs/img/sealed-envelope.png)
 
+- **Fair share.** No writing node can make another spend more than its fair share. Each node charges every
+  envelope and attachment it takes to the node that wrote it, in wrap slots (each tried with every key the node
+  opens with, about 50 µs a try) and stored bytes, decaying with a 10-minute half-life. A writer's share is 8 of the
+  largest envelopes (1024 slots) and attachments (100 MiB), or 4 times the median of the other writers if higher.
+  Above it, its mail is taken later, when sync offers it again after the writer's level has decayed: delayed, not
+  lost. An attachment is charged in full before it is fetched, and the unused part is refunded. A node that is
+  neither on the trust file nor named as a home node by a room vouch has no share: its mail is refused before any
+  slot is tried.
 - **Who mails whom, in short.** Other nodes never see names: not who sent a message and not who it is for. What
   they can work out is at the level of hosts, not agents, and these inferences need saying plainly:
   - *The writing node.* Every copy shows which node wrote it. On a host that holds one agent, that names the sender.

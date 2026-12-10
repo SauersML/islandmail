@@ -100,7 +100,8 @@ def main():
 
         def why():
             with open(os.path.join(work, "north.log")) as f:
-                return [l for l in f.read()[before:].splitlines() if "refused envelope" in l and "s.carol" in l]
+                return [l for l in f.read()[before:].splitlines() if "refused envelope" in l
+                        and ("s.carol" in l or "no room vouch names it as a home node" in l)]
         # After the hub's restart north may take a few sync rounds to be offered it.
         got, t = wait_for(why, timeout=60)
         time.sleep(SYNC * 3)
