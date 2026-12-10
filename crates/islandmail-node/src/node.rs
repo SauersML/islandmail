@@ -2293,7 +2293,8 @@ impl Node {
 
     /// The agents in the latest vouch of `room`'s creator, as this host may use them in that room only. The vouch must
     /// be in an envelope written by a node in the trust file. Left out: names this host already knows, names under
-    /// a trusted node's names or pinned, and agents homed at a trusted node (those come from the trust file and
+    /// a trusted node's names or pinned, names a reader could take for one of those (by `addr::skeleton`: "n-bob"
+    /// beside "n.bob", "0ps.x" beside "ops."), and agents homed at a trusted node (those come from the trust file and
     /// certificates as always). Each comes as a pinned agent whose homes are the vouched nodes.
     pub fn room_vouched(&self, room: &str, members: &MemberList) -> Result<Vec<Agent>> {
         use islandmail_core::room::{creator_of, Event, Meta};
@@ -2315,9 +2316,9 @@ impl Node {
         let known = self.agents();
         let trusted = members.node_keys();
         Ok(entries.into_iter().filter_map(|v| {
-            let same = |n: &str| islandmail_core::addr::same(n, &v.name);
-            if known.iter().any(|a| same(&a.name)) || members.members.iter().any(|m| same(&m.name))
-                || members.nodes.iter().any(|n| n.covers(&v.name)) {
+            let (skel, skeleton) = (islandmail_core::addr::skeleton(&v.name), islandmail_core::addr::skeleton);
+            if known.iter().map(|a| &a.name).chain(members.members.iter().map(|m| &m.name)).any(|n| skeleton(n) == skel)
+                || members.nodes.iter().flat_map(|n| &n.names).any(|e| islandmail_core::cert::entry_covers(&skeleton(e), &skel)) {
                 return None;
             }
             let key = parse_key(&v.key).ok()?;
@@ -2830,6 +2831,22 @@ pub(crate) mod tests {
         assert!(node.room_absent("b.bob", "dana/x").starts_with("no room dana/x"), "a name the events do not list");
         // A node view opens it anyway: it shows every room the node holds.
         assert_eq!(node.room_view(&Caller::node_view(i64::MAX), "dana/x").unwrap()["id"], "dana/x");
+    }
+
+    /// A vouch names no look-alike of a name this host knows or a trusted node's names cover ("a-alice" beside a.alice,
+    /// "0ps.bob" beside "ops.", "car0l" beside "carol"), but other names stand.
+    #[test]
+    fn a_vouch_names_no_look_alike_of_a_known_name() {
+        let (node, alice, writer, mut list, _rx) = setup();
+        let (outside, k) = (fmt_key(&Seed::generate().public()), fmt_key(&Seed::generate().public()));
+        let entry = |name: &str| format!(r#"{{"name":"{name}","sub":"agent:{name}@t","key":"{k}","nodes":["{outside}"]}}"#);
+        let names = ["a-alice", "a.a1ice", "0ps.bob", "ops-bob", "car0l", "opsec", "z.zed"];
+        let meta = format!(r#"{{"event":{{"members":[{}],"op":"vouch"}},"room":"a.alice/x"}}"#,
+                           names.map(entry).join(","));
+        node.ingest(envelope_in(&writer, &list, &alice, "vouched", now_ts(), &meta, ("room:a.alice/x", "a.alice/x"))).unwrap();
+        list.nodes[1].names = vec!["ops.".into(), "carol".into()];
+        let names: Vec<String> = node.room_vouched("a.alice/x", &list).unwrap().into_iter().map(|a| a.name).collect();
+        assert_eq!(names, ["opsec", "z.zed"]);
     }
 
     #[test]
