@@ -117,7 +117,9 @@ impl KeySpec {
             ensure!(k.is_hybrid(), "hyb65: key with a non-hybrid suite");
             return Ok(k);
         }
-        Ok(KeySpec::ed25519(crate::cert::canonical_key(s)?))
+        let ed = crate::cert::canonical_key(s)?;
+        keys::x25519_public(&ed)?;
+        Ok(KeySpec::ed25519(ed))
     }
 
     /// Whether `sig` is this key's signature over `msg` under `tag`. A hybrid key needs both halves.
@@ -350,5 +352,14 @@ mod tests {
         // xi is derived under its own context: unrelated to the ML-KEM seed of the same identity seed.
         let s = Seed::generate();
         assert_ne!(*mldsa_xi(&s), blake3::derive_key(crate::kem::IDENTITY_CONTEXT, s.bytes()));
+    }
+
+    #[test]
+    fn text_and_binary_specs_refuse_the_same_keys() {
+        let bad = [0xffu8; 32];
+        let mut spec = vec![SUITE_ED25519];
+        spec.extend_from_slice(&bad);
+        assert_eq!(KeySpec::from_text(&fmt_key(&bad)).is_err(), KeySpec::decode(&spec).is_err());
+        assert!(KeySpec::decode(&spec).is_err(), "not a curve point");
     }
 }
