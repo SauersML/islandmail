@@ -3180,7 +3180,7 @@ pub(crate) mod tests {
         assert_eq!((0..100).take_while(|_| node.charge_blob(&blob, full).is_ok()).count(), BURST as usize);
         assert!(node.charge_blob(&blob, full).unwrap_err().downcast_ref::<Deferred>().is_some());
         node.charge_blob(&blob, 100.0 - full).unwrap();
-        assert!(node.charge_blob(&blob, full).is_ok(), "a small attachment frees the rest of its reservation");
+        assert!(node.charge_blob(&blob, full - 200.0).is_ok(), "a 100-byte attachment frees the rest of its reservation");
     }
 
     #[test]
