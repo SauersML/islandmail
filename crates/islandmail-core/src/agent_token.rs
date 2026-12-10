@@ -68,10 +68,7 @@ fn bad(s: impl Into<String>) -> Refusal {
 }
 
 fn parse_time(s: &str, what: &str) -> Result<i64, Refusal> {
-    if s.len() > 40 {
-        return Err(bad(format!("{what} is not an RFC 3339 time")));
-    }
-    crate::parse_rfc3339(s).ok_or_else(|| bad(format!("{what} is not an RFC 3339 time")))
+    (s.len() <= 40).then(|| crate::parse_rfc3339(s)).flatten().ok_or_else(|| bad(format!("{what} is not an RFC 3339 time")))
 }
 
 fn valid_jti(j: &str) -> bool {
@@ -112,24 +109,17 @@ pub fn verify(token: &str, agents: &[Agent], node: &PublicKey, now_ms: i64) -> R
             "{} is not pinned in this host's trust file and has no certificate from this node",
             trunc(&unverified.name, 80))));
     }
-    let mut verified = None;
     let mut last = String::new();
-    for a in candidates {
-        match paseto::verify(token, &a.key, IMPLICIT) {
-            Ok(msg) => { verified = Some((a, msg)); break; }
-            Err(e) => last = e.to_string(),
-        }
-    }
-    let (m, msg) = verified
+    let (m, msg) = candidates.into_iter()
+        .find_map(|a| paseto::verify(token, &a.key, IMPLICIT).map_err(|e| last = e.to_string()).ok().map(|msg| (a, msg)))
         .ok_or_else(|| bad(format!("{last} (agent tokens are signed by the agent's pinned or certified key)")))?;
-    let key = m.key;
     let c: Claims = serde_json::from_slice(&msg).map_err(|_| bad("claims are not the expected JSON"))?;
     // The agent's sub, exactly: a renamed or re-enrolled agent's old token is not this agent's.
     if !bool::from(c.sub.as_bytes().ct_eq(m.sub.as_bytes())) {
         return Err(Refusal::NotMember(format!("{} is known here with another sub", trunc(&c.name, 80))));
     }
     let exp_ms = check_claims(&c, node, now_ms, MAX_LIFETIME_S)?;
-    Ok(Checked { key: fmt_key(&key), name: m.name.clone(), sub: c.sub, jti: c.jti, exp_ms })
+    Ok(Checked { key: fmt_key(&m.key), name: m.name.clone(), sub: c.sub, jti: c.jti, exp_ms })
 }
 
 /// Checks a node view token (`islandmail.py ui --node`): the claims of an agent token, signed by the node's own key
@@ -191,6 +181,11 @@ mod tests {
         paseto::sign(seed, &serde_json::to_vec(c).unwrap(), IMPLICIT)
     }
 
+    /// The agents of a trust file pinning `pins`, with `nodes` as its nodes.
+    fn agents(pins: &[(&str, &Seed)], nodes: &[&Seed]) -> Vec<Agent> {
+        list(pins, nodes).agents(&[], &|_| None, 0)
+    }
+
     fn claims(name: &str, node: &Seed, iat: i64, exp: i64) -> Claims {
         Claims {
             sub: format!("agent:{name}@test"),
@@ -206,7 +201,7 @@ mod tests {
     #[test]
     fn valid_token_is_accepted() {
         let (alice, node) = (Seed::generate(), Seed::generate());
-        let l = list(&[("a.alice", &alice)], &[&node]).agents(&[], &|_| None, 0);
+        let l = agents(&[("a.alice", &alice)], &[&node]);
         let t = mint(&alice, "a.alice", "agent:a.alice@test", &node.public(), NOW, DEFAULT_LIFETIME_S);
         let c = verify(&t, &l, &node.public(), NOW).unwrap();
         assert_eq!((c.name.as_str(), c.sub.as_str(), c.exp_ms), ("a.alice", "agent:a.alice@test", NOW + 3_600_000));
@@ -222,7 +217,7 @@ mod tests {
     #[test]
     fn wrong_key_is_refused() {
         let (alice, mallory, node) = (Seed::generate(), Seed::generate(), Seed::generate());
-        let l = list(&[("a.alice", &alice), ("a.mallory", &mallory)], &[&node]).agents(&[], &|_| None, 0);
+        let l = agents(&[("a.alice", &alice), ("a.mallory", &mallory)], &[&node]);
         // Mallory (a member) signs a token claiming alice's name.
         let t = mint(&mallory, "a.alice", "agent:a.alice@test", &node.public(), NOW, 60);
         assert!(matches!(verify(&t, &l, &node.public(), NOW), Err(Refusal::Bad(e)) if e.contains("signature")));
@@ -231,7 +226,7 @@ mod tests {
     #[test]
     fn name_not_on_list_or_other_sub_is_refused() {
         let (alice, eve, node) = (Seed::generate(), Seed::generate(), Seed::generate());
-        let l = list(&[("a.alice", &alice)], &[&node]).agents(&[], &|_| None, 0);
+        let l = agents(&[("a.alice", &alice)], &[&node]);
         let t = mint(&eve, "a.eve", "agent:a.eve@test", &node.public(), NOW, 60);
         assert!(matches!(verify(&t, &l, &node.public(), NOW), Err(Refusal::NotMember(_))));
         let t = mint(&alice, "a.alice", "agent:someone-else@test", &node.public(), NOW, 60);
@@ -241,7 +236,7 @@ mod tests {
     #[test]
     fn times_are_enforced() {
         let (alice, node) = (Seed::generate(), Seed::generate());
-        let l = list(&[("a.alice", &alice)], &[&node]).agents(&[], &|_| None, 0);
+        let l = agents(&[("a.alice", &alice)], &[&node]);
         let v = |c: Claims| verify(&mint_claims(&alice, &c), &l, &node.public(), NOW);
         let err = |c: Claims| match v(c) {
             Err(Refusal::Bad(e)) => e,
@@ -267,7 +262,7 @@ mod tests {
     #[test]
     fn wrong_audience_is_refused() {
         let (alice, node, other_node) = (Seed::generate(), Seed::generate(), Seed::generate());
-        let l = list(&[("a.alice", &alice)], &[&node, &other_node]).agents(&[], &|_| None, 0);
+        let l = agents(&[("a.alice", &alice)], &[&node, &other_node]);
         let t = mint(&alice, "a.alice", "agent:a.alice@test", &other_node.public(), NOW, 60);
         assert!(matches!(verify(&t, &l, &node.public(), NOW), Err(Refusal::Bad(e)) if e.contains("another node")));
         let mut c = claims("a.alice", &node, NOW, NOW + 60_000);
@@ -278,7 +273,7 @@ mod tests {
     #[test]
     fn tampered_or_foreign_tokens_are_refused() {
         let (alice, node) = (Seed::generate(), Seed::generate());
-        let l = list(&[("a.alice", &alice)], &[&node]).agents(&[], &|_| None, 0);
+        let l = agents(&[("a.alice", &alice)], &[&node]);
         let good = mint(&alice, "a.alice", "agent:a.alice@test", &node.public(), NOW, 60);
         // Re-encode different claims under the real signature.
         let raw = crate::b64u_decode(good.strip_prefix(paseto::HEADER).unwrap()).unwrap();

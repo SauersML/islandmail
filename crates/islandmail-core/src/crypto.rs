@@ -117,9 +117,19 @@ fn derive(epk: &[u8; 32], recipient_x: &[u8; 32], shared: &[u8; 32]) -> ([u8; 32
     let k = blake3::derive_key(WRAP_CONTEXT, &material);
     let t = blake3::derive_key(TAG_CONTEXT, &material);
     material.zeroize();
-    let mut tag = [0u8; TAG_LEN];
-    tag.copy_from_slice(&t[..TAG_LEN]);
-    (k, tag)
+    (k, t[..TAG_LEN].try_into().unwrap())
+}
+
+/// A content key under a wrap key (each wrap key is used once: zero nonce).
+fn wrap(wk: &[u8; 32], ck: &[u8; 32], ad: &[u8]) -> Result<Vec<u8>> {
+    ChaCha20Poly1305::new(wk.into()).encrypt(&[0u8; 12].into(), Payload { msg: ck, aad: ad }).map_err(|_| anyhow!("wrap failed"))
+}
+
+fn unwrap(wk: &[u8; 32], k: &[u8], ad: &[u8]) -> Result<Option<[u8; 32]>> {
+    let plain = Zeroizing::new(
+        ChaCha20Poly1305::new(wk.into()).decrypt(&[0u8; 12].into(), Payload { msg: k, aad: ad }).map_err(|_| anyhow!("key unwrap failed"))?,
+    );
+    plain.as_slice().try_into().map(Some).map_err(|_| anyhow!("bad content key"))
 }
 
 /// The X25519 keys of Ed25519 identity keys, for wrapping to them directly (long-lived keys: no forward secrecy).
@@ -137,7 +147,7 @@ pub fn seal(plain: &[u8], ad: &[u8], targets: &[[u8; 32]]) -> Result<Sealed> {
         bail!("no recipient keys");
     }
     let ck = Zeroizing::new(crate::random_bytes::<32>());
-    let ciphertext = xseal(&ck, plain, ad)?;
+    let ciphertext = encrypt(&ck, plain, ad)?;
 
     let esk = StaticSecret::from(crate::random_bytes::<32>());
     let epk = XPublic::from(&esk).to_bytes();
@@ -152,11 +162,7 @@ pub fn seal(plain: &[u8], ad: &[u8], targets: &[[u8; 32]]) -> Result<Sealed> {
             bail!("recipient key is low order");
         }
         let (wk, tag) = derive(&epk, rx, shared.as_bytes());
-        let wk = Zeroizing::new(wk);
-        let k = ChaCha20Poly1305::new((&*wk).into())
-            .encrypt(&[0u8; 12].into(), Payload { msg: ck.as_slice(), aad: rx })
-            .map_err(|_| anyhow!("wrap failed"))?;
-        keys.push(Wrapped { tag, k, c: Vec::new() });
+        keys.push(Wrapped { tag, k: wrap(&Zeroizing::new(wk), &ck, rx)?, c: Vec::new() });
     }
     // Padding slots look like real ones (random tag and bytes); the order is by tag, so it says nothing either.
     while keys.len() < slots_for(seen.len()) {
@@ -177,11 +183,7 @@ pub fn content_key(epk: &[u8; 32], keys: &[Wrapped], me: &Seed) -> Result<Option
     let (wk, tag) = derive(epk, &rx, shared.as_bytes());
     let wk = Zeroizing::new(wk);
     let Some(w) = keys.iter().find(|w| w.tag == tag) else { return Ok(None) };
-    let ck = ChaCha20Poly1305::new((&*wk).into())
-        .decrypt(&[0u8; 12].into(), Payload { msg: &w.k, aad: &rx })
-        .map_err(|_| anyhow!("key unwrap failed"));
-    let plain = Zeroizing::new(ck?);
-    plain.as_slice().try_into().map(Some).map_err(|_| anyhow!("bad content key"))
+    unwrap(&wk, &w.k, &rx)
 }
 
 /// (wrap key, tag) of a v2 slot.
@@ -194,9 +196,7 @@ fn derive_v2(epk: &[u8; 32], rx: &[u8; 32], ek_hash: &[u8; 32], kem_ct: &[u8; CT
     let ss = Zeroizing::new(*h.finalize().as_bytes());
     let wk = Zeroizing::new(blake3::derive_key(V2_WRAP_CONTEXT, &ss[..]));
     let t = blake3::derive_key(V2_TAG_CONTEXT, &ss[..]);
-    let mut tag = [0u8; TAG_LEN];
-    tag.copy_from_slice(&t[..TAG_LEN]);
-    (wk, tag)
+    (wk, t[..TAG_LEN].try_into().unwrap())
 }
 
 fn wrap_ad_v2(rx: &[u8; 32], ek_hash: &[u8; 32]) -> [u8; 64] {
@@ -264,10 +264,7 @@ fn seal_v2_rand(plain: &[u8], ad: &[u8], targets: &[Target], rng: &mut Rand) -> 
         }
         let (c, kem_shared) = kem.encapsulate_with(&Zeroizing::new(rng.bytes::<32>()));
         let (wk, tag) = derive_v2(&epk, &t.x, kem.hash(), &c, x_shared.as_bytes(), &kem_shared);
-        let k = ChaCha20Poly1305::new((&*wk).into())
-            .encrypt(&[0u8; 12].into(), Payload { msg: ck.as_slice(), aad: &wrap_ad_v2(&t.x, kem.hash()) })
-            .map_err(|_| anyhow!("wrap failed"))?;
-        keys.push(Wrapped { tag, k, c: c.to_vec() });
+        keys.push(Wrapped { tag, k: wrap(&wk, &ck, &wrap_ad_v2(&t.x, kem.hash()))?, c: c.to_vec() });
     }
     // Padding slots are distributed like real ones: an ML-KEM ciphertext to a fresh key, a uniform tag and wrap.
     while keys.len() < slots_for(seen.len()) {
@@ -302,16 +299,7 @@ pub fn content_key_v2(epk: &[u8; 32], keys: &[Wrapped], me: &OpeningKey) -> Resu
         }
     }
     let Some((i, wk)) = found else { return Ok(None) };
-    let ck = ChaCha20Poly1305::new((&*wk).into())
-        .decrypt(&[0u8; 12].into(), Payload { msg: &keys[i].k, aad: &wrap_ad_v2(&rx, ek.hash()) })
-        .map_err(|_| anyhow!("key unwrap failed"));
-    let plain = Zeroizing::new(ck?);
-    plain.as_slice().try_into().map(Some).map_err(|_| anyhow!("bad content key"))
-}
-
-/// nonce (24, random) || XChaCha20-Poly1305 of `plain`: bodies and attachment blobs.
-fn xseal(key: &[u8; 32], plain: &[u8], ad: &[u8]) -> Result<Vec<u8>> {
-    xseal_nonce(key, plain, ad, &crate::random_bytes::<24>())
+    unwrap(&wk, &keys[i].k, &wrap_ad_v2(&rx, ek.hash()))
 }
 
 fn xseal_nonce(key: &[u8; 32], plain: &[u8], ad: &[u8], nonce: &[u8; 24]) -> Result<Vec<u8>> {
@@ -321,13 +309,13 @@ fn xseal_nonce(key: &[u8; 32], plain: &[u8], ad: &[u8], nonce: &[u8; 24]) -> Res
     Ok([&nonce[..], &ct].concat())
 }
 
-/// nonce (24, random) || XChaCha20-Poly1305 of `plain` under `key` with `ad`: what `decrypt` opens (a node's local
-/// store key over the content keys it keeps).
+/// nonce (24, random) || XChaCha20-Poly1305 of `plain` under `key` with `ad`: bodies, attachment blobs, and a node's
+/// local store key over the content keys it keeps.
 pub fn encrypt(key: &[u8; 32], plain: &[u8], ad: &[u8]) -> Result<Vec<u8>> {
-    xseal(key, plain, ad)
+    xseal_nonce(key, plain, ad, &crate::random_bytes::<24>())
 }
 
-/// Opens `xseal` output; `what` names it in errors. Bodies also open this way with a key from a key grant.
+/// Opens `encrypt` output; `what` names it in errors. Bodies also open this way with a key from a key grant.
 pub fn decrypt(ciphertext: &[u8], ad: &[u8], key: &[u8; 32], what: &str) -> Result<Vec<u8>> {
     if ciphertext.len() < 24 + 16 {
         bail!("{what} too short");
@@ -389,7 +377,7 @@ const BLOB_AD: &[u8] = b"islandmail/blob/v1";
 /// || XChaCha20-Poly1305 ciphertext of the padded bytes. The blob id is hex BLAKE3 of the result.
 pub fn seal_blob(plain: &[u8]) -> Result<(Vec<u8>, [u8; 32])> {
     let key: [u8; 32] = crate::random_bytes();
-    Ok((xseal(&key, &pad(plain, BLOB_CHUNK)?, BLOB_AD)?, key))
+    Ok((encrypt(&key, &pad(plain, BLOB_CHUNK)?, BLOB_AD)?, key))
 }
 
 pub fn open_blob(blob: &[u8], key: &[u8; 32]) -> Result<Vec<u8>> {
