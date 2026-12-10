@@ -1229,9 +1229,9 @@ mod tests {
         for (i, key) in keys.into_iter().enumerate() {
             cfg.data_dir = dir.join(format!("node-{i}"));
             let (tx, rx) = mpsc::channel(4);
-            // Node 0 writes envelope v2 only (no v1 fallback); node 1 writes v1, and reads v2.
+            // Node 0 writes envelope v2 only (no v1 fallback); node 1 has the default fallback.
             let opts = Opts { identities: std::sync::RwLock::new(vec![(format!("a{i}"), agents[i].clone())]),
-                              envelope_v2: Some(i == 0), envelope_v2_only: i == 0, ..Opts::default() };
+                              envelope_v2_only: i == 0, ..Opts::default() };
             let start = if i == 0 { with_relay.clone() } else { list.clone() };
             let node = Arc::new(Node::new(Store::open(&dir.join(format!("{i}.sqlite")))?, start, key, opts, tx));
             node.certify_identities();
@@ -1265,12 +1265,11 @@ mod tests {
         let tok = islandmail_core::agent_token::mint(&agents[1], "a1", "agent:a1", &reader.seed.public(), islandmail_core::now_millis(), 60);
         let who = reader.verify(&tok).map_err(|e| anyhow::anyhow!(e.message))?;
         assert_eq!(reader.store.get(1, &who)?.unwrap().text.as_deref(), Some("relay delivery"));
-        // The default node answers with v1, which the v2 writer reads.
-        assert!(!reader.writes_v2());
+        // The default node answers in v2 too: node 0's ML-KEM keys reached it.
         let answer = reader.post(&who, &serde_json::json!({"to": "all", "mode": "members", "text": "classical answer"}))
             .map_err(|e| anyhow::anyhow!(e.message))?;
         let back: Envelope = serde_json::from_str(&reader.store.envelopes(std::slice::from_ref(&answer.row.env_id))?[0])?;
-        assert_eq!(back.v, islandmail_core::envelope::V1);
+        assert_eq!(back.v, islandmail_core::envelope::V2);
         let a0 = sender.verify(&islandmail_core::agent_token::mint(&agents[0], "a0", "agent:a0", &sender.seed.public(),
                                                                     islandmail_core::now_millis(), 60))
             .map_err(|e| anyhow::anyhow!(e.message))?;

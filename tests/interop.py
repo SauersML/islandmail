@@ -6,9 +6,10 @@ keys; CI builds it from a31b891) on one network exchange mail both ways, as duri
       --old-bin OLD_NODE --old-islandmail OLD_CHECKOUT/clients/islandmail.py [--workdir DIR]
 
 Hosts: a (this build, defaults), b (the older build) and c (this build with pq_transport_only and envelope_v2_only,
-the settings for once every node has upgraded). a and b talk over classical TLS with a warning and seal v1 to each
-other; a and c use X25519MLKEM768 and envelope v2; c refuses b's connections, and mail between them goes through a.
-a and c anchor days (docs/day-anchors.md) and fix them as two of three; b does not anchor.
+the settings for once every node has upgraded) and d (this build after v1 closes, ISLANDMAIL_TEST_V1_CLOSES_MS=0). a and
+b talk over classical TLS with a warning and seal v1 to each other; a and c use X25519MLKEM768 and envelope v2; c refuses
+b's connections, and mail between them goes through a; d writes no v1 and takes none, directly or through a. a, c and d
+anchor days (docs/day-anchors.md) and fix them as three of four; b does not anchor.
 """
 import json
 import os
@@ -23,10 +24,11 @@ SYNC = 2
 
 def main():
     a, work = suite_args("islandmail", "old_bin", "old_islandmail")
-    agent = {"a": "alice", "b": "bob", "c": "carol"}
+    agent = {"a": "alice", "b": "bob", "c": "carol", "d": "dave"}
     net = Network(a.bin, work, {h: [n] for h, n in agent.items()}, SYNC, bins={"b": a.old_bin})
     net.nodes["c"].cfg.update({"pq_transport_only": True, "envelope_v2_only": True})
-    clients = {"a": a.islandmail, "b": a.old_islandmail, "c": a.islandmail}
+    net.nodes["d"].env = {"ISLANDMAIL_TEST_V1_CLOSES_MS": "0"}
+    clients = {h: a.old_islandmail if h == "b" else a.islandmail for h in agent}
 
     def cl(h, *args):
         return run_client(clients[h], net.env(h), *args, timeout=120, cwd=work)
@@ -112,11 +114,24 @@ def main():
         day = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 3 * 86400))
         for h in ("a", "c"):
             got, t = wait_for(lambda: "day %s fixed" % day in log(h), timeout=90)
-            check("%s fixes %s with the other node of this build (2 of 3)" % (h, day), got, "%.1fs" % t)
+            check("%s fixes %s with the other nodes of this build (3 of 4)" % (h, day), got, "%.1fs" % t)
         sent("b", "alice", "old to new after anchors")
         arrives("a", "old to new after anchors")
         sent("a", "bob", "new to old after anchors")
         arrives("b", "new to old after anchors")
+
+        # After v1 closes (d): v2 with this build, nothing to or from the older node, whichever way it comes.
+        sent("d", "alice", "closed to new")
+        arrives("a", "closed to new")
+        check("sealed v2 after v1 closes", version_at("d", "closed to new") == 2, version_at("d", "closed to new"))
+        sent("a", "dave", "new to closed")
+        arrives("d", "new to closed")
+        rc, out = cl("d", "send", "--to", "bob", "--thread", "t", "closed to old")
+        check("d refuses mail to the older node rather than seal v1", rc != 0 and "node b" in out, out[-300:])
+        sent("b", "dave", "old to closed")
+        time.sleep(5 * SYNC)
+        check("d takes no v1 from the older node, directly or through a", "old to closed" not in texts("d"), "")
+        check("d says why", "v1 closed" in log("d"), "")
     finally:
         net.stop()
     if not all(r[1] for r in RESULTS):

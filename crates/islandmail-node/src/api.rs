@@ -302,9 +302,8 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
     }
     let members = s.node.members.read().unwrap();
     let mut info = json!({ "node": islandmail_core::keys::fmt_key(&s.node.seed.public()), "network": members.network, "network_id": islandmail_core::b64u(&members.topic()),
-                // The client protocol (unchanged by envelope v2, which clients never handle), then what the node writes.
+                // The client protocol (unchanged by envelope v2, which clients never handle).
                 "envelope_version": 1,
-                "envelope_writes": if s.node.writes_v2() { 2 } else { 1 },
                 "versions": islandmail_core::versions::report(), "build": env!("CARGO_PKG_VERSION"),
                 "encryption_key": s.node.current_encryption_key(),
                 "members_seq": members.seq, "auth": ["agent-token"],

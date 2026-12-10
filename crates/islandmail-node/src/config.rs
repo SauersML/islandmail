@@ -52,10 +52,6 @@ pub struct Config {
     /// release time), so a reply's timing links its host to the asker's less. 0 (default): no hold. At most 300.
     #[serde(default)]
     pub send_delay_s: u64,
-    /// Write envelope v2 (hybrid X25519 + ML-KEM-1024 key wrap). Unset: this build's default
-    /// (`islandmail_core::versions::WRITE_V2`). Every build reads both versions.
-    #[serde(default)]
-    pub envelope_v2: Option<bool>,
     /// Never seal v1 for a reader without an ML-KEM key: wait for it, then refuse (503). Off by default (mixed
     /// networks); env ISLANDMAIL_ENVELOPE_V2_ONLY=1 turns it on too.
     #[serde(default)]
@@ -66,9 +62,9 @@ pub struct Config {
     pub pq_transport_only: bool,
 }
 
-const KEYS: [&str; 17] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
+const KEYS: [&str; 16] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
                           "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "receipts", "relay_days",
-                          "envelope_v2", "envelope_v2_only", "pq_transport_only", "send_delay_s"];
+                          "envelope_v2_only", "pq_transport_only", "send_delay_s"];
 
 /// Whether env var `name` is set to a true value (1, true, yes, on).
 pub fn env_on(name: &str) -> bool {

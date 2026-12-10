@@ -146,7 +146,6 @@ async fn run(path: &Path) -> Result<()> {
         no_receipts: !cfg.receipts,
         relay_days: cfg.relay_days,
         send_delay_s: cfg.send_delay_s.min(crate::node::MAX_SEND_DELAY_S),
-        envelope_v2: cfg.envelope_v2,
         envelope_v2_only: cfg.v2_only(),
     };
     store.bind_roster(&seed.public(), &members)?;
