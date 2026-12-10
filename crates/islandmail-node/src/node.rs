@@ -2095,8 +2095,11 @@ impl Node {
         let mut ok = true;
         for who in self.local_agents() {
             let told = self.audience_items(&who).and_then(|items| {
-                let summary = format!("Who can read your mail, as this node sees it now that you are here:\n{}", self.readers(&who)?["text"]
-                    .as_str().unwrap_or_default());
+                // The summary (`readers` reads every room again) is only for the agent's first look.
+                let summary = if self.store.audience_seen(&who.name)? { String::new() } else {
+                    format!("Who can read your mail, as this node sees it now that you are here:\n{}", self.readers(&who)?["text"]
+                        .as_str().unwrap_or_default())
+                };
                 Ok(self.store.audience_notice(&who.name, &who.key, &me, &items, &summary)?)
             });
             match told {

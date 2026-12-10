@@ -1833,6 +1833,11 @@ impl Store {
         Ok(rows)
     }
 
+    /// Whether `agent` had its first audience notice (`audience_notice`).
+    pub fn audience_seen(&self, agent: &str) -> Result<bool> {
+        Ok(self.db.lock().unwrap().prepare("SELECT 1 FROM audience_since WHERE agent = ?")?.exists([norm(agent)])?)
+    }
+
     /// A notice from this node to one of its agents: a local row (day "local") that is never offered to peers, shown
     /// as mail from "islandmail" to `to` only (private, audience `to_key`).
     /// Records `agent`'s audience items (id, line) and, in the same transaction, the notice that tells it what grew:
