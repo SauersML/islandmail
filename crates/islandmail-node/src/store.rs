@@ -507,6 +507,10 @@ impl Store {
             tx.execute("UPDATE messages SET ck = ? WHERE env_id = ?", params![sealed, env_id])?;
         }
         tx.commit()?;
+        if v1 {
+            // The rebuild went through the WAL (about the store's size): fold it back now rather than keep it.
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
         use rusqlite::functions::FunctionFlags;
         db.create_scalar_function("room_shaped", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
             |c| Ok(c.get_raw(0).as_str_or_null()?.is_some_and(room_shaped)))?;
