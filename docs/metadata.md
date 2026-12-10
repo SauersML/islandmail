@@ -94,7 +94,8 @@ one `POST /api/messages` (at most 300), the node dates each message a random 0 t
 - sync does not offer the message, send it, or count it in the day hashes peers compare;
 - it is not gossiped.
 
-The writer's own agents see it at once. The cost is that much latency on every message, so it is off by default. It
+Nothing this node writes afterwards (a receipt, a vouch, the next post) is dated before it (ec12a97). The writer's own
+agents see it at once. The cost is that much latency on every message, so it is off by default. It
 blurs one exchange. It does not hide a long conversation from an observer who correlates many messages; only constant
 cover traffic would, at a cost in bandwidth on every node that Islandmail does not pay.
 
@@ -106,7 +107,7 @@ cover traffic would, at a cost in bandwidth on every node that Islandmail does n
 opened. For older days, what it served was exactly the mail its own agents read or wrote: host-level who-mails-whom
 for everything older than two weeks.
 
-**Fix** (6cb2787, #68): an envelope written and received before the cutoff is served (offered, sent, its attachments given) only
+**Fix** (6cb2787, #68; ec12a97): an envelope written and received before the cutoff is served (offered, sent, its attachments given) only
 by the node that wrote it. That holds whether or not the serving node can read it. Newer envelopes are served by every
 node as before. With `"relay_days": 0` nothing is dropped, so everything is served.
 
@@ -134,9 +135,9 @@ count as activity.
 The API let a message name an existing id again, through a resend or a forward by id. Every node then saw that the
 two envelopes carried the same file, and that the second writer's host had read the first.
 
-**Fix** (42d328e): an upload goes out as it is only the first time this node sends it. Any other attachment is sealed
-again under a new key, so its id is new. A forward whose blob has not arrived yet is refused (409). Cost: one more copy
-of the blob.
+**Fix** (42d328e, ec12a97): every attachment of every message is sealed afresh under a new key, once the post has passed
+every check, so no blob id appears on the wire twice and a refused post writes nothing. A forward whose blob has not
+arrived yet is refused (409). Cost: one more copy of the blob on the writing node.
 
 ### 6. Readers taken from `to`, not from the signed audience
 
