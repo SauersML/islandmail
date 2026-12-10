@@ -316,12 +316,14 @@ pub struct Served {
 }
 
 impl Served {
-    fn cutoff_ts(&self) -> String {
-        islandmail_core::ts_from_millis(self.cutoff_ms)
-    }
+    /// Whether a `messages` row is served; ?1 to ?4 are `params`' own, a query's start at ?5.
+    const SQL: &'static str = "day != 'local' AND (json_extract(env, '$.node') = ?1 OR ts >= ?2 OR received >= ?3)
+                               AND NOT (json_extract(env, '$.node') = ?1 AND ts > ?4)";
 
-    fn now_ts(&self) -> String {
-        islandmail_core::ts_from_millis(self.now_ms)
+    fn params<const N: usize>(&self, rest: [Value; N]) -> impl rusqlite::Params {
+        let ts = islandmail_core::ts_from_millis;
+        params_from_iter([self.me.clone().into(), ts(self.cutoff_ms).into(), self.cutoff_ms.into(), ts(self.now_ms).into()]
+            .into_iter().chain(rest))
     }
 }
 
@@ -755,7 +757,7 @@ impl Store {
         let mut st = db.prepare("SELECT day, env_id FROM messages WHERE day != 'local'
                                    AND NOT (json_extract(env, '$.node') = ?1 AND ts > ?2)
                                  UNION SELECT day, env_id FROM pruned ORDER BY day, env_id")?;
-        let (me, now) = served.map_or((String::new(), String::new()), |s| (s.me.clone(), s.now_ts()));
+        let (me, now) = served.map_or((String::new(), String::new()), |s| (s.me.clone(), islandmail_core::ts_from_millis(s.now_ms)));
         let mut out = BTreeMap::new();
         let mut cur: Option<(String, blake3::Hasher, u64)> = None;
         let mut rows = st.query(params![me, now])?;
@@ -779,49 +781,33 @@ impl Store {
         Ok(out)
     }
 
-    /// `ids_for_day` as peers are told it (`Served`).
-    pub fn served_ids_for_day(&self, day: &str, after: &str, limit: usize, served: &Served) -> Result<Vec<String>> {
+    /// A day's envelope ids, as peers are told them (`Served`).
+    pub fn ids_for_day(&self, day: &str, after: &str, limit: usize, served: &Served) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT env_id FROM messages WHERE day = ?1 AND day != 'local' AND env_id > ?2
-                                 AND (json_extract(env, '$.node') = ?3 OR ts >= ?4 OR received >= ?5)
-                                 AND NOT (json_extract(env, '$.node') = ?3 AND ts > ?7) ORDER BY env_id LIMIT ?6")?;
-        let ids = st.query_map(params![day, after, served.me, served.cutoff_ts(), served.cutoff_ms, limit as i64, served.now_ts()],
-                               |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        let mut st = db.prepare(&format!("SELECT env_id FROM messages WHERE day = ?5 AND env_id > ?6 AND {} ORDER BY env_id LIMIT ?7",
+                                         Served::SQL))?;
+        let ids = st.query_map(served.params([day.to_string().into(), after.to_string().into(), (limit as i64).into()]), |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(ids)
     }
 
     /// `envelopes` as peers get them (`Served`).
     pub fn served_envelopes(&self, ids: &[String], served: &Served) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT env FROM messages WHERE env_id = ?1 AND day != 'local'
-                                 AND (json_extract(env, '$.node') = ?2 OR ts >= ?3 OR received >= ?4)
-                                 AND NOT (json_extract(env, '$.node') = ?2 AND ts > ?5)")?;
-        let (cut, now) = (served.cutoff_ts(), served.now_ts());
+        let mut st = db.prepare(&format!("SELECT env FROM messages WHERE env_id = ?5 AND {}", Served::SQL))?;
         let mut out = Vec::new();
         for id in ids {
-            if let Some(e) = st.query_row(params![id, served.me, cut, served.cutoff_ms, now], |r| r.get::<_, String>(0)).optional()? {
+            if let Some(e) = st.query_row(served.params([id.clone().into()]), |r| r.get::<_, String>(0)).optional()? {
                 out.push(e);
             }
         }
         Ok(out)
     }
 
-    /// An attachment as peers get it (`Served`): one received before the cutoff only if this node wrote an envelope
-    /// naming it (or it is an upload here).
+    /// An attachment as peers get it: only while an envelope naming it is served (`Served`).
     pub fn served_blob(&self, id: &str, served: &Served) -> Result<Option<Vec<u8>>> {
         let db = self.db.lock().unwrap();
-        Ok(db.query_row("SELECT data FROM blobs WHERE id = ?1 AND (created >= ?3
-                           OR EXISTS (SELECT 1 FROM uploads u WHERE u.id = ?1)
-                           OR EXISTS (SELECT 1 FROM messages m, json_each(m.blobs) j
-                                      WHERE j.value = ?1 AND json_extract(m.env, '$.node') = ?2))",
-                        params![id, served.me, served.cutoff_ms], |r| r.get(0)).optional()?)
-    }
-
-    pub fn ids_for_day(&self, day: &str, after: &str, limit: usize) -> Result<Vec<String>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT env_id FROM messages WHERE day = ? AND day != 'local' AND env_id > ? ORDER BY env_id LIMIT ?")?;
-        let ids = st.query_map(params![day, after, limit as i64], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
-        Ok(ids)
+        Ok(db.query_row(&format!("SELECT data FROM blobs WHERE id = ?5 AND EXISTS (SELECT 1 FROM messages, json_each(messages.blobs) j
+                                  WHERE j.value = ?5 AND {})", Served::SQL), served.params([id.to_string().into()]), |r| r.get(0)).optional()?)
     }
 
     pub fn envelopes(&self, ids: &[String]) -> Result<Vec<String>> {
@@ -1093,20 +1079,7 @@ impl Store {
         Ok(db.query_row("SELECT data FROM blobs WHERE id = ?", [id], |r| r.get(0)).optional()?)
     }
 
-    /// The blob key of `owner`'s own upload `id`, if it has one.
-    pub fn upload_key(&self, id: &str, owner: &str) -> Result<Option<String>> {
-        let db = self.db.lock().unwrap();
-        Ok(db.query_row("SELECT key FROM uploads WHERE id = ? AND owner = ?", [id, owner], |r| r.get(0)).optional()?)
-    }
 
-    /// Whether an envelope written by `node` already names blob `id` (its id is on the wire: another message naming
-    /// it would be linked to that one).
-    pub fn blob_sent_by(&self, id: &str, node: &str) -> Result<bool> {
-        let db = self.db.lock().unwrap();
-        let sent = db.prepare("SELECT 1 FROM messages, json_each(messages.blobs) j WHERE j.value = ? AND json_extract(env, '$.node') = ?")?
-            .exists(params![id, node])?;
-        Ok(sent)
-    }
 
     /// Blob ids some stored envelope references that this node does not hold yet.
     pub fn missing_blobs(&self, after: &str, limit: usize) -> Result<Vec<String>> {
@@ -1838,11 +1811,11 @@ mod tests {
         for (e, blob) in [(&theirs, "blob-theirs"), (&mine, "blob-mine"), (&recent, "blob-recent")] {
             let at = islandmail_core::parse_ts(&e.ts).unwrap();
             store.insert_with(e, None, None, "[]", None, at, &Extra { kind: "mail", ..Default::default() })?.unwrap();
-            store.put_blob(blob, b"ciphertext", at)?;
+            store.put_blob(blob, b"ciphertext", now)?; // a blob may arrive long after its envelope
         }
         let served = Served { me: fmt_key(&me.public()), cutoff_ms: now - 14 * day_ms, now_ms: now };
         let all = Served { me: served.me.clone(), cutoff_ms: 0, now_ms: now };
-        let ids = |s: &Served, e: &Envelope| store.served_ids_for_day(e.day(), "", 100, s).unwrap();
+        let ids = |s: &Served, e: &Envelope| store.ids_for_day(e.day(), "", 100, s).unwrap();
         assert!(!ids(&served, &theirs).contains(&theirs.id), "an old envelope another node wrote is not offered");
         assert!(ids(&served, &mine).contains(&mine.id) && ids(&served, &recent).contains(&recent.id));
         let asked = [theirs.id.clone(), mine.id.clone(), recent.id.clone()];
@@ -1893,7 +1866,7 @@ mod tests {
         assert!(store.get_blob("blob-fresh")?.is_some() && store.get_blob("blob-g")?.is_some());
         assert_eq!(store.envelopes(&[fresh.id.clone(), granted.id.clone()])?.len(), 2);
         assert_eq!(store.day_hashes()?, before, "day hashes still match peers that keep it");
-        assert!(store.ids_for_day(old.day(), "", 100)?.iter().all(|i| *i != old.id), "never offered to peers");
+        assert!(store.ids_for_day(old.day(), "", 100, &Served { me: String::new(), cutoff_ms: 0, now_ms: now })?.iter().all(|i| *i != old.id), "never offered to peers");
         assert_eq!(store.prune_sealed(now - 14 * day_ms)?, 0);
 
         // A key grant for it later (a room this host was added to): forget the drop, so sync fetches it again.

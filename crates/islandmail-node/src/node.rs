@@ -202,6 +202,8 @@ pub struct Node {
     kem_missing: Mutex<HashMap<PublicKey, i64>>,
     /// When this node last logged sealing v1 for want of a key's ML-KEM key (at most hourly per key).
     kem_warned: Mutex<HashMap<PublicKey, i64>>,
+    /// The time of the latest envelope this node wrote (`post`).
+    last_written: Mutex<i64>,
     pub seed: Seed,
     pub opts: Opts,
     pub events: broadcast::Sender<i64>,
@@ -272,6 +274,7 @@ impl Node {
             openers: Mutex::new(HashMap::new()),
             kem_missing: Mutex::new(HashMap::new()),
             kem_warned: Mutex::new(HashMap::new()),
+            last_written: Mutex::new(0),
             roster: RwLock::new(Vec::new()),
             issuance: Mutex::new(()),
             trust: watch::channel(0).0,
@@ -806,14 +809,9 @@ impl Node {
             }
             _ => return Err(bad_files()),
         };
-        let mut files = Vec::new();
-        let mut file_ids = file_ids;
-        for id in file_ids.iter_mut() {
-            let (f, plain) = self
-                .usable_file(id, who)?
-                .ok_or_else(|| ApiError::new(400, format!("unknown file id {}", id.chars().take(40).collect::<String>())))?;
-            files.push(self.fresh_blob(id, f, plain, who)?);
-        }
+        let attached = file_ids.iter().map(|id| self.usable_file(id, who)?
+            .ok_or_else(|| ApiError::new(400, format!("unknown file id {}", id.chars().take(40).collect::<String>()))))
+            .collect::<Result<Vec<_>, _>>()?;
         let to_v = body.get("to");
         if to_v.is_none() || to_v == Some(&Value::Null) || to_v == Some(&json!("")) {
             return Err(ApiError::new(
@@ -825,7 +823,7 @@ impl Node {
         let thread = field(body.get("thread").unwrap_or(&json!("general")), "thread", |s| {
             !s.chars().any(|c| c.is_control())
         })?;
-        let text = clean_text(body.get("text"), !files.is_empty())?;
+        let text = clean_text(body.get("text"), !attached.is_empty())?;
         let mode = match body.get("mode") {
             // Private unless the sender asks for members: only the recipients, their home nodes and the sender.
             None => Mode::Private,
@@ -843,7 +841,10 @@ impl Node {
             Some(_) => return Err(ApiError::new(400, "meta must be the JSON text of the room fields")),
         };
         let meta = islandmail_core::room::Meta::parse(&meta_raw).map_err(|e| ApiError::new(400, format!("{e}")))?;
-        let bookkeeping = meta.receipt.is_some() || meta.ui_consent.is_some();
+        let extra = crate::store::Extra::of(&meta_raw, &meta);
+        // What the node writes itself, not the agent: no message allowance, no default hold.
+        let bookkeeping = matches!(extra.kind, "grant" | "receipt" | "consent")
+            || matches!(meta.event, Some(islandmail_core::room::Event::Vouch { .. }));
         if bookkeeping {
             self.rate(&who.sub, "receipt", 5000)?;
         } else {
@@ -894,27 +895,6 @@ impl Node {
                 return Ok(Posted { reaches: self.reaches(&row.recipient, &who.sub), row, repeated: true, sealed: None });
             }
         }
-        // A hold: the envelope is dated and released a random 0..=delay seconds from now (`store::Served`).
-        let delay_s = match body.get("delay_s") {
-            None | Some(Value::Null) => if bookkeeping { 0 } else { self.opts.send_delay_s },
-            Some(v) => v.as_u64().filter(|d| *d <= MAX_SEND_DELAY_S)
-                .ok_or_else(|| ApiError::new(400, format!("delay_s must be 0 to {MAX_SEND_DELAY_S} seconds")))?,
-        };
-        let hold_ms = if delay_s == 0 { 0 } else {
-            (u64::from_le_bytes(islandmail_core::random_bytes::<8>()) % (delay_s * 1000 + 1)) as i64
-        };
-        // Bound to this node: no other node can seal the signed message again as its own.
-        let t = now_millis() + hold_ms;
-        let (ts, salt) = (ts_from_millis(t), islandmail_core::envelope::bound_salt(&self.seed.public()).to_vec());
-        let digest = islandmail_core::envelope::post_digest_meta(&salt, &text, &files, &meta_raw)?;
-        let st = PostStatement {
-            from: &who.name, sub: &me_agent.sub, to: &to, thread: &thread, mode,
-            ts: &ts, digest: &digest, blobs: &file_ids, recipients: &recipients,
-        }.signing_bytes(&members);
-        let sig = islandmail_core::b64u(&seed.sign(&st));
-        let attest = Attest { key, digest, sig, cert: self.carried(&me_agent, t) };
-        let parents = self.store.heads(&thread)?;
-        let b = Body { text: text.clone(), files: files.clone(), salt: islandmail_core::b64u(&salt), meta: meta_raw.clone() };
         // Content keys of v2 envelopes travel only in v2 grants, whatever this node writes otherwise.
         let grants_v2 = self.grants_v2(&meta);
         let mut hybrid = self.writes_v2() || grants_v2;
@@ -979,6 +959,47 @@ impl Node {
                      with this one first", label(&w.key)) });
             }
         }
+        // A hold: the envelope is dated and released a random 0..=delay seconds from now (`store::Served`).
+        let delay_s = match body.get("delay_s") {
+            None | Some(Value::Null) => if bookkeeping { 0 } else { self.opts.send_delay_s },
+            Some(v) => v.as_u64().filter(|d| *d <= MAX_SEND_DELAY_S)
+                .ok_or_else(|| ApiError::new(400, format!("delay_s must be 0 to {MAX_SEND_DELAY_S} seconds")))?,
+        };
+        let hold_ms = if delay_s == 0 { 0 } else {
+            (u64::from_le_bytes(islandmail_core::random_bytes::<8>()) % (delay_s * 1000 + 1)) as i64
+        };
+        // Never dated before what this node wrote earlier, so nothing that follows a held message (its receipts,
+        // a vouch, the next post) shows it early.
+        let t = {
+            let mut last = self.last_written.lock().unwrap();
+            *last = (now_millis() + hold_ms).max(*last);
+            *last
+        };
+        let hold_ms = t - now_millis();
+        // Every attachment goes out sealed afresh: its blob id is new on the wire and links no two messages.
+        let mut file_ids = Vec::new();
+        let mut files = Vec::new();
+        for (mut f, plain) in attached {
+            self.rate(&who.sub, "upload", 60)?;
+            let plain = plain.ok_or_else(|| ApiError::new(409, "an attachment has not reached this node yet; try again soon"))?;
+            let (blob, key) = islandmail_core::crypto::seal_blob(&plain)?;
+            let id = blake3::hash(&blob).to_hex().to_string();
+            self.store.put_blob(&id, &blob, now_millis())?;
+            (f["id"], f["key"]) = (json!(id), json!(islandmail_core::b64u(&key)));
+            file_ids.push(id);
+            files.push(f);
+        }
+        // Bound to this node: no other node can seal the signed message again as its own.
+        let (ts, salt) = (ts_from_millis(t), islandmail_core::envelope::bound_salt(&self.seed.public()).to_vec());
+        let digest = islandmail_core::envelope::post_digest_meta(&salt, &text, &files, &meta_raw)?;
+        let st = PostStatement {
+            from: &who.name, sub: &me_agent.sub, to: &to, thread: &thread, mode,
+            ts: &ts, digest: &digest, blobs: &file_ids, recipients: &recipients,
+        }.signing_bytes(&members);
+        let sig = islandmail_core::b64u(&seed.sign(&st));
+        let attest = Attest { key, digest, sig, cert: self.carried(&me_agent, t) };
+        let parents = self.store.heads(&thread)?;
+        let b = Body { text: text.clone(), files: files.clone(), salt: islandmail_core::b64u(&salt), meta: meta_raw.clone() };
         let sealed = Sealed {
             v: if hybrid { 2 } else { 1 },
             classical,
@@ -1009,7 +1030,6 @@ impl Node {
             .map_err(|e| ApiError::new(503, format!("this node cannot write mail: {e}")))?;
         let readers = (mode == Mode::Private).then(|| readers_of(&agents, &o.header));
         let files_json = serde_json::to_string(&files).map_err(anyhow::Error::from)?;
-        let extra = crate::store::Extra::of(&meta_raw, &meta);
         let read = Read { header: &o.header, v: &v, ck: &o.ck };
         let row = match self.store.insert_with(&env, Some(read), Some(&text), &files_json, readers.as_deref(), now_millis(), &extra)? {
             Some(row) => row,
@@ -1031,18 +1051,14 @@ impl Node {
             self.owe_receipts(std::slice::from_ref(&row), "delivered", None);
         }
         let _ = self.events.send(row.id);
-        match tokio::runtime::Handle::try_current() {
-            Ok(rt) if hold_ms > 0 => {
-                // Gossiped at its time; until then sync does not offer it either (`served`).
-                let out = self.outbound.clone();
-                rt.spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(hold_ms as u64)).await;
-                    let _ = out.try_send(env);
-                });
-            }
-            // Without a runtime (unit tests) a held envelope goes by sync only.
-            _ if hold_ms > 0 => {}
-            _ => { let _ = self.outbound.try_send(env); }
+        if hold_ms == 0 {
+            let _ = self.outbound.try_send(env);
+        } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let out = self.outbound.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(hold_ms as u64)).await;
+                let _ = out.try_send(env);
+            });
         }
         let reaches = match &meta.room {
             Some(_) if !to.starts_with("room:") => self.reaches(&to, &who.sub),
@@ -1081,14 +1097,15 @@ impl Node {
 
     /// Post as `who` in a room, signed by this node with the caller's held or lent key: the room's plan decides the
     /// recipients and mode. `reply_to` is a message id prefix or envelope hash; `event` a membership event.
-    pub fn room_send(&self, who: &Caller, room: &str, text: &str, reply_to: Option<&str>,
-                     event: Option<&islandmail_core::room::Event>, files: &[String]) -> Result<Posted, ApiError> {
+    pub fn room_send(&self, who: &Caller, room: &str, mut body: Value, event: Option<&islandmail_core::room::Event>)
+                     -> Result<Posted, ApiError> {
         let members = self.members.read().unwrap().clone();
         let plan = self.room_plan(room, &who.name, event, &members, &self.agents())?;
-        let mut body = json!({ "to": plan.to, "thread": room, "text": text, "mode": plan.mode.as_str(), "room": true,
-                               "files": files });
-        if let Some(id) = reply_to.filter(|r| !r.is_empty()) {
+        if let Some(id) = body["reply_to"].as_str().filter(|r| !r.is_empty()) {
             body["reply_to"] = json!(crate::api::resolve(self, id, who)?.env_id);
+        }
+        for (k, v) in [("to", json!(plan.to)), ("thread", json!(room)), ("mode", json!(plan.mode.as_str())), ("room", json!(true))] {
+            body[k] = v;
         }
         if let Some(e) = event {
             body["event"] = serde_json::to_value(e).map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
@@ -1121,9 +1138,9 @@ impl Node {
                 Ok(json!({ "room": room, "unknown": unknown }))
             }
             "add" => Ok(json!({ "note": self.room_add(who, room, &members)? })),
-            "remove" => self.room_send(who, room, &format!("removed {at}"), None, Some(&Event::Remove { members }), &[])
+            "remove" => self.room_send(who, room, json!({ "text": format!("removed {at}") }), Some(&Event::Remove { members }))
                 .map(|_| json!({})),
-            "leave" => self.room_send(who, room, "left the room", None, Some(&Event::Leave {}), &[]).map(|_| json!({})),
+            "leave" => self.room_send(who, room, json!({ "text": "left the room" }), Some(&Event::Leave {})).map(|_| json!({})),
             "vouch" => {
                 if !islandmail_core::room::creator_of(room).is_some_and(|c| islandmail_core::addr::same(c, &who.name)) {
                     return Err(ApiError::new(403, "only the room's creator vouches for its members"));
@@ -1214,7 +1231,7 @@ impl Node {
         if !known.is_empty() {
             text += &format!(" with {}", known.iter().map(|m| format!("@{m}")).collect::<Vec<_>>().join(", "));
         }
-        self.room_send(who, &room, &text, None, Some(&event), &[])?;
+        self.room_send(who, &room, json!({ "text": text }), Some(&event))?;
         Ok((room, unknown))
     }
 
@@ -1245,25 +1262,6 @@ impl Node {
             return Err(ApiError::new(507, "attachment storage quota exceeded"));
         }
         Ok(json!({ "id": id, "name": name, "type": ty, "size": data.len() }))
-    }
-
-    /// The attachment as this message sends it: an upload of the caller's own that no envelope from this node named
-    /// yet goes out as it is; anything else (a forwarded attachment, or an upload sent before) is sealed again under a
-    /// new key, so its blob id is new and does not link this message to the earlier one on the wire. Sets `id`.
-    fn fresh_blob(&self, id: &mut String, mut f: Value, plain: Option<Vec<u8>>, who: &Caller) -> Result<Value, ApiError> {
-        let own = self.store.upload_key(id, &who.key)?.is_some_and(|k| f["key"] == json!(k));
-        if own && !self.store.blob_sent_by(id, &fmt_key(&self.seed.public()))? {
-            return Ok(f);
-        }
-        let plain = plain.ok_or_else(|| ApiError::new(409, format!(
-            "file {} has not reached this node yet; try again soon", &id[..12.min(id.len())])))?;
-        let (blob, key) = islandmail_core::crypto::seal_blob(&plain)?;
-        let new_id = blake3::hash(&blob).to_hex().to_string();
-        self.store.put_blob(&new_id, &blob, now_millis())?;
-        f["id"] = json!(new_id);
-        f["key"] = json!(islandmail_core::b64u(&key));
-        *id = new_id;
-        Ok(f)
     }
 
     /// The file reference {id, name, type, size, key} for `id` the viewer may use, and the plaintext if the blob is
@@ -2171,7 +2169,7 @@ impl Node {
         let entries = self.vouch_entries(room)?;
         if !entries.is_empty() {
             let text = format!("vouched for the nodes of {}", entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", "));
-            self.room_send(who, room, &text, None, Some(&islandmail_core::room::Event::Vouch { members: entries }), &[])?;
+            self.room_send(who, room, json!({ "text": text }), Some(&islandmail_core::room::Event::Vouch { members: entries }))?;
         }
         self.grant_open_events(who, room)?;
         Ok(())
@@ -2782,8 +2780,9 @@ pub(crate) mod tests {
         node.refresh();
         let alice = node.verify(&agent_token(&agent, &node.seed.public())).unwrap();
         let f = node.upload(&alice, "a.txt", "text/plain", b"real bytes").unwrap();
-        let id = f["id"].as_str().unwrap().to_string();
-        // An earlier members-mode row (as a member node could write) naming alice's blob with a wrong key.
+        let p = node.post(&alice, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "see file", "files": [f["id"]] })).unwrap();
+        let id = p.row.to_message()["files"][0]["id"].as_str().unwrap().to_string();
+        // A members-mode row (as a member node could write) naming alice's sent blob with a wrong key.
         let decoy_body = Body { text: "decoy".into(), ..Default::default() };
         let decoy = Envelope::seal(Draft { thread: "t", parents: vec![], ts: now_ts(), from: "a.alice", to: "all",
             mode: Mode::Members, body: &decoy_body, blobs: vec![id.clone()],
@@ -2794,7 +2793,6 @@ pub(crate) mod tests {
         let opened = decoy.open_for([&node.seed]).unwrap().unwrap();
         let read = Read { header: &opened.header, v: &v, ck: &opened.ck };
         node.store.insert_with(&decoy, Some(read), Some("decoy"), &wrong.to_string(), None, now_millis(), &Default::default()).unwrap().unwrap();
-        node.post(&alice, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "see file", "files": [id] })).unwrap();
         // Another reader (built directly: this test is about attachment keys, not the member-list sign-in check).
         let bob = Caller { key: bob_key, name: "a.bob".into(), sub: "agent:bob@t".into(), exp_ms: i64::MAX };
         let (_, bytes) = node.download(&id, &bob).unwrap();
@@ -2802,30 +2800,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_attachment_sent_again_gets_a_new_blob_id() {
+    fn every_message_sends_its_attachments_under_new_blob_ids() {
         let (node, alice, _b, _l, mut rx) = setup();
         let who = node.verify(&agent_token(&alice, &node.seed.public())).unwrap();
-        let f = node.upload(&who, "a.txt", "text/plain", b"same bytes").unwrap();
-        let id = f["id"].as_str().unwrap().to_string();
-        let post = |text: &str, id: &str| node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t",
-                                                                   "text": text, "files": [id] })).unwrap();
-        // The first message sends the upload as it is.
-        let first = post("one", &id);
-        assert_eq!(rx.try_recv().unwrap().blobs, vec![id.clone()]);
-        // Sending it again (or forwarding it by id) seals it again: a new blob id on the wire, the same bytes.
-        let second = post("two", &id);
-        let e = rx.try_recv().unwrap();
-        assert_eq!(e.blobs.len(), 1);
-        assert_ne!(e.blobs[0], id, "the same blob id would link the two messages");
-        let again = second.row.to_message()["files"][0]["id"].as_str().unwrap().to_string();
-        assert_eq!(again, e.blobs[0]);
-        assert_eq!(node.download(&again, &who).unwrap().1, b"same bytes");
-        assert_eq!(node.download(&id, &who).unwrap().1, b"same bytes");
-        assert_eq!(first.row.to_message()["files"][0]["id"], json!(id));
-        // Forwarding the new one again gives yet another id.
-        let third = post("three", &again);
-        assert_ne!(third.row.to_message()["files"][0]["id"], json!(again));
+        let id = node.upload(&who, "a.txt", "text/plain", b"same bytes").unwrap()["id"].as_str().unwrap().to_string();
+        let blobs = || node.store.conn().query_row("SELECT count(*) FROM blobs", [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = blobs();
+        // A refused post writes nothing.
+        assert!(node.post(&who, &json!({ "to": "", "text": "x", "files": [id] })).is_err());
+        assert_eq!(blobs(), before);
+        // Each attachment of each message is sealed afresh, the upload's own id included, even twice in one message.
+        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "text": "two", "files": [id, id] })).unwrap();
+        let sent = rx.try_recv().unwrap().blobs;
+        assert!(sent.len() == 2 && sent[0] != sent[1] && !sent.contains(&id), "{sent:?}");
+        let again = p.row.to_message()["files"][1]["id"].as_str().unwrap().to_string();
+        assert_eq!(again, sent[1]);
+        // Forwarding a sent one by id gives yet another.
+        node.post(&who, &json!({ "to": "all", "mode": "members", "text": "fwd", "files": [again] })).unwrap();
+        assert!(!rx.try_recv().unwrap().blobs.contains(&again));
+        for id in [&id, &again] {
+            assert_eq!(node.download(id, &who).unwrap().1, b"same bytes");
+        }
     }
+
 
     #[test]
     fn private_mail_reaches_only_its_signed_audience() {
@@ -2925,17 +2922,17 @@ pub(crate) mod tests {
         assert!(node.store.get(held.row.id, &who).unwrap().is_some());
         let served = node.served();
         let day = &held.row.ts[..10];
-        assert!(!node.store.served_ids_for_day(day, "", 1000, &served).unwrap().contains(&held.row.env_id));
+        assert!(!node.store.ids_for_day(day, "", 1000, &served).unwrap().contains(&held.row.env_id));
         assert!(node.store.served_envelopes(std::slice::from_ref(&held.row.env_id), &served).unwrap().is_empty());
         let now_hashes = node.store.served_day_hashes(&served).unwrap();
         assert_eq!(now_hashes.get(day), before.get(day));
         // From its time on it is served like any other.
         let later = crate::store::Served { now_ms: now_millis() + 301_000, ..node.served() };
-        assert!(node.store.served_ids_for_day(day, "", 1000, &later).unwrap().contains(&held.row.env_id));
+        assert!(node.store.ids_for_day(day, "", 1000, &later).unwrap().contains(&held.row.env_id));
         assert_eq!(node.store.served_envelopes(std::slice::from_ref(&held.row.env_id), &later).unwrap().len(), 1);
-        // No hold: gossiped and served at once.
-        let now = node.post(&who, &msg("now", json!(0))).unwrap();
-        assert_eq!(rx.try_recv().unwrap().id, now.row.env_id);
+        // No hold of its own, but written after the held one: not dated before it.
+        let next = node.post(&who, &msg("next", json!(0))).unwrap();
+        assert!(next.row.ts >= held.row.ts && rx.try_recv().is_err());
     }
 
     #[test]
@@ -2975,9 +2972,8 @@ pub(crate) mod tests {
             changed.files[0][field] = replacement;
             assert!(e.check_body(&o.header, &changed).is_err());
         }
-        assert_eq!(e.blobs, vec![id.clone()]);
         let m = p.row.to_message();
-        assert_eq!(m["files"][0]["id"], json!(id));
+        assert_eq!(m["files"][0]["id"], json!(e.blobs[0]));
         assert!(m["files"][0].get("key").is_none(), "blob key never shown");
         let (_, bytes) = node.download(&id, &who).unwrap();
         assert_eq!(bytes, b"attached bytes");
@@ -3509,6 +3505,28 @@ pub(crate) mod tests {
                 &pod.seed, std::slice::from_ref(&target)).unwrap();
             assert_eq!(env.open_by(&pod.opening_keys(env.ts_ms())).unwrap().is_some(), opens, "dated {ms} ms, epoch {e}");
         }
+    }
+
+    #[test]
+    fn a_hold_covers_room_posts_and_what_follows_but_not_bookkeeping() {
+        let (mut mac, _pod, _ops, bob) = sealed_net();
+        let soon = || ts_from_millis(now_millis() + 1000);
+        mac.opts.send_delay_s = MAX_SEND_DELAY_S;
+        // The node's own bookkeeping is neither held nor counted against the agent's message allowance.
+        let items: Vec<GrantItem> = (0..65).map(|i| GrantItem { env: format!("{i:064x}"), ck: islandmail_core::b64u(&[7u8; 32]) }).collect();
+        let grants = mac.post_grants(&bob, json!({ "to": "dana", "thread": "h.bob/plan", "mode": "private" }), None, &items).unwrap();
+        let row = |e: &String| mac.store.row_of(e).unwrap().unwrap();
+        assert!(grants.len() == 2 && grants.iter().all(|e| row(e).ts <= soon()));
+        assert!(!mac.rates.lock().unwrap().keys().any(|k| k.1 == "message"), "not charged as messages");
+        // A room post takes delay_s, and what this node writes after a held message is not dated before it.
+        mac.opts.send_delay_s = 0;
+        mac.new_room(&bob, "plan", &["dana".to_string()], "", false).unwrap();
+        let held = loop {
+            let p = mac.room_send(&bob, "h.bob/plan", json!({ "text": "later", "delay_s": 300 }), None).unwrap();
+            if p.row.ts > soon() { break p; }
+        };
+        let next = mac.room_send(&bob, "h.bob/plan", json!({ "text": "now" }), None).unwrap();
+        assert!(next.row.ts >= held.row.ts);
     }
 
     #[test]

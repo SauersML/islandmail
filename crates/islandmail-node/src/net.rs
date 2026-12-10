@@ -350,7 +350,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
     let mut r = Resp::default();
     match req {
         Req::Days => r.days = node.store.served_day_hashes(&node.served())?,
-        Req::Ids { day, after } => r.ids = node.store.served_ids_for_day(&day, &after, IDS_PER_GET, &node.served())?,
+        Req::Ids { day, after } => r.ids = node.store.ids_for_day(&day, &after, IDS_PER_GET, &node.served())?,
         Req::Get { ids } => {
             let ids: Vec<String> = ids.into_iter().take(IDS_PER_GET).collect();
             let (envelopes, taken) = get_within(node, &ids, GET_BUDGET)?;
@@ -583,7 +583,7 @@ impl Ctx {
         node.note_trust_synced();
         let theirs = call(&conn, &network, &Req::Days).await?.days;
         let n2 = node.clone();
-        let mine = tokio::task::spawn_blocking(move || n2.store.day_hashes()).await??;
+        let mine = tokio::task::spawn_blocking(move || n2.store.served_day_hashes(&n2.served())).await??;
         let differ: Vec<String> = theirs.iter().filter(|(d, h)| mine.get(*d) != Some(*h)).map(|(d, _)| d.clone()).collect();
         let mut added = 0;
         let source = format!("sync from {}", peer.fmt_short());

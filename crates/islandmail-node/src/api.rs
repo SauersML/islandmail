@@ -438,11 +438,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
         let (v, who) = (v.clone(), who.clone());
         let tried = blocking(&s.node, move |n| match v["room"].as_str().filter(|_| v.get("to").is_none()) {
             // {room, text, files?, reply_to?}: a room post, where the room's plan decides recipients and mode.
-            Some(room) => {
-                let files: Vec<String> = v["files"].as_array().map(|a| a.iter().filter_map(|f| f.as_str().map(String::from)).collect())
-                    .unwrap_or_default();
-                n.room_send(&who, room, v["text"].as_str().unwrap_or(""), v["reply_to"].as_str(), None, &files)
-            }
+            Some(room) => n.room_send(&who, &room.to_string(), v.clone(), None),
             None => n.post(&who, &v),
         }).await;
         match tried {

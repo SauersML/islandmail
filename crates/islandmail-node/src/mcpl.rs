@@ -414,7 +414,7 @@ impl Conn {
                 let room = params["channelId"].as_str().and_then(|c| c.strip_prefix("room:")).unwrap_or("").to_string();
                 let text: Vec<&str> = params["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect())
                     .unwrap_or_default();
-                match self.node.room_send(&self.who, &room, &text.join("\n"), params["replyTo"].as_str(), None, &[]) {
+                match self.node.room_send(&self.who, &room, json!({ "text": text.join("\n"), "reply_to": params["replyTo"] }), None) {
                     Ok(p) => {
                         let mut r = json!({ "delivered": true, "messageId": islandmail_core::short_id(&p.row.env_id) });
                         if let Some(sealed) = &p.sealed {
@@ -572,8 +572,7 @@ impl Conn {
             }
             "room_send" => {
                 let room = args["room"].as_str().unwrap_or("").to_string();
-                let reply_to = args["reply_to"].as_str();
-                let p = n.room_send(me, &room, args["text"].as_str().unwrap_or(""), reply_to, None, &[])?;
+                let p = n.room_send(me, &room, json!({ "text": args["text"], "reply_to": args["reply_to"] }), None)?;
                 Ok(format!("Posted {} in room {}.{}", islandmail_core::short_id(&p.row.env_id), room, sealed_note(&p)))
             }
             "get" => {
