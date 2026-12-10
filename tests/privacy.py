@@ -40,7 +40,7 @@ def main():
     def cl(h, *args):
         return net.client(h, *args, timeout=120)
 
-    def rows(h, q="SELECT sender, recipient, thread, mode, text, env FROM messages"):
+    def rows(h, q="SELECT sender, recipient, thread, mode, text, (SELECT env FROM envelopes e WHERE e.id = messages.id) FROM messages"):
         # The store is encrypted at rest; the node reads it under its store key.
         p = subprocess.run([a.bin, "query", os.path.join(work, h + ".json"), q], capture_output=True, text=True, timeout=60)
         if p.returncode != 0:

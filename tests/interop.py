@@ -50,7 +50,7 @@ def main():
 
     def version_at(h, text):
         # The envelope version this node stored the message under (its store is encrypted: read through `query`).
-        q = "SELECT json_extract(env, '$.v') FROM messages WHERE text = '%s'" % text.replace("'", "''")
+        q = "SELECT json_extract((SELECT env FROM envelopes e WHERE e.id = messages.id), '$.v') FROM messages WHERE text = '%s'" % text.replace("'", "''")
         try:
             rows = [json.loads(line) for line in run(a.bin, "query", os.path.join(work, h + ".json"), q).splitlines() if line]
         except subprocess.CalledProcessError:

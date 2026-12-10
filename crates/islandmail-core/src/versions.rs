@@ -25,8 +25,8 @@ pub fn v1_closes_ms() -> i64 {
 
 /// Trust file (`members.json`).
 pub const TRUST_FILE: u32 = 1;
-/// SQLite store (`PRAGMA user_version`).
-pub const STORE: i64 = 1;
+/// SQLite store (`PRAGMA user_version`). A node opens version 1 and moves its envelopes out of the rows.
+pub const STORE: i64 = 2;
 pub const SYNC: &[u8] = b"islandmail/sync/2";
 /// Key event log objects (`kel`): events, receipts and kills this build reads and writes.
 pub const KEL: u8 = crate::kel::VERSION;
