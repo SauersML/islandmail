@@ -2,7 +2,8 @@
 
 Status: core formats and verification (`islandmail-core` `kel`, `sigs`) and the node (release A: it verifies, stores,
 replicates and follows logs, receipts as a witness, honors kills; `islandmail-node kel` builds events) are implemented;
-client commands and operator vouches land in later stages. Issue #42. Step 4 of the post-quantum plan, after post-quantum transport (#48), the
+client commands (`islandmail.py identity`) and operator vouches (`identity vouch`, `POST /api/kel/vouches`) are implemented too.
+Hybrid current keys sign from release C. Issue #42. Step 4 of the post-quantum plan, after post-quantum transport (#48), the
 hybrid key wrap (#49) and forward secrecy via rotating node keys.
 
 ## Problem
@@ -218,7 +219,9 @@ Witnesses are up to 7 node keys the agent names in each establishment event; the
 - Witness policy (what an honest witness node does): it receipts at most one rotation per `(aid, sn)`, none at an
   `sn` where it vouched a recovery, and none while two rotations compete there (a fork is for operators to settle), except past a fork with exactly one
   receipted side, where it receipts the agent's next rotation (rule 3.i's "a receipted rotation follows it"); it vouches a recovery at an `sn` where it receipted a rotation only when it holds
-  rotation-key duplicity proof for that `sn` (rule 3.i). It refuses to vouch when the recovery's `ts` is more than 5
+  rotation-key duplicity proof for that `sn` (rule 3.i). (As built: a node vouches only through its operator, `identity
+  vouch --config` signed with the node key; it never vouches by itself. It takes the vouch, then the recovery, and
+  gossips both, so every node stores a recovery only after a vouch for it.) It refuses to vouch when the recovery's `ts` is more than 5
   minutes from its clock, so `eff` is anchored to witness time.
 
 | n | tr | tv | Can recover with |
@@ -314,8 +317,8 @@ In release A (as built): the roster keeps, for each name a log speaks for, only 
 certificates for its earlier keys stop counting (`kel::apply`). A hybrid current key signs nothing until release C (no
 envelope, token or certify proof carries a hybrid signature yet). The identity file may hold a rotation the agent made
 and its witnesses have not receipted yet (`"pending": {"seed": …}`): the node holds that key too, so it opens and signs
-with it as soon as the rotation stands. Stored history the agent read under an earlier key is not yet shown to its new
-key (visibility is still by the key mail was wrapped to); that follows with the client stage.
+with it as soon as the rotation stands. A log's keys read as one: mail sealed to any key the log had stays visible to its current key (the
+store's `reads_as`), so an agent keeps its history across rotations and recoveries.
 
 **Old keys after a rotation.** Mail and room events signed by an earlier key are accepted if dated before the event
 that replaced it. With a co-signed rotation (P present) this holds for `relay_days` after the rotation, so mail
@@ -348,8 +351,9 @@ the new key.
 counts only for the KEL's current key; certs for earlier keys stop adding homes when the rotation is accepted. The home
 node issues the new cert itself (`certify_identities` with the new held seed). A kill also makes the home node issue
 its existing `Revocation` for the killed key, so pre-KEL nodes stop accepting it too; so does a rotation without the
-old key's co-signature, or a recovery, for the replaced key, dated at that event. A co-signed rotation revokes nothing:
-the old key is not presumed stolen, and its mail keeps the relay window everywhere. Certify proofs for a hybrid key
+old key's co-signature, or a recovery, for the replaced key, dated at that event. A co-signed rotation's revocation is dated
+`relay_days` after it: the old key is not presumed stolen, and mail by it arriving before then still counts
+everywhere (a revocation counts against mail arriving after it, docs/day-anchors.md). Certify proofs for a hybrid key
 use the hybrid signature over the same statement.
 
 **Members lists.** `Member` gains optional `aid` (and `kel_sn`, the lowest `sn` this host will accept). With `aid`,

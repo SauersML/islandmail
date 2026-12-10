@@ -369,6 +369,10 @@ impl Node {
         let view = self.kel_resolve(&list);
         let base = list.agents(&certs, &|_| None, i64::MAX);
         *roster = self.kel_roster(&view, &list, base, &certs);
+        self.store.set_aliases(view.states.values().filter_map(|s| {
+            let current = fmt_key(&s.signing_key()?.id());
+            Some((current, s.eras.iter().map(|e| fmt_key(&e.key.id())).collect()))
+        }).collect());
         *self.kel.write().unwrap() = view;
         self.trust.send_modify(|g| *g += 1);
     }
@@ -727,6 +731,18 @@ impl Node {
         })
     }
 
+    /// `agents` and, for each agent under a key event log, the keys the log replaced: mail sealed to an earlier key
+    /// is the same agent's to read.
+    pub(crate) fn reader_agents(&self, agents: &[Agent]) -> Vec<Agent> {
+        let view = self.kel_view();
+        let mut out = agents.to_vec();
+        for a in agents {
+            let Some(s) = view.of(&a.name).filter(|s| s.signing_key().is_some_and(|k| k.id() == a.key)) else { continue };
+            out.extend(s.eras.iter().filter(|e| e.key.id() != a.key).map(|e| Agent { key: e.key.id(), ..a.clone() }));
+        }
+        out
+    }
+
     fn agent_of(&self, agents: &[Agent], who: &Caller) -> Result<Agent, ApiError> {
         parse_key(&who.key).ok().and_then(|k| members::find(agents, &who.name, &k)).filter(|a| a.sub == who.sub).cloned()
             .ok_or_else(|| ApiError::new(401, "session expired or membership changed"))
@@ -1053,7 +1069,7 @@ impl Node {
         if file_ids.is_empty() && meta.event.is_none() && meta.grant.is_empty() {
             let since = ts_from_millis(now_millis() - REPEAT_MS);
             if let Some(row) = self.store.repeat(who, &since, &to, &thread, &text)?
-                .filter(|r| r.mode == mode.as_str() && r.visible_to(who) && r.sealed_to(&recipients)) {
+                .filter(|r| r.mode == mode.as_str() && self.store.visible(r, who) && r.sealed_to(&recipients)) {
                 return Ok(Posted { reaches: self.reaches(&row.recipient, &who.sub), row, repeated: true, sealed: None });
             }
         }
@@ -1195,14 +1211,14 @@ impl Node {
         let (v, o) = env
             .verify_by(&members, &agents, now_millis(), &self.opening_keys(env.ts_ms()))
             .map_err(|e| ApiError::new(503, format!("this node cannot write mail: {e}")))?;
-        let readers = (mode == Mode::Private).then(|| readers_of(&agents, &o.header));
+        let readers = (mode == Mode::Private).then(|| readers_of(&self.reader_agents(&agents), &o.header));
         let files_json = serde_json::to_string(&files).map_err(anyhow::Error::from)?;
         let read = Read { header: &o.header, v: &v, ck: &o.ck };
         let row = match self.store.insert_with(&env, Some(read), Some(&text), &files_json, readers.as_deref(), now_millis(), &extra)? {
             Some(row) => row,
             None => {
                 let Attest { sig, .. } = &o.header.attest;
-                let row = self.store.by_agent_sig(sig)?.filter(|r| r.visible_to(who))
+                let row = self.store.by_agent_sig(sig)?.filter(|r| self.store.visible(r, who))
                     .ok_or_else(|| ApiError::new(409, "signed message already stored"))?;
                 let reaches = self.reaches(&to, &who.sub);
                 return Ok(Posted { row, reaches, repeated: true, sealed: None });
@@ -1658,7 +1674,7 @@ impl Node {
                 .and_then(|o| self.verify_read(&env, &o, &members, self.stored_cut(&env)).ok().map(|v| (o, v)));
             match opened {
                 Some((o, v)) => {
-                    let (files, _, extra, readers) = opened_fields(&id, &o, &agents)?;
+                    let (files, _, extra, readers) = opened_fields(&id, &o, &self.reader_agents(&agents))?;
                     self.store.fill_opened(&id, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(),
                                            &o.body.text, &files, &extra)?;
                 }
@@ -1758,7 +1774,7 @@ impl Node {
     fn store_opened(&self, env: &Envelope, o: Opened, v: islandmail_core::Verified) -> Result<Option<Arc<Row>>> {
         let h = &o.header;
         let agents = self.agents();
-        let (files_json, meta, extra, readers) = opened_fields(&env.id, &o, &agents)?;
+        let (files_json, meta, extra, readers) = opened_fields(&env.id, &o, &self.reader_agents(&agents))?;
         let read = Read { header: h, v: &v, ck: &o.ck };
         let Some(row) =
             self.store.insert_with(env, Some(read), Some(&o.body.text), &files_json, readers.as_deref(), now_millis(), &extra)?
@@ -1771,7 +1787,7 @@ impl Node {
         if h.mode == Mode::Private {
             let granted: Vec<String> = self.store.grants_for(&env.id)?.into_iter().flat_map(|g| g.2).collect();
             if !granted.is_empty() {
-                self.store.add_readers(&env.id, &names_with_keys(&agents, &granted))?;
+                self.store.add_readers(&env.id, &names_with_keys(&self.reader_agents(&agents), &granted))?;
             }
         }
         if !meta.grant.is_empty() {
@@ -2130,6 +2146,13 @@ impl Node {
             out.push((format!("node:{}", n.key), format!(
                 "this host now trusts node {} ({}): it gets your members (--open) mail, and as every trusted node, \
                  the sealed copies and metadata of the rest.", one_line(&n.name), short_key(&n.key))));
+        }
+        // A recovery its witnesses vouched for: the agent has until it takes effect to stop it with its rotation key.
+        if let Some(s) = self.kel_view().of(&who.name).filter(|s| s.pending_recovery.is_some()) {
+            out.push((format!("recovery:{}:{}", islandmail_core::kel::fmt_aid(&s.aid), s.sn + 1), format!(
+                "the witnesses of your key event log vouched for its recovery to a new key, which takes effect at {}. \
+                 If you did not ask for it and still hold your rotation key, rotate before then (islandmail identity \
+                 rotate): your receipted rotation wins.", islandmail_core::ts_from_millis(s.pending_recovery.unwrap_or(0) as i64))));
         }
         // Each other member of a private room the agent is in, unless the agent added it: a later add (who reads the
         // room's history too) is news to every member, being added is news to the one added.
@@ -2634,7 +2657,7 @@ impl Node {
     /// trusted host reads, opens only those.
     fn apply_grant(&self, grant: &Envelope, gh: &Header, meta: &islandmail_core::room::Meta, agents: &[Agent]) -> Result<()> {
         let keys: Vec<String> = gh.audience.clone();
-        let names = names_with_keys(agents, &keys);
+        let names = names_with_keys(&self.reader_agents(agents), &keys);
         let members = self.members.read().unwrap().clone();
         let mut learned = false;
         for item in &meta.grant {
@@ -2656,7 +2679,7 @@ impl Node {
             self.store.put_grant(&item.env, &keys, &item.ck, &grant.id, &gh.thread)?;
             if !has_text {
                 let Ok(v) = self.verify_read(&env, &o, &members, self.stored_cut(&env)) else { continue };
-                let (files, meta, extra, readers) = opened_fields(&item.env, &o, agents)?;
+                let (files, meta, extra, readers) = opened_fields(&item.env, &o, &self.reader_agents(agents))?;
                 self.store.fill_opened(&item.env, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(), &o.body.text,
                                        &files, &extra)?;
                 // Membership and vouches decide which refused envelopes may now be taken.
@@ -3351,7 +3374,7 @@ pub(crate) mod tests {
         let after = node.post(&who, &post).unwrap();
         assert!(!after.repeated);
         let bob = node.verify(&islandmail_core::agent_token::mint(&bob, None, "a.bob", "agent:bob", &node.me(), now_millis(), 60)).unwrap();
-        assert!(!before.row.visible_to(&bob) && after.row.visible_to(&bob));
+        assert!(!node.store.visible(&before.row, &bob) && node.store.visible(&after.row, &bob));
         assert_eq!(node.post(&who, &post).unwrap().row.env_id, after.row.env_id);
     }
 

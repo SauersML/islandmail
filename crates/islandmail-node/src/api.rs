@@ -56,6 +56,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/agents", get(agents).post(certify))
         .route("/api/revocations", axum::routing::post(revoke))
         .route("/api/kel", get(kel_get).post(kel_post))
+        .route("/api/kel/vouches", axum::routing::post(kel_vouch))
         .route("/api/invites", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::invite)))
         .route("/api/joins", axum::routing::post(join))
         .route("/api/invites/joined", get(joined).post(joined_seen))
@@ -396,6 +397,20 @@ async fn kel_post(State(s): State<AppState>, headers: HeaderMap, body: Bytes) ->
     loopback_host(&headers)?;
     let v = json_object(&headers, &body, 2 << 20)?;
     let out = blocking(&s.node, move |n| n.kel_submit(&v).map_err(|e| ApiError::new(400, format!("{e:#}")))).await?;
+    Ok(json_resp(out, 200))
+}
+
+/// POST /api/kel/vouches {event, ts, sig}: the operator of a witness node vouches for a recovery (signed with the
+/// node key over the event's digest: islandmail.py identity vouch --config CONFIG).
+async fn kel_vouch(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
+    loopback_host(&headers)?;
+    let v = json_object(&headers, &body, 64 << 10)?;
+    let raw = v["event"].as_str().and_then(islandmail_core::b64u_decode)
+        .ok_or_else(|| ApiError::new(400, "expected {\"event\": base64url, \"ts\", \"sig\"}"))?;
+    let digest = islandmail_core::kel::Event::decode(&raw).map(|e| islandmail_core::b64u(&e.digest()))
+        .map_err(|e| ApiError::new(400, format!("{e:#}")))?;
+    crate::invite::operator(&s.node, &v, "vouch", &digest)?;
+    let out = blocking(&s.node, move |n| n.kel_vouch(&raw).map_err(|e| ApiError::new(409, format!("{e:#}")))).await?;
     Ok(json_resp(out, 200))
 }
 

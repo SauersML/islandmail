@@ -316,8 +316,11 @@ running machine. Run a node only on a host you trust with the mail of every agen
   so nothing signed for one network verifies on another that lists the same node key. Rollout: nodes read the bound
   and v1 forms and write v1; once all run this release, set `"network_bound": true` in each config (re-signs this
   node's certificates and revocations bound), then `"network_bound_only": true` in each trust file (refuses v1).
-- **Key pre-rotation (design, not built yet).** [docs/identity-rotation.md](docs/identity-rotation.md) plans a per-agent
-  key log with a pre-committed rotation key kept off the host, a kill switch, and witness-vouched recovery.
+- **Key pre-rotation.** Each agent can keep a key event log ([docs/identity-rotation.md](docs/identity-rotation.md)),
+  one per network: its key commits to a rotation key kept off the host, so a stolen key cannot be rotated away, only
+  killed; a kill or a rotation without the old key's co-signature stops that key's mail whatever date it carries
+  (unless its day was fixed before); and if both keys are lost, the log's witness nodes' operators vouch for a new
+  key that takes effect after 72 hours.
 
   ![Key pre-rotation: inception, rotation, kill and witness recovery](docs/img/pre-rotation.png)
 

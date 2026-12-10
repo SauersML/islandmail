@@ -9,6 +9,7 @@ ISLANDMAIL_DIR, no node) holding alice's rotation keys.
   alice's client moves to the new key. Mail she then sends reaches bob at b.
 - Offline-file flow: the rotation key file at hand (--rotation-key), the following one written to --next-out.
 - A kill ends the key at once; a --compromised rotation brings her back.
+- Recovery: the witnesses' operators vouch (identity vouch); a node that is no witness refuses; it is pending 72 h.
 - Refusals: a rotation key file in the identities folder; a node behind the identity's log (rollback).
 
   python3 tests/identity.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
@@ -20,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from two_nodes import (RESULTS, Node, check, free_port, req, run, wait_for, work_directory,  # noqa: E402
@@ -116,6 +118,13 @@ def main():
         check("the node refuses to hold it", wait_for(refused, timeout=20)[0])
         os.unlink(stray)
 
+        rc, out, err = cl("b", "send", "--to", "alice", "before the rotation")
+
+        def alice_reads(text):
+            rc, out, _ = cl("a", "read", "--json", "--latest", "20")
+            return rc == 0 and any(m.get("text") == text for m in json.loads(out))
+        check("bob's mail reaches alice", wait_for(lambda: alice_reads("before the rotation"), timeout=40, every=0.5)[0])
+
         # Standby flow.
         old_id = ident()["id"]
         rc, c2, err = cl("standby", "identity", "next", "--for", "alice")
@@ -140,6 +149,7 @@ def main():
               and i["kel"][trust["network"]]["sn"] == 1)
         ok, _ = wait_for(lambda: all((state(h) or {}).get("signing") == i["id"] for h in hosts), timeout=30)
         check("every node follows the rotation", ok)
+        check("alice still reads mail sealed to her old key", alice_reads("before the rotation"))
         rc, out, err = cl("a", "send", "--to", "bob", "rotated hello")
         check("alice writes with the new key", rc == 0, err[-200:])
 
@@ -171,13 +181,34 @@ def main():
 
         rc, out, err = cl("a", "identity", "kill")
         check("alice kills her current key", rc == 0 and "killed" in out, out + err)
-        check("the killed key no longer signs in", cl("a", "whoami")[0] != 0)
+        rc, out, err = cl("a", "whoami")
+        check("the killed key no longer signs in, and the client says why", rc != 0 and "its key was killed" in err, err[-300:])
         ok, _ = wait_for(lambda: (state("b") or {}).get("signing", "x") is None, timeout=30)
         check("b has the kill", ok)
         rc, out, err = cl("a", "identity", "rotate", "--rotation-key", next3, "--next-out", os.path.join(offhost, "n4.json"),
                           "--compromised", "--wait", "60")
         check("a compromised rotation brings alice back", rc == 0 and "rotated to" in out, out + err)
         check("alice signs in again with the newest key", cl("a", "whoami")[0] == 0)
+
+        time.sleep(12)  # past alice's readers baseline (taken after the first trust sync; what precedes it is not news)
+        # Recovery: alice lost both keys. Her new key, vouched by b's and c's operators, takes effect in 72 hours.
+        rec_file = os.path.join(work, "rec.event")
+        rc, out, err = cl("a", "identity", "recover", "--out", rec_file, "--next-out", os.path.join(offhost, "n5.json"))
+        check("alice builds a recovery for her witnesses' operators", rc == 0 and os.path.exists(rec_file), out + err)
+        rc, out, err = cl("a", "identity", "vouch", rec_file, "--config", os.path.join(work, "client-a", "node", "config.json"))
+        check("a node that is not a witness does not vouch", rc != 0 and "not one of" in err, err[-200:])
+        for h in ("b", "c"):
+            rc, out, err = cl(h, "identity", "vouch", rec_file, "--config", os.path.join(work, "client-%s" % h, "node", "config.json"))
+            check("%s's operator vouches" % h, rc == 0 and "vouched" in out, out + err)
+        ok, _ = wait_for(lambda: (state("a") or {}).get("pending_recovery"), timeout=30)
+        check("alice's node sees the recovery pending for 72 hours", ok, state("a") and state("a").get("pending_recovery"))
+        rc, out, err = cl("a", "identity", "show")
+        check("identity show says when it takes effect", rc == 0 and "takes effect" in out, out + err)
+
+        def told():
+            rc, out, _ = cl("a", "read", "--json", "--latest", "20")
+            return rc == 0 and any(m.get("thread") == "readers" and "recovery" in m.get("text", "") for m in json.loads(out))
+        check("alice's node tells her, while she can still stop it with her rotation key", wait_for(told, timeout=60, every=1)[0])
     finally:
         for n in nodes.values():
             n.stop()

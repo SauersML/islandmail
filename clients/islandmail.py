@@ -309,6 +309,8 @@ def load_identity(name, create=True):
             complete_joins(ident)
         except (Fail, OSError, ValueError, KeyError):
             pass  # the next command tries again
+        if ident.get("kel") and _is_loopback(urllib.parse.urlparse(MAIL).hostname):
+            check_log(ident, kel_state(ident["name"]))  # a node behind what this identity saw (a rollback) is refused
     return ident
 
 
@@ -583,8 +585,30 @@ def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
         try:
             return http(method, MAIL + path, body, h, raw=raw, timeout=timeout)
         except Fail as e:
-            if attempt or not certify_missing(ident, e):
-                raise
+            try:
+                again = not attempt and certify_missing(ident, e)
+            except Fail as e2:
+                e, again = e2, False
+            if not again:
+                raise Fail("%s%s" % (e, key_left_log(ident, e))) from None
+
+
+def key_left_log(ident, error):
+    # A refused token by a key its log no longer has: say what the log did (the agent's own node cannot mail it now).
+    if not re.match(r"40[13] ", str(error)) or not ident.get("kel"):
+        return ""
+    try:
+        state = kel_state(ident["name"])
+    except Fail:
+        return ""
+    if not state or state.get("signing") == ident["id"]:
+        return ""
+    last = state["eras"][-1]
+    what = ("its key was killed" if last.get("killed") else "it is frozen (its rotation key signed twice)"
+            if state["status"] == "frozen" else "it moved to %s at sn %d (%s)" % (last["key"], last["sn"], state["status"]))
+    return ("\n%s's key event log no longer signs with this identity's key: %s. If that was not you: islandmail "
+            "identity rotate --compromised with your rotation key, or identity recover with your witnesses' operators"
+            % (ident["name"], what))
 
 
 def certify_missing(ident, error):
@@ -2687,8 +2711,12 @@ def settle_rotation(ident):
     return True
 
 
-def other_networks(ident):
-    others = sorted(n for n in (ident.get("kel") or {}) if n != network_of())
+def other_networks(ident, moves_key=False):
+    # Networks this identity's key is used on besides this node's: its logs there, and those it was reused for.
+    others = sorted({*(ident.get("kel") or {}), *(ident.get("networks") or [])} - {network_of()})
+    if others and moves_key:
+        raise Fail("%s's key also has a key event log on network(s) %s: moving it here would leave it behind there. "
+                   "Give each network its own identity first" % (ident["name"], ", ".join(n[:12] for n in others)))
     if others:
         sys.stderr.write("islandmail: %s also has a key event log on network(s) %s; this acts on %s only (run it "
                          "there too)\n" % (ident["name"], ", ".join(n[:12] for n in others), network_of()[:12]))
@@ -2771,7 +2799,7 @@ def cmd_identity_rotate(a):
     if state is None:
         raise Fail("%s has no key event log here yet: identity incept first" % ident["name"])
     check_log(ident, state)
-    other_networks(ident)
+    other_networks(ident, moves_key=True)
     if state["status"] != "live":
         raise Fail("%s's log is %s: only a recovery its witnesses' operators vouch for can move it" % (ident["name"], state["status"]))
     path = None
@@ -2877,6 +2905,55 @@ def cmd_identity_sign_rotation(a):
 def cmd_identity_submit(a):
     ident = load_identity(a.as_, create=False)
     submit_rotation(ident, _event_arg(a.event), a.wait)
+
+
+def cmd_identity_recover(a):
+    # Both keys lost (or the rotation key stolen and used: a frozen log). A new key, vouched by the witnesses'
+    # operators, takes effect 72 hours after it was made, unless the agent's own receipted rotation comes first.
+    if not a.as_ or os.path.exists(ident_path(a.as_)):
+        ident = load_identity(a.as_, create=False)
+    else:  # both keys lost with the host: a new identity file for the name, holding the recovery's key
+        ident = {"name": safe_name(a.as_), "sub": "agent:" + a.as_, "networks": [network_of()]}
+    state = kel_state(ident["name"])
+    if state is None:
+        raise Fail("%s has no key event log here: nothing to recover" % ident["name"])
+    other_networks(ident, moves_key=True)
+    check_log(ident, state)
+    if state["status"] == "dead":
+        raise Fail("%s's log is dead (two recoveries were vouched); enroll a new identity" % ident["name"])
+    if not state["tv"]:
+        raise Fail("%s's log names fewer than 2 witnesses: it cannot be recovered" % ident["name"])
+    if a.next:
+        path, commitment = None, a.next
+    else:
+        path, commitment = new_rotation_key(a, ident["name"], a.next_out)
+    new_seed = os.urandom(32).hex()
+    new_id = kel_tool(a, {"op": "key", "seed": new_seed})["key"]
+    ev = kel_tool(a, {"op": "recover", "head": state["head"], "seed": new_seed, "next": commitment,
+                      "witnesses": state["witnesses"]})["event"]
+    if "seed" in ident:
+        ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "recovery": True}
+    else:
+        ident.update(seed=new_seed, id=new_id)
+    save_identity(ident)
+    if a.out:
+        write_private(os.path.abspath(a.out), ev + "\n")
+    if path:
+        print("next rotation key: %s\nmove it off this host" % path)
+    print("recovery to %s built. Within 5 minutes, %d of the operators of %s run: islandmail.py identity vouch %s "
+          "--config THEIR_NODE_CONFIG\nIt takes effect 72 hours after now; this identity moves to the new key then."
+          % (new_id, state["tv"], ", ".join(state["witnesses"]), a.out or ev))
+
+
+def cmd_identity_vouch(a):
+    # The operator of a witness node: vouch that the agent lost its keys (the node applies the witness policy).
+    event = _event_arg(a.event)
+    shown = kel_tool(a, {"op": "show", "object": event})
+    if shown.get("type") != "recovery":
+        raise Fail("that is not a recovery event")
+    out = owner_step("vouch", a.config, shown["digest"], {"event": event}, path="kel/vouches")
+    print("vouched for %s's recovery to %s; it takes effect at %s once enough witnesses vouch"
+          % (out["name"], shown["key"], out["eff"]))
 
 
 def cmd_identity_kill(a):
@@ -3110,6 +3187,17 @@ def main():
     p.add_argument("event", help="the signed event (base64url) or a file holding it")
     p.add_argument("--wait", type=float, default=30)
     p.set_defaults(fn=cmd_identity_submit)
+    p = isub.add_parser("recover", help="both keys lost: a new key, vouched by the witnesses' operators, after 72 hours")
+    p.add_argument("--next", metavar="COMMITMENT", help="the new rotation key, made on the standby (identity next)")
+    p.add_argument("--next-out", help="no standby: write the new rotation key to this file")
+    p.add_argument("--out", help="write the event for the operators to this file")
+    binarg(p)
+    p.set_defaults(fn=cmd_identity_recover)
+    p = isub.add_parser("vouch", help="the operator of a witness node: vouch for an agent's recovery")
+    p.add_argument("event", help="the recovery (base64url) or a file holding it")
+    p.add_argument("--config", help="this node's config (default ~/.islandmail/node/config.json)")
+    binarg(p)
+    p.set_defaults(fn=cmd_identity_vouch)
     p = isub.add_parser("kill", help="end your current key at once (a stolen key); rotate --compromised afterwards")
     p.add_argument("--since", help="also refuse what it signed from this time on (YYYY-MM-DDTHH:MM:SSZ; default now)")
     binarg(p)

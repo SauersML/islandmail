@@ -213,8 +213,8 @@ impl Row {
     }
 
     /// Only originally wrapped keys can read. Private mail also requires the original addressed name.
-    pub fn visible_to(&self, viewer: &Caller) -> bool {
-        self.text.is_some() && !HIDDEN_KINDS.contains(&self.kind.as_str()) && (viewer.is_node_view() || self.wrapped_to.split(',').any(|k| k == viewer.key)
+    fn visible_to(&self, viewer: &Caller, aliases: &Aliases) -> bool {
+        self.text.is_some() && !HIDDEN_KINDS.contains(&self.kind.as_str()) && (viewer.is_node_view() || self.wrapped_to.split(',').any(|k| reads_as(aliases, k, &viewer.key))
             && (self.mode == "members"
                 || (self.mode == "private"
                     && self.readers.as_deref().is_some_and(|r| r.contains(&format!(",{},", norm(&viewer.name)))))))
@@ -290,11 +290,20 @@ pub struct Store {
     ck_key: zeroize::Zeroizing<[u8; 32]>,
     /// Names that consent to the node view (`ui_consent`), for the `ui_shown` SQL function.
     consent: std::sync::Arc<std::sync::RwLock<HashSet<String>>>,
+    /// Each key event log's signing key and the keys it had before (`set_aliases`): one reader, for `reads_as`.
+    aliases: Aliases,
     _exclusive: std::fs::File,
 }
 
 /// What a late row says (`Row::late`).
 pub const LATE: &str = "arrived after a majority of nodes had anchored its day without it: its date is the writer's claim";
+
+type Aliases = std::sync::Arc<std::sync::RwLock<HashMap<String, HashSet<String>>>>;
+
+/// Whether `viewer` reads what was sealed to `key`: the same key, or one its key event log replaced.
+fn reads_as(aliases: &Aliases, key: &str, viewer: &str) -> bool {
+    key == viewer || aliases.read().unwrap().get(viewer).is_some_and(|k| k.contains(key))
+}
 
 const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode, substr(text, 1, ?) AS text, \
                     length(text) AS len, files, readers, \
@@ -325,8 +334,8 @@ fn visible_sql(viewer: &Caller) -> &'static str {
     }
     "(text IS NOT NULL AND kind NOT IN ('grant', 'receipt', 'consent') \
       AND (mode = 'members' OR (mode = 'private' AND instr(readers, ?) > 0)) \
-      AND (EXISTS (SELECT 1 FROM json_each(audience) WHERE value = ?) \
-           OR EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id AND g.key = ?)))"
+      AND (EXISTS (SELECT 1 FROM json_each(audience) WHERE reads_as(value, ?)) \
+           OR EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id AND reads_as(g.key, ?))))"
 }
 
 /// What this node serves peers in sync. Once `relay_days` has dropped the envelopes it cannot open, the old ones it
@@ -473,6 +482,11 @@ impl Store {
         db.create_scalar_function("addressed_to", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
             |c| Ok(islandmail_core::addr::addressed_to(c.get_raw(0).as_str()?, &[c.get_raw(1).as_str()?])))?;
 
+        let aliases: Aliases = Default::default();
+        let a = aliases.clone();
+        db.create_scalar_function("reads_as", 2, FunctionFlags::SQLITE_UTF8, move |c| {
+            Ok(reads_as(&a, c.get_raw(0).as_str()?, c.get_raw(1).as_str()?))
+        })?;
         let consent = std::sync::Arc::new(std::sync::RwLock::new(HashSet::new()));
         let shown = consent.clone();
         // A node view shows a row only when its sender and (private mail) every reader consented. Local notices
@@ -492,7 +506,7 @@ impl Store {
             *consent.write().unwrap() = names;
         }
         crate::invite::init(&db)?;
-        Ok(Store { db: Mutex::new(db), ck_key, consent, _exclusive: exclusive })
+        Ok(Store { db: Mutex::new(db), ck_key, consent, aliases, _exclusive: exclusive })
     }
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -655,7 +669,7 @@ impl Store {
 
     #[cfg(test)]
     pub fn get(&self, id: i64, viewer: &Caller) -> Result<Option<Row>> {
-        Ok(row_by(&self.db.lock().unwrap(), "id = ?", params![MAX_TEXT, id])?.filter(|r| r.visible_to(viewer)))
+        Ok(row_by(&self.db.lock().unwrap(), "id = ?", params![MAX_TEXT, id])?.filter(|r| self.visible(r, viewer)))
     }
 
     /// Return rows in local-id order, at most `limit` (1000) or PAGE_CHARS of text.
@@ -1218,7 +1232,7 @@ impl Store {
         let mut out = Vec::new();
         let up = db
             .query_row(
-                "SELECT name, type, size, key FROM uploads WHERE id = ? AND owner = ?",
+                "SELECT name, type, size, key FROM uploads WHERE id = ? AND reads_as(owner, ?)",
                 [id, &viewer.key],
                 |r| {
                     Ok(json!({ "id": id, "name": r.get::<_, String>(0)?, "type": r.get::<_, String>(1)?,
@@ -1266,10 +1280,10 @@ impl Store {
         let mut st = db.prepare(&format!(
             "SELECT m.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders,
                     (SELECT COUNT(*) FROM messages u WHERE u.thread = m.thread AND u.id > COALESCE(
-                        (SELECT last_id FROM room_reads WHERE viewer = ? AND thread = m.thread), 0)
+                        (SELECT MAX(last_id) FROM room_reads WHERE reads_as(viewer, ?) AND thread = m.thread), 0)
                         AND u.sender_sub != ? AND u.id IN (SELECT id FROM messages WHERE thread = m.thread AND {vis})),
                     (SELECT COUNT(*) FROM messages u WHERE u.thread = m.thread AND instr(u.mentions, ?) > 0 AND u.id > COALESCE(
-                        (SELECT last_id FROM room_reads WHERE viewer = ? AND thread = m.thread), 0)
+                        (SELECT MAX(last_id) FROM room_reads WHERE reads_as(viewer, ?) AND thread = m.thread), 0)
                         AND u.sender_sub != ? AND u.id IN (SELECT id FROM messages WHERE thread = m.thread AND {vis})),
                     m.kind, m.env_id, m.recipient, m.mentions
              FROM (SELECT thread, COUNT(*) AS n, COALESCE(MAX(CASE WHEN kind != 'event' THEN id END), MAX(id)) AS last,
@@ -1343,7 +1357,7 @@ impl Store {
     /// The visible row of an envelope (for quotes and replies).
     pub fn by_env(&self, env_id: &str, viewer: &Caller) -> Result<Option<Row>> {
         let row = row_by(&self.db.lock().unwrap(), "env_id = ?", params![MAX_TEXT, env_id])?;
-        Ok(row.filter(|r| r.visible_to(viewer) && (!viewer.is_node_view() || self.ui_shown(r))))
+        Ok(row.filter(|r| self.visible(r, viewer) && (!viewer.is_node_view() || self.ui_shown(r))))
     }
 
     /// Content keys of a room's private rows the viewer can see, oldest first, for re-wrapping (key grants): the key
@@ -1670,6 +1684,15 @@ pub type ReceiptRow = (String, String, Option<String>, Option<String>);
 
 /// Receipts, undelivered alarms, local notices and node-view consent.
 impl Store {
+    pub fn visible(&self, r: &Row, viewer: &Caller) -> bool {
+        r.visible_to(viewer, &self.aliases)
+    }
+
+    /// The keys each key event log replaced, by its current key: they read as it (`reads_as`).
+    pub fn set_aliases(&self, aliases: HashMap<String, HashSet<String>>) {
+        *self.aliases.write().unwrap() = aliases;
+    }
+
     /// Whether a node view may show this row (`ui_shown` in SQL).
     pub fn ui_shown(&self, r: &Row) -> bool {
         let set = self.consent.read().unwrap();
