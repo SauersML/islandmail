@@ -119,6 +119,10 @@ END;
 CREATE TRIGGER IF NOT EXISTS finish_blob AFTER INSERT ON blobs BEGIN
   DELETE FROM pending_blobs WHERE id=NEW.id;
 END;
+-- What peers are offered and served, and what threads link to: every row but this node's local notices to its
+-- own agents (day 'local'). Sync and replication read this view, never messages.
+DROP VIEW IF EXISTS replicated;
+CREATE VIEW replicated AS SELECT * FROM messages WHERE day != 'local';
 ";
 
 const STORE_VERSION: i64 = islandmail_core::versions::STORE;
@@ -336,8 +340,8 @@ pub struct Served {
 }
 
 impl Served {
-    /// Whether a `messages` row is served; ?1 to ?4 are `params`' own, a query's start at ?5.
-    const SQL: &'static str = "day != 'local' AND (json_extract(env, '$.node') = ?1 OR ts >= ?2 OR received >= ?3)
+    /// Whether a `replicated` row is served; ?1 to ?4 are `params`' own, a query's start at ?5.
+    const SQL: &'static str = "(json_extract(env, '$.node') = ?1 OR ts >= ?2 OR received >= ?3)
                                AND NOT (json_extract(env, '$.node') = ?1 AND ts > ?4)";
 
     fn params<const N: usize>(&self, rest: [Value; N]) -> impl rusqlite::Params {
@@ -525,7 +529,7 @@ impl Store {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         let cutoff_ts = islandmail_core::ts_from_millis(cutoff_ms);
-        let old = "FROM messages WHERE mode = 'sealed' AND text IS NULL AND day != 'local' AND ts < ?1 AND received < ?2
+        let old = "FROM messages WHERE mode = 'sealed' AND text IS NULL AND ts < ?1 AND received < ?2
                    AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id)";
         tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS prune_blobs (id TEXT PRIMARY KEY) WITHOUT ROWID;
                           DELETE FROM prune_blobs;")?;
@@ -753,7 +757,7 @@ impl Store {
     pub fn heads(&self, thread: &str) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
         let mut st = db.prepare("SELECT env_id FROM (
-            SELECT env_id FROM messages WHERE thread = ?1 AND day != 'local' AND env_id NOT IN (
+            SELECT env_id FROM replicated WHERE thread = ?1 AND env_id NOT IN (
                 SELECT p.value FROM messages m, json_each(m.parents) p WHERE m.thread = ?1
             ) ORDER BY ts DESC, env_id DESC LIMIT ?2
         ) ORDER BY env_id")?;
@@ -775,8 +779,8 @@ impl Store {
     fn day_hashes_for(&self, served: Option<&Served>) -> Result<BTreeMap<String, String>> {
         let db = self.db.lock().unwrap();
         // Dropped envelopes (`pruned`) count as held: the hash matches peers that keep them, and no peer resends them.
-        let mut st = db.prepare("SELECT day, env_id FROM messages WHERE day != 'local'
-                                   AND NOT (ts > ?2 AND json_extract(env, '$.node') = ?1)
+        let mut st = db.prepare("SELECT day, env_id FROM replicated
+                                 WHERE NOT (ts > ?2 AND json_extract(env, '$.node') = ?1)
                                  UNION SELECT day, env_id FROM pruned ORDER BY day, env_id")?;
         // `ts > ?2` first: the envelope (several pages per row) is read only for mail dated in the future. Unserved,
         // ?2 sorts after every ts, so none is.
@@ -857,7 +861,7 @@ impl Store {
     /// A day's envelope ids, as peers are told them (`Served`).
     pub fn ids_for_day(&self, day: &str, after: &str, limit: usize, served: &Served) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare(&format!("SELECT env_id FROM messages WHERE day = ?5 AND env_id > ?6 AND {} ORDER BY env_id LIMIT ?7",
+        let mut st = db.prepare(&format!("SELECT env_id FROM replicated WHERE day = ?5 AND env_id > ?6 AND {} ORDER BY env_id LIMIT ?7",
                                          Served::SQL))?;
         let ids = st.query_map(served.params([day.to_string().into(), after.to_string().into(), (limit as i64).into()]), |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(ids)
@@ -866,7 +870,7 @@ impl Store {
     /// `envelopes` as peers get them (`Served`).
     pub fn served_envelopes(&self, ids: &[String], served: &Served) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare(&format!("SELECT env FROM messages WHERE env_id = ?5 AND {}", Served::SQL))?;
+        let mut st = db.prepare(&format!("SELECT env FROM replicated WHERE env_id = ?5 AND {}", Served::SQL))?;
         let mut out = Vec::new();
         for id in ids {
             if let Some(e) = st.query_row(served.params([id.clone().into()]), |r| r.get::<_, String>(0)).optional()? {
@@ -879,13 +883,13 @@ impl Store {
     /// An attachment as peers get it: only while an envelope naming it is served (`Served`).
     pub fn served_blob(&self, id: &str, served: &Served) -> Result<Option<Vec<u8>>> {
         let db = self.db.lock().unwrap();
-        Ok(db.query_row(&format!("SELECT data FROM blobs WHERE id = ?5 AND EXISTS (SELECT 1 FROM messages, json_each(messages.blobs) j
+        Ok(db.query_row(&format!("SELECT data FROM blobs WHERE id = ?5 AND EXISTS (SELECT 1 FROM replicated m, json_each(m.blobs) j
                                   WHERE j.value = ?5 AND {})", Served::SQL), served.params([id.to_string().into()]), |r| r.get(0)).optional()?)
     }
 
     pub fn envelopes(&self, ids: &[String]) -> Result<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT env FROM messages WHERE env_id = ? AND day != 'local'")?;
+        let mut st = db.prepare("SELECT env FROM replicated WHERE env_id = ?")?;
         let mut out = Vec::new();
         for id in ids {
             if let Some(e) = st.query_row([id], |r| r.get::<_, String>(0)).optional()? {
@@ -1384,8 +1388,8 @@ impl Store {
     /// its text is here). Before an epoch key is deleted, the node tries it on these (`Node::rekey_before_retire`).
     pub fn without_content_key(&self, from: &str, to: &str) -> Result<Vec<(String, String, bool)>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT env_id, env, text IS NOT NULL FROM messages
-            WHERE ck IS NULL AND mode != 'dup' AND day != 'local' AND ts >= ? AND ts < ? ORDER BY ts")?;
+        let mut st = db.prepare("SELECT env_id, env, text IS NOT NULL FROM replicated
+            WHERE ck IS NULL AND mode != 'dup' AND ts >= ? AND ts < ? ORDER BY ts")?;
         let rows = st.query_map(params![from, to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -2069,6 +2073,15 @@ mod tests {
         assert_eq!((n.sender.as_str(), n.recipient.as_str(), n.readers.as_deref()), ("islandmail", "alice", Some(",alice,")));
         assert!(store.day_hashes()?.is_empty() && store.envelopes(std::slice::from_ref(&n.env_id))?.is_empty()
                 && store.heads("undelivered")?.is_empty());
+        // Not even to a peer that asks for the day "local" by name, though the notice names this node as its writer;
+        // and a reopened store keeps the rule.
+        drop(store);
+        let store = Store::open(&dir.join("store"))?;
+        let served = Served { me: "ed25519:node".into(), cutoff_ms: 0, now_ms: islandmail_core::now_millis() + 1000 };
+        assert!(store.ids_for_day("local", "", 100, &served)?.is_empty()
+                && store.served_envelopes(std::slice::from_ref(&n.env_id), &served)?.is_empty()
+                && store.without_content_key("", "9")?.is_empty());
+        assert_eq!(store.count()?, 1, "the notice is still the agent's mail");
         drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())

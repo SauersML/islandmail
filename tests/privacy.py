@@ -86,8 +86,7 @@ def main():
             check("its ciphertext is a padding bucket", padded(len(ct) - 40), str(len(ct)))
             check("its slots are a power of two", len(e["keys"]) >= 2 and len(e["keys"]) & (len(e["keys"]) - 1) == 0)
         check("and no node holds a receipt envelope", not any(rows(h, "SELECT env_id FROM messages WHERE kind = 'receipt'") for h in ("a", "b")))
-        # Envelopes only: the node's own readers notices (day 'local') are not sealed mail.
-        sizes = {len(json.loads(r[0])["ciphertext"]) for r in rows("c", "SELECT env FROM messages WHERE day != 'local'")}
+        sizes = {len(json.loads(r[0])["ciphertext"]) for r in rows("c", "SELECT env FROM replicated")}
         check("a short and a shorter message have the same size", len(sizes) == 1, str(sizes))
         log = open(os.path.join(work, "c.log")).read() if os.path.exists(os.path.join(work, "c.log")) else ""
         check("c's log does not show the private thread", "merger" not in log)
