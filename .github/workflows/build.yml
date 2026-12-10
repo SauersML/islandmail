@@ -112,7 +112,18 @@ jobs:
           "$host_python" -m venv "$RUNNER_TEMP/mail-test"
           if [ -d "$RUNNER_TEMP/mail-test/Scripts" ]; then py="$RUNNER_TEMP/mail-test/Scripts/python"; else py="$RUNNER_TEMP/mail-test/bin/python"; fi
           "$py" -m pip install -r clients/requirements.txt 'websockets>=12,<17'
-          "$py" tests/run.py --jobs 4 --bin "$NODE_DIR/islandmail-node$EXE"
+          mkdir -p "$RUNNER_TEMP/mail-tests"
+          TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs 4 --bin "$NODE_DIR/islandmail-node$EXE"
+      # A failed suite keeps its folder: its nodes' logs say why (a node that stopped, a dial that hung), which the
+      # suite's own output does not.
+      - name: Node logs of failed suites
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-${{ matrix.target }}
+          path: ${{ runner.temp }}/mail-tests/**/*.log
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Package
         if: github.event_name != 'pull_request'
         run: |
