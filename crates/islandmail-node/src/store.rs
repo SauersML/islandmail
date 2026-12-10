@@ -772,9 +772,11 @@ impl Store {
         let db = self.db.lock().unwrap();
         // Dropped envelopes (`pruned`) count as held: the hash matches peers that keep them, and no peer resends them.
         let mut st = db.prepare("SELECT day, env_id FROM messages WHERE day != 'local'
-                                   AND NOT (json_extract(env, '$.node') = ?1 AND ts > ?2)
+                                   AND NOT (ts > ?2 AND json_extract(env, '$.node') = ?1)
                                  UNION SELECT day, env_id FROM pruned ORDER BY day, env_id")?;
-        let (me, now) = served.map_or((String::new(), String::new()), |s| (s.me.clone(), islandmail_core::ts_from_millis(s.now_ms)));
+        // `ts > ?2` first: the envelope (several pages per row) is read only for mail dated in the future. Unserved,
+        // ?2 sorts after every ts, so none is.
+        let (me, now) = served.map_or((String::new(), "~".into()), |s| (s.me.clone(), islandmail_core::ts_from_millis(s.now_ms)));
         let mut out = BTreeMap::<String, islandmail_core::anchor::DayHasher>::new();
         let mut rows = st.query(params![me, now])?;
         while let Some(r) = rows.next()? {
@@ -1678,6 +1680,12 @@ impl Store {
     /// An envelope's row, whoever may read it (the node's own bookkeeping).
     pub fn row_of(&self, env_id: &str) -> Result<Option<Row>> {
         row_by(&self.db.lock().unwrap(), "env_id = ?", params![MAX_TEXT, env_id])
+    }
+
+    /// Whether row `id` is a receipt: never shown in a room, so no room list changes by it.
+    pub fn is_receipt(&self, id: i64) -> Result<bool> {
+        Ok(self.db.lock().unwrap().query_row("SELECT kind = 'receipt' FROM messages WHERE id = ?", [id], |r| r.get(0))
+            .optional()?.unwrap_or(false))
     }
 
     pub fn row_by_id(&self, id: i64) -> Result<Option<Row>> {
