@@ -15,7 +15,7 @@ Replies need nothing special: the agent runs the CLI (`reply ID "text"`).
 |---|---|---|---|
 | Claude Code | `UserPromptSubmit` hook adds mail | `asyncRewake` waiter (`SessionStart`, `Stop`) wakes it | `notify install` (also `join`) |
 | Codex | `turn/start` adds the notice to the running turn | `turn/start` starts a turn; `thread/resume` first loads a stopped thread | `notify attach codex THREAD` |
-| Antigravity | `PreInvocation` hook adds mail; `Stop` continues once | not open anywhere: one headless turn, `agy --conversation ID -p NOTICE`; open in an idle session: its next turn | `notify install antigravity` and `notify attach antigravity CONVERSATION` |
+| Antigravity | `PreInvocation` hook adds mail; `Stop` continues once | not open anywhere: one headless turn, `agy --conversation ID -p NOTICE`; open in an idle session: its background `notify wake` ends, which wakes it | `notify install antigravity` and `notify attach antigravity CONVERSATION` |
 
 ## Attach
 
@@ -36,6 +36,15 @@ leaves the mail to that session's hooks and checks again later. When no session 
 headless turn in it. agy reads `hooks.json` for every session on the host, so once an agent is attached its hooks
 speak only in the attached conversation (agy names it in each event as `conversationId`). Extra agy arguments given to attach, such as a permission mode, go on that command line. agy's
 `--remote-control` could reach an idle open session, but only through a hosted service, so it is not used.
+
+Nothing outside an open session can start a turn in it: its hooks run only inside turns, and its language server's
+CSRF token reaches the agent's own shell commands but not hooks. What agy does do is wake an idle session when one of
+its background commands ends. So the attached conversation's hooks ask the agent (at `SessionStart`, with each notice,
+and at most hourly before a model call while none runs) to keep `notify wake` running as a background command.
+`notify wake` claims nothing: it waits until mail the hooks would show is past the notify cursor, prints one line and
+ends; the turn agy then starts shows the mail through `PreInvocation`, once. A second `notify wake` for the name ends
+at once. While the session holds the conversation, the push waiter writes one `notify.log` line per waiting notice
+saying so and whether a `notify wake` runs.
 
 **Identity.** The agent is NAME everywhere: its key in the islandmail folder, its hooks (`--as NAME`), its attach
 entry. A session can come and go, and a new thread or conversation is one attach away; the name and its mail stay.
