@@ -694,8 +694,26 @@ def antigravity():
             rc, out, err = run_shell(cmd, {"hookEventName": "PreInvocation", "conversationId": "conv-other"})
             check("another agy session's hook stays quiet", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
             rc, out, err = run_shell(cmd, {"hookEventName": "PreInvocation", "conversationId": "conv-mine"})
-            check("the attached conversation's hook gets the mail",
-                  "kkkk1111" in json.loads(out.decode("ascii"))["injectSteps"][0]["systemMessage"]["systemMessage"])
+            sm = json.loads(out.decode("ascii"))["injectSteps"][0]["systemMessage"]["systemMessage"]
+            check("the attached conversation's hook gets the mail", "kkkk1111" in sm, sm)
+            # Nothing outside a session can start a turn in it, but an idle agy session wakes when a background command
+            # ends: the attached conversation is asked to keep `notify wake` running, the others never are.
+            check("with the mail comes the ask to run notify wake in the background",
+                  sm.splitlines()[-1].endswith("--as t.alice notify wake") and "background" in sm.splitlines()[-1], sm)
+            rc, out, err = run_shell(cmd, {"hookEventName": "SessionStart", "conversationId": "conv-mine"})
+            sm = json.loads(out.decode("ascii"))["injectSteps"][0]["systemMessage"]["systemMessage"]
+            check("SessionStart of the attached conversation asks for notify wake", sm.endswith("notify wake"), sm)
+            rc, out, err = run_shell(cmd, {"hookEventName": "PreInvocation", "conversationId": "conv-mine"})
+            check("and the model calls after it are not asked again within the hour",
+                  rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+            rc, out, err = run_shell(cmd, {"hookEventName": "SessionStart", "conversationId": "conv-other"})
+            check("another conversation is never asked", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+            im.write_private(os.path.join(keys, "notify", "t.alice." + hashlib.sha256(b"wake").hexdigest()[:16]),
+                             "tok %d\n" % os.getpid())
+            post("while the waiter runs", "llll2222")
+            rc, out, err = run_shell(cmd, {"hookEventName": "PreInvocation", "conversationId": "conv-mine"})
+            sm = json.loads(out.decode("ascii"))["injectSteps"][0]["systemMessage"]["systemMessage"]
+            check("no ask while a notify wake runs", "llll2222" in sm and "notify wake" not in sm, sm)
             im.write_private(state_file, saved_state)
 
             # 8. notify off removes our entry only and silences hooks.
@@ -948,9 +966,23 @@ def pushes():
         fcntl.flock(lock, fcntl.LOCK_EX)
         rc, out = cl("notify", "attach", "antigravity", CONV, "--dangerously-skip-permissions")
         assert rc == 0 and until(lambda: not alive(pids[1])), out
+        # ...and the session's own background `notify wake` (agy wakes an idle session when it ends) ends on new mail.
+        wake = lambda: subprocess.Popen([sys.executable, client, "--as", "t.alice", "notify", "wake"], env=env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        w1 = wake()
+        time.sleep(2)
+        assert w1.poll() is None, "no mail yet: it waits"
+        w2 = wake()
+        o2 = w2.communicate(timeout=30)[0]
+        assert w2.returncode == 0 and "already running (pid %d)" % w1.pid in o2, o2
+        assert w1.poll() is None, "a second one leaves the first waiting"
         post("fifth", "eeee5555")
+        o1 = w1.communicate(timeout=30)[0]
+        assert w1.returncode == 0 and "new mail for t.alice" in o1, o1
         time.sleep(3)
         assert not os.path.exists(agy_log), "no headless turn while a session has it open"
+        with open(os.path.join(keys, "notify.log")) as f:
+            assert "is open in a session: mail from eeee5555 waits" in f.read()
         os.close(lock)
         assert until(lambda: os.path.exists(agy_log), 30), "a headless turn once it is closed"
         time.sleep(1)
@@ -972,7 +1004,7 @@ def pushes():
         sock.close()
         shutil.rmtree(d, ignore_errors=True)
     print("ok: notify attach (Codex turns batched, retried once refused, moved by a newer attach; agy waits for an "
-          "open conversation, then one headless turn; off ends the waiter)")
+          "open conversation, whose notify wake ends on the mail, then one headless turn; off ends the waiter)")
 
 
 def networks():

@@ -1873,7 +1873,9 @@ def arrival_hooks(a):
 #   UserPromptSubmit: mail that came while no waiter ran is added to the prompt's context.
 # Antigravity: `notify install antigravity` adds the entry islandmail-NAME to its hooks.json. Its hooks are synchronous:
 #   SessionStart and PreInvocation inject mail as a system message; Stop continues a normally ended turn once when mail
-#   came, and the next Stop never does (a marker file, not only continuationActive).
+#   came, and the next Stop never does (a marker file, not only continuationActive). Hooks run only inside a turn, and
+#   nothing outside a session can start a turn in it, but agy wakes an idle session when one of its background commands
+#   ends: the hooks ask the agent to keep `notify wake` running in the background, which ends when mail comes.
 # One cursor per identity ("notify") makes each message announced once. `notify off` removes the hooks and records
 # the opt-out, which the hook itself also honours.
 
@@ -1895,6 +1897,7 @@ NOTIFY_ROOM_MODES = ("all", "mentions", "off")
 NOTIFY_QUIET = 4
 NOTIFY_QUIET_MAX = 30
 NOTIFY_CONTINUED = 3600  # how long a continued Antigravity turn keeps the next Stop from continuing
+NOTIFY_WAKE_REMIND = 3600  # how often a turn without a running `notify wake` is reminded to start it
 
 
 def notify_room_modes(ident):
@@ -2479,14 +2482,94 @@ def antigravity_hook(a, event):
         if not notify_is_off(ident["name"]) and (kind in ("SessionStart", "PreInvocation") or stop_ok):
             path, _ = start_cursor(ident, "notify")
             msgs, more = notify_collect(ident, path, notify_room_modes(ident))
+            attached = bool(target and target["harness"] == "antigravity" and sid == target["id"])
+            wake = wake_text(ident) if attached and not wake_waiter(ident["name"]) else None
             if msgs and kind == "Stop":
                 write_private(guard, "1\n")
-                out = {"decision": "continue", "reason": notify_text(ident, msgs, more)}
+                out = {"decision": "continue", "reason": notify_text(ident, msgs, more) + ("\n" + wake if wake else "")}
             elif msgs:
-                out = {"injectSteps": [{"systemMessage": {"systemMessage": notify_text(ident, msgs, more)}}]}
+                text = notify_text(ident, msgs, more) + ("\n" + wake if wake else "")
+                out = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+            elif wake and kind in ("SessionStart", "PreInvocation") and remind_wake(ident["name"], sid, kind):
+                out = {"injectSteps": [{"systemMessage": {"systemMessage": wake}}]}
     except Exception as e:  # noqa: BLE001 - a hook must not break the session
         notify_log("%s antigravity hook %s: %s: %s" % (a.as_ or "", kind, type(e).__name__, e))
     print(json.dumps(out))
+
+
+def wake_waiter(name):
+    # The pid of NAME's running `notify wake`, or None.
+    try:
+        with open(os.path.join(DIR, "notify", "%s.%s" % (safe_name(name), hashlib.sha256(b"wake").hexdigest()[:16]))) as f:
+            pid = int(f.read(64).split()[1])
+    except (OSError, IndexError, ValueError):
+        return None
+    if os.name == "nt":
+        return pid  # no signal 0 there; the waiter removes its file when it ends
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return pid
+    except OSError:
+        return None
+    return pid
+
+
+def wake_text(ident):
+    run = "%s %s --as %s" % (shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__)), shlex.quote(ident["name"]))
+    return ("Islandmail: so that mail reaches you while you are idle, keep this running as a background command (start "
+            "it now and again after each mail notice; do not wait for it; it ends when mail comes, which wakes you): "
+            "%s notify wake" % run)
+
+
+def remind_wake(name, sid, kind):
+    # SessionStart always; PreInvocation (every model call) once an hour per conversation.
+    mark = os.path.join(DIR, "notify", "ag-wake-%s.%s" % (safe_name(name), hashlib.sha256(sid.encode()).hexdigest()[:16]))
+    if kind == "PreInvocation" and os.path.exists(mark) and time.time() - os.path.getmtime(mark) < NOTIFY_WAKE_REMIND:
+        return False
+    write_private(mark, "1\n")
+    return True
+
+
+def cmd_notify_wake(a):
+    # Run by the agent as a background command in a harness that wakes an idle session when one ends (Antigravity).
+    # It claims nothing: it waits until mail the hooks would show is waiting, prints one line and ends, and the turn
+    # that starts shows the mail through the hooks, once, on the notify cursor. One per name: a second ends at once.
+    ident = _load_identity(a.as_, create=False)
+    name = ident["name"]
+    pid = wake_waiter(name)
+    if pid and pid != os.getpid():
+        print("islandmail: %s's mail waiter is already running (pid %d)" % (name, pid))
+        return
+    superseded, release = waiter_slot(name, "wake")
+    deadline, delay = time.time() + NOTIFY_WAIT, 1
+    try:
+        while time.time() < deadline and not superseded() and not notify_is_off(name):
+            try:
+                _, after = start_cursor(ident, "notify")
+                modes = notify_room_modes(ident)
+                got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10).get("messages") or []
+                if any(m.get("from") != name and notify_keeps(m, name, modes) for m in got):
+                    print("islandmail: new mail for %s; it is shown to you now. Then start `notify wake` again in "
+                          "the background." % name)
+                    return
+                with open_stream(ident, after, NOTIFY_RECHECK) as r:
+                    delay = 1
+                    for m in stream_messages(r):
+                        if m["from"] != name and for_me(m, name) and notify_keeps(m, name, modes):
+                            break  # shown at the top of the loop, if no hook claimed it first
+                        if superseded():
+                            return
+                time.sleep(0.2)
+                continue
+            except (urllib.error.URLError, ConnectionError, HTTPException, Fail, OSError, KeyError, ValueError) as e:
+                if isinstance(e, socket.timeout) or isinstance(getattr(e, "reason", None), socket.timeout):
+                    continue
+                notify_log("%s: wake: %s" % (name, e))
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
+    finally:
+        release()
 
 
 # ---- notify attach: push mail into one Codex thread or Antigravity conversation ----
@@ -2627,7 +2710,7 @@ def cmd_notify_push(a):
     ident = _load_identity(a.as_, create=False)
     name = ident["name"]
     superseded, release = waiter_slot(name, "push")
-    delay = 1
+    delay, held = 1, None
     try:
         while notify_target(name) and not superseded() and not notify_is_off(name):
             got = notify_wait(ident, superseded, time.time() + 3600)
@@ -2640,6 +2723,12 @@ def cmd_notify_push(a):
                 if PUSH[target["harness"]](target, notify_text(ident, *got)):
                     delay = 1
                     continue
+                first = got[0][0]["seq"]
+                if held != first:
+                    held = first
+                    notify_log("%s: %s %s is open in a session: mail from %s waits for its next turn (its `notify wake` "
+                               "waiter %s)" % (name, target["harness"], target["id"], got[0][0].get("id"),
+                                               "is running" if wake_waiter(name) else "is not running"))
             except (Fail, OSError, ValueError, subprocess.SubprocessError) as e:
                 notify_log("%s: push to %s %s: %s" % (name, target["harness"], target["id"], e))
             with _CursorLock(path):  # not taken: back before it, unless a hook claimed mail since
@@ -3360,6 +3449,9 @@ def main():
     p.set_defaults(fn=cmd_notify_attach)
     p = nsub.add_parser("push", help="the attached session's waiter (attach starts it; or run it from launchd/systemd)")
     p.set_defaults(fn=cmd_notify_push)
+    p = nsub.add_parser("wake", help="Antigravity: run as a background command; it ends when mail comes, which wakes the "
+                                     "idle session")
+    p.set_defaults(fn=cmd_notify_wake)
     p = nsub.add_parser("off", help="opt out: remove the hooks and stay off")
     p.set_defaults(fn=cmd_notify_off)
     p = nsub.add_parser("room", help="your wake setting per room: all, mentions, off, or default (the room's hint)")
