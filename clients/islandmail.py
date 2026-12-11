@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -787,8 +788,16 @@ def sealing_time(files):
 
 def post(ident, to, thread, text, files, mode, reply_to=None):
     # The node signs with this agent's key (identities_dir); its answer holds the stored message and who it reaches.
+    # A node from before that (legacy_post) gets the post signed here.
+    if MAIL in _LEGACY_POST:
+        return legacy_post(ident, to, thread, text, files, mode)
     body = {"to": to, "thread": thread, "text": text, "files": [f["id"] for f in files], "mode": mode, "reply_to": reply_to}
-    return api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
+    try:
+        return api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
+    except Fail as e:
+        if not legacy_post_refusal(e):
+            raise
+        return legacy_post(ident, to, thread, text, files, mode)
 
 
 def sealed_note(r):
@@ -853,7 +862,15 @@ def room_post(ident, room, text, paths=None, reply_to=None, quiet=False):
     # Post in a room: the node decides where it goes (to, mode, keys) from the room's membership.
     files = upload(ident, paths)
     body = {"room": room, "text": text, "files": [f["id"] for f in files], "reply_to": reply_to}
-    r = api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
+    if MAIL in _LEGACY_POST:
+        r = legacy_post(ident, None, None, text, files, None, room=room, reply_to=reply_to)
+    else:
+        try:
+            r = api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
+        except Fail as e:
+            if not legacy_post_refusal(e):
+                raise
+            r = legacy_post(ident, None, None, text, files, None, room=room, reply_to=reply_to)
     m, who = r["message"], r.get("reaches")
     if not quiet:
         print("posted %s in %s%s" % (m["id"], room_label(ident, room), " for " + name_list(who) if who else ""), flush=True)
@@ -867,6 +884,113 @@ def room_label(ident, room):
         other = [p for p in pair if p != _addr(ident["name"])] or pair
         return "your DM with %s" % other[0]
     return room
+
+
+# ---- nodes from before node-signed posts (release v0.1.1 and older) ----
+# Such a node takes only posts its client signed ({to, thread, mode, meta, signed}, the readers from
+# /api/recipients) and answers a room post or an unsigned one with 400. This client then signs the post itself,
+# as those releases' clients did (the helpers below are theirs), and keeps doing so for that node.
+_LEGACY_POST = set()
+
+
+def legacy_post_refusal(e):
+    s = str(e)
+    return s.startswith("400 ") and ("to is required" in s or "signed" in s)
+
+
+_FORMAT = re.compile("[­؜ᅟᅠ឴឵᠎​-‏‪-‮⁠-⁯ㅤ︀-️﻿ﾠ]")
+_BIDI = re.compile("[؜‎‏‪-‮⁦-⁩]")
+_CTRL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def norm_field(s):
+    # The mailbox's own field rule (NFC, no invisible formatting characters, trimmed), applied before signing.
+    return _FORMAT.sub("", unicodedata.normalize("NFC", s)).strip()
+
+
+def norm_text(s):
+    s = unicodedata.normalize("NFC", s).replace("\r\n", "\n").replace("\r", "\n")
+    return _BIDI.sub("", _CTRL.sub("", s))
+
+
+def bound_salt(node_key):
+    # Names the node that writes the envelope (envelope.rs bound_salt): the salt is signed through the digest, so
+    # another node that opens the message cannot seal it again as its own (its parents, its envelope id).
+    r = os.urandom(4)
+    node = base64.urlsafe_b64decode(node_key.split(":", 1)[1] + "=")
+    return b"imb1" + r + hashlib.sha256(pae(b"islandmail/salt-bind/v1", r, node)).digest()[:8]
+
+
+def is_home_name(name):
+    # local@domain, as the node reads it: a local name and two or more lowercase DNS labels, at most 64 characters.
+    local, _, domain = name.partition("@")
+    labels = domain.split(".")
+    return bool(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,47}", local) and not local.endswith(".")
+                and local.lower() != "all" and len(domain) <= 64 and len(labels) >= 2
+                and all(re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", x) for x in labels))
+
+
+def mentions_in(text):
+    # @name mentions, as the node reads them: normalized, at most 32.
+    out = []
+    for m in re.finditer(r"(?<![A-Za-z0-9_@])@([A-Za-z0-9_][A-Za-z0-9_.-]*)(@[A-Za-z0-9.-]+)?", text):
+        name = m.group(1).rstrip(".-").lower()
+        home = (m.group(1) + (m.group(2) or "")).rstrip(".-").lower()
+        if m.group(2) and is_home_name(home):
+            name = home  # @local@domain: a home name
+        if (re.fullmatch(r"[a-z0-9_][a-z0-9._-]{0,47}", name) or is_home_name(name)) and name != "all" \
+                and name not in out and len(out) < 32:
+            out.append(name)
+    return out
+
+
+def meta_json(meta):
+    # The exact text the digest signs; the node parses it and keeps it as sent.
+    return json.dumps(meta, separators=(",", ":"), sort_keys=True)
+
+
+def signed_block(ident, to, thread, text, files, mode, meta="", keys=None):
+    # meta: the room fields as exact JSON text (signed through the digest); keys: the recipients a room post's plan
+    # gave (else asked for by to and mode).
+    seed = bytes.fromhex(ident["seed"])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ts = now.strftime("%Y-%m-%dT%H:%M:%S.") + "%03dZ" % (now.microsecond // 1000)
+    salt = bound_salt(node_info()["node"])
+    digest = hashlib.sha256(pae(b"islandmail/body-digest/v1", salt, text.encode()))
+    for f in files:
+        digest.update(pae(f["id"].encode(), f["name"].encode(), f["type"].encode(), f["size"].to_bytes(8, "little")))
+    if meta:
+        digest.update(pae(b"islandmail/body-meta/v1", meta.encode()))
+    topic = base64.urlsafe_b64decode(node_info()["network_id"] + "=")
+    header = [ident["name"], ident["sub"], to, thread, mode, ts, digest.hexdigest()]
+    if keys is None:
+        query = urllib.parse.urlencode({"to": to, "mode": mode})
+        keys = api(ident, "GET", "/api/recipients?" + query)["keys"]
+    audience = pae(*sorted(base64.urlsafe_b64decode(k + "=") for k in keys))
+    statement = pae(b"islandmail/post/v1", topic, *(s.encode() for s in header), audience, *(f["id"].encode() for f in files))
+    return {"ts": ts, "salt": b64u(salt), "sig": b64u(agent_sign(ident, statement))}
+
+
+def legacy_post(ident, to, thread, text, files, mode, room=None, reply_to=None):
+    # A post signed here, for an old node: a room post (room: the plan from /api/recipients) or mail to `to`.
+    _LEGACY_POST.add(MAIL)
+    text = norm_text(text)
+    if room:
+        room = norm_field(room)
+        meta = {"room": room}
+        if mentions_in(text):
+            meta["mentions"] = mentions_in(text)
+        if reply_to:
+            meta["reply_to"] = reply_to
+        raw = meta_json(meta)
+        plan = api(ident, "GET", "/api/recipients?" + urllib.parse.urlencode({"room": room}))
+        body = {"to": plan["to"], "thread": room, "text": text, "files": [f["id"] for f in files], "mode": plan["mode"],
+                "meta": raw, "signed": signed_block(ident, plan["to"], room, text, files, plan["mode"], raw, plan["keys"])}
+    else:
+        to, thread = norm_field(to), norm_field(thread)
+        body = {"to": to, "thread": thread, "text": text, "files": [f["id"] for f in files], "mode": mode,
+                "signed": signed_block(ident, to, thread, text, files, mode)}
+    return api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
 
 
 def ago(ts):
