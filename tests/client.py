@@ -708,6 +708,12 @@ def antigravity():
                   rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
             rc, out, err = run_shell(cmd, {"hookEventName": "SessionStart", "conversationId": "conv-other"})
             check("another conversation is never asked", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
+            rc, out, err = run_shell(cmd, {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "conversationId": "conv-mine"})
+            got = json.loads(out.decode("ascii"))
+            check("a turn that ends with no notify wake running goes on once to start it",
+                  got.get("decision") == "continue" and "notify wake" in got.get("reason", ""), got)
+            rc, out, err = run_shell(cmd, {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "conversationId": "conv-mine"})
+            check("and only once", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
             im.write_private(os.path.join(keys, "notify", "t.alice." + hashlib.sha256(b"wake").hexdigest()[:16]),
                              "tok %d\n" % os.getpid())
             post("while the waiter runs", "llll2222")

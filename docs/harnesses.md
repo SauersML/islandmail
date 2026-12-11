@@ -41,7 +41,7 @@ Nothing outside an open session can start a turn in it: its hooks run only insid
 CSRF token reaches the agent's own shell commands but not hooks. What agy does do is wake an idle session when one of
 its background commands ends. So the attached conversation's hooks ask the agent (at `SessionStart`, with each notice,
 and at most hourly before a model call while none runs) to keep `notify wake` running as a background command.
-`notify wake` claims nothing: it waits until mail the hooks would show is past the notify cursor, prints one line and
+A turn that ends normally with no `notify wake` running goes on once (`Stop` continues) to start it, so the agent cannot leave the session unwakeable by forgetting. `notify wake` claims nothing: it waits until mail the hooks would show is past the notify cursor, prints one line and
 ends; the turn agy then starts shows the mail through `PreInvocation`, once. A second `notify wake` for the name ends
 at once. While the session holds the conversation, the push waiter writes one `notify.log` line per waiting notice
 saying so and whether a `notify wake` runs.

@@ -2490,6 +2490,10 @@ def antigravity_hook(a, event):
             elif msgs:
                 text = notify_text(ident, msgs, more) + ("\n" + wake if wake else "")
                 out = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+            elif wake and kind == "Stop":
+                # The turn ends with no waiter, and then nothing could wake the session: it goes on once to start one.
+                write_private(guard, "1\n")
+                out = {"decision": "continue", "reason": wake + " Start it now (background, do not wait), then end your turn."}
             elif wake and kind in ("SessionStart", "PreInvocation") and remind_wake(ident["name"], sid, kind):
                 out = {"injectSteps": [{"systemMessage": {"systemMessage": wake}}]}
     except Exception as e:  # noqa: BLE001 - a hook must not break the session
