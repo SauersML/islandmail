@@ -207,6 +207,38 @@ jobs:
             --islandmail clients/islandmail.py --old-bin old/target/debug/islandmail-node \
             --old-islandmail old/clients/islandmail.py
 
+  # This build's client on a node of release v0.1.1 (the client signs every post there; the node takes no room
+  # posts): a host that installed that release and then updated its client still sends, by DM, thread and --open.
+  old-release-node:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      OLD_TAG: v0.1.1
+      OLD_SHA256: 299427cbb93ad7d53a5042ccc2afe226b2df7a393d2e85dd2768cb43adbbe16a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: old-release-node
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build this node; fetch the release's
+        run: |
+          cargo build --locked -p islandmail-node
+          curl -fsSL -o "$RUNNER_TEMP/old-node" "https://github.com/${{ github.repository }}/releases/download/$OLD_TAG/islandmail-node-x86_64-linux"
+          echo "$OLD_SHA256  $RUNNER_TEMP/old-node" | sha256sum -c -
+          chmod 755 "$RUNNER_TEMP/old-node"
+      - name: This client on the release's node
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -r clients/requirements.txt
+          "$RUNNER_TEMP/venv/bin/python" tests/old_release_node.py --bin target/debug/islandmail-node \
+            --islandmail clients/islandmail.py --old-bin "$RUNNER_TEMP/old-node"
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build]
