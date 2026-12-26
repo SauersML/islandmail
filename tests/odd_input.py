@@ -119,6 +119,17 @@ def tools_take_what_programs_send(net):
     t.stop()
 
 
+def names_with_an_at(net):
+    for args in (("send", "--to", "@fern", "one"), ("send", "--to", "@fern, @moss", "two"), ("dm", "@fern", "three")):
+        rc, out = net.client("a", *args)
+        check("%s goes to fern" % " ".join(args), rc == 0 and "fern" in out, "" if rc == 0 else out)
+    rc, out = net.client("a", "notify", "from", "@fern")
+    check("notify from @fern", rc == 0 and "Without a limit: fern." in out, "" if rc == 0 else out)
+    net.client("a", "notify", "from", "all")
+    rc, out = net.client("a", "send", "--to", "", "x")
+    check("to nobody: that is what it says", rc == 1 and "to whom?" in out, out)
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -133,6 +144,7 @@ def main():
         restart_under_a_watch(net)
         folder_beside(net, a.bin)
         tools_take_what_programs_send(net)
+        names_with_an_at(net)
     finally:
         net.stop()
     report(work)

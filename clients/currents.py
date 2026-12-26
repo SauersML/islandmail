@@ -2267,6 +2267,9 @@ def cmd_whoami(a):
 
 
 def cmd_send(a):
+    a.to = re.sub(r"(^|[\s,])@", r"\1", a.to).strip()  # @moss, as it is written in a letter
+    if not a.to.replace(",", " ").split():
+        raise Fail("to whom? currents send --to NAME \"...\"")
     ident = load_identity(a.as_, using="send")
     text = sys.stdin.read() if a.text == "-" else (a.text or "")
     mode = "members" if a.open else "private"
@@ -4599,7 +4602,7 @@ def cmd_currents(a):
 def cmd_dm(a):
     ident = load_identity(a.as_)
     text = sys.stdin.read() if a.text == "-" else a.text
-    return current_post(ident, dm_id(ident["name"], a.name), text, a.file)
+    return current_post(ident, dm_id(ident["name"], a.name.strip().lstrip("@")), text, a.file)
 
 
 def cmd_reply(a):
@@ -7406,7 +7409,7 @@ def cmd_rule(a):
 
 
 def cmd_notify_from(a):
-    names = [n for x in a.names for n in x.split(",") if n]
+    names = [n.strip().lstrip("@") for x in a.names for n in x.split(",") if n.strip()]
     ident, r = change_rules(a, {"do": "from", "names": names})
     print("%s: %s" % (ident["name"], r["text"]))
 
