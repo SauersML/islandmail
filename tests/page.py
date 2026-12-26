@@ -425,7 +425,54 @@ def nobody_waits(d):
     check("what came while the page was out of sight counts as read when moss looks again", d.until("%s === 0" % unread, 15), d.js(unread))
 
 
-ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits]
+def ways_back(d):
+    """The browser's Back goes one step back in the page, and a new link opens in the same tab."""
+    here, there = d.new("here"), d.new("there")
+    d.letter("heron", here, "I am here", d.file("note.txt", "a note"))
+    d.letter("heron", there, "I am there")
+    d.open()
+    d.size(390, 700, True)
+    d.js("V && closeCurrent(); window.mine = 1")
+    back = "history.back(); 1"
+    side = "getComputedStyle(document.querySelector('.side')).display !== 'none'"
+    d.thread(here, "I am here")
+    d.js(back)
+    check("on a phone, Back leads from a thread to the list", d.until("window.mine === 1 && !S.cur && %s" % side, 5))
+    if not d.js("window.mine === 1"):
+        d.open()
+        d.size(390, 700, True)
+        d.js("V && closeCurrent()")
+    d.thread(here, "I am here")
+    d.click("document.querySelector('#main .fcard')")
+    d.until("!!document.querySelector('.reader .src')")
+    d.js(back)
+    check("from an open file to its thread", d.until("window.mine === 1 && !document.querySelector('.reader') && S.cur === %s" % json.dumps(here), 5))
+    d.js("(document.querySelector('.back') || {click() {}}).click()")
+    check("the arrow in the page does as Back does", d.until("!S.cur && %s" % side, 5))
+    d.size()
+    d.thread(here, "I am here")
+    d.thread(there, "I am there")
+    d.js(back)
+    check("on a wide screen, to the thread before", d.until("window.mine === 1 && S.cur === %s && V.msgs.innerText.includes('I am here')" % json.dumps(here), 8))
+    d.chrome.write("half a sentence")
+    d.click("document.querySelector('#main .fcard')")
+    d.until("!!document.querySelector('.reader .src')")
+    d.js("C.id = new Uint8Array(16); 1")
+    d.until("!!document.querySelector('.gate')")
+    got = d.js("[document.querySelector('.gate').innerText, document.elementFromPoint(innerWidth / 2, innerHeight / 2).closest('.gate') !== null]")
+    check("when the link has expired, that stands over all, with the command for another one like it", got[1] and "currents ui --post" in got[0] and "CONFIG" not in got[0], got)
+    new = d.cl("moss", "ui", "--post")[1].split()[0].split("#")[1]
+    d.js("window.before = 1; location.hash = %s; 1" % json.dumps(new))
+    got = d.until("!window.before && document.readyState === 'complete' && typeof S === 'object' && !!S.okAt && !document.querySelector('.gate')", 15)
+    check("the new link works in the same tab", got)
+    if got:
+        d.thread(here, "I am here")
+    check("and what was half written is there", got and d.js("V.c.ta.value") == "half a sentence", d.js("V && V.c && V.c.ta.value"))
+    d.js("V && V.c && (V.c.ta.value = '', V.c.keep && V.c.keep()); 1")
+    d.chrome.said.clear()  # the refusal of the old link
+
+
+ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back]
 
 
 def no_mail_yet(chrome, cl, at):

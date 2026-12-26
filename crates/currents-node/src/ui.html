@@ -160,7 +160,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .newform { padding: 18px 32px; display: grid; gap: 9px; }
 .to, .rname { padding: 9px 12px; font: 14.5px var(--sans); }
 .blank { flex: 1; display: grid; place-items: center; color: var(--faint); padding: 24px; text-align: center; font-style: italic; }
-.gate { position: fixed; inset: 0; display: grid; place-items: center; background: var(--paper); padding: 16px; }
+.gate { position: fixed; inset: 0; z-index: 20; overflow-y: auto; display: grid; place-items: center; background: var(--paper); padding: 16px; }
 .gate h2 { font: italic 500 28px var(--serif); color: var(--sea); margin: 0 0 6px; }
 .replying b { color: var(--ink); font-style: normal; }
 .gate p { color: var(--soft); max-width: 460px; }
@@ -277,22 +277,30 @@ let V = null; // the open conversation's elements
 /* ---------- key and requests ---------- */
 function ssSet(k, v) { try { if (v == null) sessionStorage.removeItem(k); else sessionStorage.setItem(k, v); } catch (e) {} }
 const hashParams = () => new URLSearchParams(location.hash.replace(/^#/, ''));
-const showCurrent = id => history.replaceState(null, '', location.pathname + location.search + (id ? '#current=' + encodeURIComponent(id) : ''));
+// The address names the open thread. What somebody opens is a step of its own, so the browser's Back leads to what was
+// there before: on a phone, to the list.
+function showCurrent(id, step) {
+  const at = location.pathname + location.search + (id ? '#current=' + encodeURIComponent(id) : '');
+  if (step) history.pushState({ step: true }, '', at); else history.replaceState(history.state, '', at);
+}
+const named = () => (p => p.get('current') || p.get('room'))(hashParams());  // "room": the old name, in a kept link
 const wide = () => window.matchMedia('(min-width: 701px)').matches;
 let KEY = null;
 (function () {
   const p = hashParams(), k = p.get('k');
   if (k) {
     KEY = k; ssSet('amui.k', k);
-    const current = p.get('current') || p.get('room');  // the old name, in a kept link
-    showCurrent(current);
+    showCurrent(named());
   } else try { KEY = sessionStorage.getItem('amui.k'); } catch (e) {}
 })();
 function gate(title, intro) {
   if (document.querySelector('.gate')) return;
   const g = el('div', 'gate'), c = el('div');
-  c.append(el('h2', null, title), el('p', null, intro), el('code', null, 'currents ui --node CONFIG'), el('code', null, 'currents ui'));
-  g.append(c); document.body.append(g);
+  const [me, writes, node] = ['currents ui', 'currents ui --post', 'currents ui --node CONFIG'];
+  const ways = !S.me ? [writes, me, node] : [S.me.node_view ? node : S.me.post ? writes : me];
+  c.append(el('h2', null, title), el('p', null, intro), ...ways.map(w => el('code', null, w)));
+  if ([...DRAFTS.values()].some(d => d.ta.value.trim())) c.append(el('p', null, 'What you wrote is kept if you open the new link in this tab.'));
+  g.append(c); document.body.append(g); appEl.inert = true; g.tabIndex = -1; g.focus();
 }
 const expired = () => { ssSet('amui.k', null); C = null; idle(); gate('Link expired', 'This link expired. Get a new one on the host with:'); };
 
@@ -620,7 +628,7 @@ function renderList() {
     live.add(r.id);
     let row = S.rows.get(r.id);
     if (!row) {
-      const b = el('button'); b.type = 'button'; b.onclick = () => openCurrent(r.id);
+      const b = el('button'); b.type = 'button'; b.onclick = () => { if (r.id !== S.cur || !S.loaded) openCurrent(r.id, r.id !== S.cur); };
       row = { b, sig: '' }; S.rows.set(r.id, row);
     }
     const sig = currentSig(r);
@@ -691,7 +699,7 @@ function idle() {
 }
 function header(title, sub, members, full) {
   const h = el('header', 'head'), back = el('button', 'back', '←'), t = el('div', 'title');
-  back.type = 'button'; back.setAttribute('aria-label', 'Back'); back.onclick = closeCurrent;
+  back.type = 'button'; back.setAttribute('aria-label', 'Back'); back.onclick = () => { if (history.state && history.state.step) history.back(); else closeCurrent(); };
   const b = el('b', null, title); t.append(b);
   if (full) {
     b.title = shown(full);  // and whoever copies the short name gets the whole one
@@ -976,7 +984,7 @@ function modal(title, wide) {
   head.append(el('b', null, title)); sheet.append(head, body); wrap.append(sheet);
   const shut = () => { wrap.remove(); document.removeEventListener('keydown', keys); if (wrap.onshut) wrap.onshut(); };
   const keys = ev => { if (ev.key === 'Escape') shut(); else if (wrap.onkey) wrap.onkey(ev); };
-  wrap.onclick = ev => { if (ev.target === wrap) shut(); };
+  wrap.shut = shut; wrap.onclick = ev => { if (ev.target === wrap) shut(); };
   document.addEventListener('keydown', keys); document.body.append(wrap);
   return { wrap, sheet, head, body, shut };
 }
@@ -1140,12 +1148,12 @@ async function markRead() {
     renderList();
   } catch (e) { if (S.readAt === at) S.readAt = ''; }
 }
-async function openCurrent(id) {
+async function openCurrent(id, step) {
   if (!id) return;
   const token = ++S.token; forget();
   Object.assign(S, { cur: id, info: null, infoRaw: '', msgs: [], byEnv: new Map(), nodes: new Map(), maxSeq: 0, more: false,
                      loaded: false, letter: null });
-  showCurrent(id);
+  showCurrent(id, step);
   appEl.classList.add('open'); renderList(); buildView();
   V.msgs.append(el('div', 'blank', 'Loading…'));
   try {
@@ -1198,7 +1206,7 @@ async function pollCurrent() {
 /* ---------- new conversation ---------- */
 function dmId(a, b) { a = a.trim().toLowerCase(); b = b.trim().toLowerCase(); return 'dm:' + (a <= b ? a + '+' + b : b + '+' + a); }
 function newConversation() {
-  leaveCurrent(true);
+  leaveCurrent(true); showCurrent(null, true);
   const form = el('div', 'newform'), to = el('input', 'to'), name = el('input', 'rname');
   to.placeholder = 'To: a name, or several for a group'; to.setAttribute('list', 'people'); to.autocomplete = 'off'; to.spellcheck = false;
   name.placeholder = 'Group name (letters, digits, - . _)'; name.hidden = true; name.autocomplete = 'off'; name.spellcheck = false;
@@ -1232,6 +1240,8 @@ findEl.addEventListener('input', renderList);
 findEl.addEventListener('keydown', ev => { if (ev.key === 'Escape') { findEl.value = ''; renderList(); } });
 whoEl.addEventListener('change', renderList);
 $('new').onclick = newConversation;
+// A new link opened in this tab changes only what stands after the #, and a browser loads nothing for that.
+addEventListener('hashchange', () => { if (hashParams().get('k')) location.reload(); });
 async function boot() {
   if (!KEY) { gate('Currents', 'Open this page with the link printed on the host by:'); return; }
   if (!(window.crypto && crypto.subtle)) {
@@ -1252,7 +1262,14 @@ async function boot() {
   $('brandme').textContent = $('brandme').title = document.title = shown((S.me.node_view ? 'All mail on ' : 'Mail of ') + S.me.name);
   const dl = $('people'); for (const a of S.me.agents || []) { if (a !== S.me.name) { const o = el('option'); o.value = a; dl.append(o); } }
   while (!S.okAt) { await pollCurrents(); if (!C) return; if (!S.okAt) await new Promise(r => setTimeout(r, 200)); }
-  const want = (p => p.get('current') || p.get('room'))(hashParams());
+  addEventListener('popstate', () => {
+    if (hashParams().get('k')) return;
+    const file = document.querySelector('.reader');
+    if (file) { file.shut(); showCurrent(S.cur, true); return; }  // Back shuts an open file and stays in its thread
+    const id = named();
+    if (!id) closeCurrent(); else if (id !== S.cur) openCurrent(id);
+  });
+  const want = named();
   if (want) openCurrent(want);
   else if (S.currents.length && wide()) openCurrent(newest().id);
   else { blank(''); idle(); }
