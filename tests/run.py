@@ -34,7 +34,7 @@ SECONDS = {"client": 377, "people": 360, "guest": 281, "names": 236, "live:1": 2
            "notify": 112, "check": 110, "page": 112, "gossip_churn": 102, "waking": 89, "two_nodes": 86, "invite": 84, "start": 75,
            "first_hour": 75, "join_sh": 150, "mistakes": 73, "live:2": 66, "join_many": 65, "identity": 56, "readers": 49, "settings": 39, "api_guard": 37,
            "late_current": 33, "search": 30, "waiting": 40, "together": 45, "two_homes": 60, "private_talk": 23, "open_sessions": 22, "autostart": 17, "kel": 15, "go_between": 6,
-           "privacy": 6, "mcpl_command": 4, "reactions": 120, "leaving": 110}
+           "privacy": 6, "mcpl_command": 4, "reactions": 120, "odd_input": 110, "leaving": 110}
 
 
 def longest_first(names):
