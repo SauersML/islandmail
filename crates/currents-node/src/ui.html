@@ -150,7 +150,7 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
 .fcard .fn { font: 600 14px/1.3 var(--sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fcard .fm { font: 12px/1.3 var(--sans); color: var(--faint); }
 .pic { display: block; max-width: min(100%, 460px); max-height: 340px; margin: 6px 0 2px; border-radius: 4px; border: 1px solid var(--line); background: var(--code); }
-.pic:not([src]) { width: 220px; height: 120px; color: transparent; }  /* a quiet placeholder while the bytes arrive */
+.pic[aria-busy] { width: 220px; height: 120px; color: transparent; object-fit: cover; }  /* a quiet placeholder while the bytes arrive */
 
 .compose { padding: 12px 32px 18px; border-top: 1px solid var(--line); background: var(--sheet); }
 .compose .row { display: flex; gap: 10px; align-items: flex-end; }
@@ -976,7 +976,12 @@ function fileNode(f, stem) {
   const name = f.name || 'file', box = el('div'), kind = kindOf(f);
   if (kind === 'image') {
     const img = el('img', 'pic'); img.loading = 'lazy'; img.setAttribute('aria-busy', 'true');
-    img.onload = () => { img.removeAttribute('aria-busy'); if (V && V.pinned) toBottom(); };
+    img.onload = () => {
+      // Above what somebody reads it must not push that away.
+      const was = img.getBoundingClientRect(); img.removeAttribute('aria-busy'); const now = img.getBoundingClientRect();
+      if (!V || !V.scroll.contains(img)) return;
+      if (V.pinned) toBottom(); else if (was.top < V.scroll.getBoundingClientRect().top) V.scroll.scrollTop += now.height - was.height;
+    };
     img.onerror = () => img.remove();  // no picture, whatever it says: its card is still there
     img.load = () => fileUrl(f.id).then(u => { img.alt = f.name || 'picture'; img.src = u; }).catch(() => img.remove());
     img.onclick = () => openViewer(f, stem); img.style.cursor = 'zoom-in';
@@ -1106,10 +1111,11 @@ async function jumpTo(id) {
 // message at the top of the view stays where it is unless the view follows the bottom.
 function sync() {
   const box = V.msgs, sc = V.scroll;
-  let anchor = null, anchorTop = 0;
+  // By its letter and its lower end: the row may be made anew, and lose the day above it when an older one comes.
+  let anchor = null, anchorAt = 0;
   if (!V.pinned) {
     const top = sc.getBoundingClientRect().top;
-    for (const n of box.children) { const b = n.getBoundingClientRect(); if (b.bottom > top) { anchor = n; anchorTop = b.top; break; } }
+    for (const n of box.children) { const b = n.getBoundingClientRect(); if (b.bottom > top) { anchor = n.dataset.env; anchorAt = b.bottom; break; } }
   }
   aim();
   let prev = null, at = box.firstChild;
@@ -1119,10 +1125,10 @@ function sync() {
     const newDay = !prev || dayKey(d) !== dayKey(pd);
     const first = m.kind !== 'event' && (newDay || !prev || prev.kind === 'event' || prev.from !== m.from || !!m.reply_to
       || !!prev.reply_to || (d && pd && d - pd > 5 * 60000));
-    const sig = (newDay ? 'd' : '') + (first ? 'f' : '') + (m.reactions ? JSON.stringify(m.reactions) : '');
+    const sig = (newDay ? 'd' + (d ? dayLabel(d) : '') : '') + (first ? 'f' : '') + (m.reactions ? JSON.stringify(m.reactions) : '');
     let n = S.nodes.get(m.env);
     if (!n || n.sig !== sig) {
-      const node = msgNode(m, newDay, first);
+      const node = msgNode(m, newDay, first); node.dataset.env = m.env;
       if (n) { if (n.node === at) at = node; n.node.replaceWith(node); }
       n = { node, sig }; S.nodes.set(m.env, n);
     }
@@ -1133,7 +1139,8 @@ function sync() {
   for (const [env, n] of S.nodes) if (!live.has(env)) { n.node.remove(); S.nodes.delete(env); }
   V.more.hidden = !S.more;
   if (V.pinned) toBottom();
-  else if (anchor && anchor.isConnected) sc.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+  else if (S.nodes.has(anchor)) sc.scrollTop += S.nodes.get(anchor).node.getBoundingClientRect().bottom - anchorAt;
+  S.day = dayKey(new Date());
 }
 const toEnd = () => { if (V && V.pinned) toBottom(); };
 const toBottom = () => { if (V) V.scroll.scrollTop = V.scroll.scrollHeight; };
@@ -1219,7 +1226,7 @@ async function pollCurrent() {
       if (token !== S.token) return;
       setInfo(j.current);
       const reacted = react(j.reactions);
-      if (ingest(j.messages) || reacted) sync();
+      if (ingest(j.messages) || reacted || S.day !== dayKey(new Date())) sync();  // after midnight, Today is Yesterday
       markRead();  // also what came while the page was out of sight
       if (!j.more) break;
     }

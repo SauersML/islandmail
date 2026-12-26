@@ -557,8 +557,47 @@ def on_a_phone(d):
     d.size()
 
 
+def stays_put(d):
+    """What somebody reads does not move away while older letters, pictures or a new day arrive."""
+    old = d.new("old")
+    d.letter("heron", old, "the first of all")
+    d.letter("heron", old, "a tall picture", d.file("tall.png", picture(int(d.mark[1:]), 40, 300)))
+    for i in range(8):
+        d.letter("heron" if i % 2 else "basil", old, "\n\n".join("part %d of letter %d" % (k, i) for k in range(9)))
+    d.open()
+    # The page asks for few, so that there are older ones to ask for.
+    d.js("window.real = call; call = (p, b, l) => real(p.replace('limit=200', 'limit=3'), b, l); V && closeCurrent(); 1")
+    d.thread(old, "letter 7")
+    place = "[...V.msgs.querySelectorAll('.msg p')].find(p => p.textContent === 'part 4 of letter 5').getBoundingClientRect().top"
+    d.js("V.scroll.scrollTop = 0; 1")
+    time.sleep(0.3)
+    a = d.js(place)
+    d.click("V.more")
+    b = d.until("V.msgs.innerText.includes('letter 2')") and d.js(place)
+    check("older letters come above what one reads, and it stays where it is", b and abs(a - b) < 2, (a, b))
+    d.js("window.go = null; const f = fileData; fileData = (id, l) => new Promise(ok => go = () => ok(f(id, l))); 1")
+    while d.js("S.more"):
+        n = d.js("S.msgs.length")
+        d.click("V.more")
+        d.until("S.msgs.length > %d" % n)
+    past = "V.scroll.scrollTop += document.querySelector('#main .pic').getBoundingClientRect().top - V.scroll.getBoundingClientRect().top + %d; 1"
+    d.js(past % 200)
+    d.until("!!go")
+    d.js(past % 60)
+    time.sleep(0.3)
+    first = "[...V.msgs.querySelectorAll('.msg p')].find(p => p.textContent === 'part 4 of letter 0').getBoundingClientRect().top"
+    a = d.js(first)
+    d.js("go(); 1")
+    d.until("document.querySelector('#main .pic').naturalHeight === 300 && document.querySelector('#main .pic').offsetHeight > 200")
+    b = d.js(first)
+    check("a picture above it does not push it down", abs(a - b) < 3, (a, b))
+    d.js("window.Then = Date; Date = class extends Then { constructor(...a) { if (a.length) super(...a); else super(Then.now() + 864e5); } }; 1")
+    got = d.until("[...V.msgs.querySelectorAll('.day')].at(-1).textContent === 'Yesterday'", 10)
+    check("after midnight, Today is Yesterday", got, d.js("[...V.msgs.querySelectorAll('.day')].map(x => x.textContent)"))
+
+
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
-              without_a_mouse, on_a_phone]
+              without_a_mouse, on_a_phone, stays_put]
 
 
 def no_mail_yet(chrome, cl, at):
