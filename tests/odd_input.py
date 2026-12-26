@@ -335,6 +335,15 @@ def what_is_so(net, im):
     check("allow --guests --yes with nobody to allow", "0 guests" not in out.getvalue() and "nothing to change" in out.getvalue(), out.getvalue())
 
 
+def folder_that_is_not_there(net):
+    path = os.path.join(net.work, "a.txt")
+    with open(path, "w") as f:
+        f.write("one")
+    letter = net.client("b", "send", "--to", "moss", "a file", "--file", path)[1].split("posted ")[1].split()[0]
+    rc, said = net.client("b", "download", letter, "-o", os.path.join(net.work, "nowhere", "a.txt"))
+    check("download into a folder that isn't there names the folder", rc == 1 and "there is no folder" in said and "Errno" not in said, said)
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -362,6 +371,7 @@ def main():
         log_in_any_code_page(net)
         take_after_as(net)
         what_is_so(net, im)
+        folder_that_is_not_there(net)
     finally:
         net.stop()
     report(work)

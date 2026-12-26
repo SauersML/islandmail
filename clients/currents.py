@@ -5290,6 +5290,8 @@ def cmd_download(a):
         write_private(out, data, create=True, create_dirs=False)
     except FileExistsError:
         raise Fail("%s is there already, so nothing was saved; choose another name with -o" % out) from None
+    except FileNotFoundError:
+        raise Fail("there is no folder %s, so nothing was saved" % (os.path.dirname(out) or ".")) from None
     print("saved %d bytes to %s" % (len(data), out))
     if name:
         print("> file: " + _one_line(name))
