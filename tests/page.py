@@ -52,7 +52,7 @@ class Chrome:
                                      stderr=subprocess.DEVNULL, env=dict(os.environ, HOME=folder))
         os.close(theirs_in)
         os.close(theirs_out)
-        self.buf, self.n, self.said, self.session = b"", 0, [], None
+        self.buf, self.n, self.said, self.session, self.target = b"", 0, [], None, None
 
     def call(self, method, session=None, **params):
         self.n += 1
@@ -74,8 +74,8 @@ class Chrome:
                 return m["result"]
 
     def open(self, url, first=""):
-        target = self.call("Target.createTarget", url="about:blank")["targetId"]
-        self.session = self.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
+        self.target = self.call("Target.createTarget", url="about:blank")["targetId"]
+        self.session = self.call("Target.attachToTarget", targetId=self.target, flatten=True)["sessionId"]
         for part in ("Page", "Runtime", "Log"):
             self.call(part + ".enable", self.session)
         self.call("Page.addScriptToEvaluateOnNewDocument", self.session, source="window.refused = []; document.addEventListener("
@@ -164,10 +164,24 @@ class Desk:
     def __init__(self, chrome, cl, url, work):
         self.chrome, self.cl, self.url, self.work = chrome, cl, url, work
         self.js, self.until, self.click = chrome.js, chrome.until, chrome.click
+        self.mark = "-%d" % (time.time() % 1e6)
+
+    def new(self, name):
+        """A thread's name that no earlier run at the same node has used."""
+        return name + self.mark
 
     def open(self, url=None, first=""):
+        before, self.chrome.target = self.chrome.target, None
         self.chrome.open(url or self.url, first)
+        if before:
+            self.chrome.call("Target.closeTarget", targetId=before)
         return self.until("!!S.okAt && (S.loaded || !S.cur)")
+
+    def again(self):
+        """The same tab, loaded anew."""
+        self.js("window.before = 1")
+        self.chrome.call("Page.reload", self.chrome.session)
+        return self.until("!window.before && document.readyState === 'complete' && typeof S === 'object' && !!S.okAt && (S.loaded || !S.cur)")
 
     def letter(self, who, thread, text, *files):
         rc, out = self.cl(who, "send", "--to", "moss", "--thread", thread, text, *[x for f in files for x in ("--file", f)])
@@ -240,7 +254,43 @@ def short_names(d):
     check("and the whole name finds it", d.js("[...document.querySelectorAll('#list .n')].map(n => n.textContent)") == ["shed"])
 
 
-ONCE_WRONG = [whose_mail, short_names]
+def what_is_written(d):
+    """What is written goes where it was written, and stays until it is sent."""
+    oats, barley = d.new("oats"), d.new("barley")
+    d.letter("heron", oats, "about the oats")
+    d.letter("basil", barley, "about the barley")
+    d.open()
+    d.thread(oats, "about the oats")
+    d.chrome.write("only for heron")
+    d.attach(d.file("oats.txt", "oats"))
+    # The file takes a moment, and moss looks into another thread meanwhile.
+    d.js("window.real = call; window.held = []; call = (p, b) => p === '/ui/api/files' && b ? new Promise((ok, no) => held.push(() => real(p, b).then(ok, no))) : real(p, b); 1")
+    d.click("document.querySelector('#main .compose .btn')")
+    check("a file is on its way", d.until("held.length === 1"))
+    d.thread(barley, "about the barley")
+    d.js("held.splice(0).forEach(f => f()); call = real; 1")
+    time.sleep(6)
+    d.thread(oats, "about the oats")
+    check("what was written in one thread goes there, whatever is open when it goes out", d.until("V.msgs.innerText.includes('only for heron')", 8),
+          [n for n in (oats, barley) if d.thread(n) and d.until("V.msgs.innerText.includes('only for heron')", 5)])
+    d.thread(oats, "about the oats")
+    d.chrome.write("a long thought")
+    d.thread(barley, "about the barley")
+    check("the list says where something is not sent yet", d.until("(%s || {}).innerText.includes('Not sent yet: a long thought')" % d.row(oats), 4))
+    d.thread(oats, "about the oats")
+    check("it stands there when one comes back", d.js("V.c.ta.value") == "a long thought", d.js("V.c.ta.value"))
+    d.again()
+    check("and when the page was loaded again", d.until("S.loaded && V.c.ta.value === 'a long thought'", 8) and "Answer heron" in d.js("V.c.rep.innerText"), d.js("V && V.c.ta.value"))
+    d.js("V.c.ta.focus(); window.slow = null; window.real = call; call = (p, b) => p === '/ui/api/messages' && b ? new Promise((ok, no) => slow = () => real(p, b).then(ok, no)) : real(p, b); 1")
+    d.click("document.querySelector('#main .compose .btn')")
+    d.until("!!slow")
+    d.chrome.write(" and one more")
+    d.js("slow && slow(); call = real; 1")
+    check("what is typed while the last goes out stays", d.until("V.msgs.innerText.includes('a long thought') && V.c.ta.value === ' and one more'", 8), d.js("V.c.ta.value"))
+    d.js("V.c.ta.value = ''; V.c.keep && V.c.keep()")
+
+
+ONCE_WRONG = [whose_mail, short_names, what_is_written]
 
 
 def no_mail_yet(chrome, cl, at):
