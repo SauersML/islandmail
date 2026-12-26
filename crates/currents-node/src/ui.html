@@ -243,6 +243,7 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
   .head .stack { display: none; }
   .side-top { gap: 6px; }
   .find { padding-left: 9px; padding-right: 6px; }
+  .find:placeholder-shown::-webkit-search-cancel-button { display: none; }  /* Safari keeps its place free, and cuts the words off for it */
   .who-pick { flex-basis: 104px; padding: 7px 2px; }
   .side-top .btn { padding: 7px 10px; }
 }
