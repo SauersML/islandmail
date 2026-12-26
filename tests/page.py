@@ -344,7 +344,39 @@ def right_to_left(d):
     d.js("V.c.ta.value = ''; 1")
 
 
-ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left]
+def odd_files(d):
+    """Files that cannot go out say so by name before anything is sent; those that come in broken say that, too."""
+    odd = d.new("odd")
+    d.letter("heron", odd, "look", d.file("broken.png", "no picture"), d.file("inches.csv", 'what,wide\npipe,5" or so\nrope,"2, or 3"\n'),
+             d.file("long.log", "\n".join("line %d" % i for i in range(20007))), d.file("rows.csv", "n\n" + "\n".join(map(str, range(5003)))))
+    d.open()
+    d.thread(odd, "look")
+    d.js("V.scroll.scrollTop = 1e6; 1")
+    check("a picture that is none leaves only its card", d.until("!document.querySelector('#main .pic')") and d.js("document.querySelectorAll('#main .fcard').length") == 4)
+    card = "[...document.querySelectorAll('#main .fcard')].find(x => x.innerText.includes(%s))"
+    shut = "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))"
+    for name, words, what in (("broken.png", "not a picture", "opened, it says so"), ("inches.csv", '5" or so', "a table with inches in it"),
+                              ("long.log", "7 more lines are in the file", "a long file says that there is more"), ("rows.csv", "4 more rows are in the file", "a long table, too")):
+        d.click(card % json.dumps(name))
+        got = d.until("(document.querySelector('.reader .body') || { innerText: '' }).innerText.includes(%s)" % json.dumps(words))
+        check(what, got, d.js("(document.querySelector('.reader .body') || { innerText: '' }).innerText.slice(0, 200)"))
+        if name == "inches.csv":
+            check("  has all its cells", d.js("document.querySelectorAll('.reader td').length") == 4)
+        d.js(shut)
+    names = ["f%d.txt" % i for i in range(11)]
+    d.attach(*[d.file(n, "x") for n in names], d.file("empty.txt", ""), d.file("big.bin", b"\0" * ((16 << 20) + 1)))
+    d.until("!!document.querySelector('.staged .chip')")
+    got = d.js("[document.querySelectorAll('.staged .chip').length, V.c.note.innerText]")
+    check("ten files go with a letter; what is too much, empty or too big says so by name", got[0] == 10 and all(x in got[1] for x in ("f10.txt is one", "empty.txt is empty", "big.bin is over 16.0 MB")), got)
+    d.js("[...document.querySelectorAll('.staged .chip button')].forEach(() => document.querySelector('.staged .chip button').click())")
+    d.attach(d.file("full.bin", os.urandom(16 << 20)))
+    d.until("!!document.querySelector('.staged .chip')")
+    d.click("document.querySelector('#main .compose .btn')")
+    got = d.until("[...document.querySelectorAll('#main .fcard')].some(c => c.innerText.includes('full.bin') && c.innerText.includes('16.0 MB'))", 60)
+    check("a file of just 16 MB goes out", got, d.js("V.c.note.innerText"))
+
+
+ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files]
 
 
 def no_mail_yet(chrome, cl, at):

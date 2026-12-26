@@ -198,6 +198,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .reader .hbar button { font: 12.5px var(--sans); color: var(--sea); }
 .reader .hbar + .frame { height: calc(78vh - 34px); }
 .reader .info { color: var(--soft); font: 14px var(--sans); }
+.reader .flush .cut { padding: 10px 22px 0; }
 .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
 .gallery .tile { display: grid; grid-template-rows: 120px auto; text-align: left; border: 1px solid var(--line); border-radius: 6px;
   background: var(--paper); overflow: hidden; min-width: 0; }
@@ -366,7 +367,8 @@ function fileData(id) {
   const hit = FCACHE.get(id); if (hit) return hit.p;
   const ent = { p: null, n: 0, url: '' };
   ent.p = queue('/ui/api/files/' + id).then(({ h, data }) => {
-    if (h.s !== 200) throw new Error('HTTP ' + h.s);
+    if (h.s !== 200) { let why; try { why = JSON.parse(td.decode(data)).error; } catch (e) {} throw new Error(why || 'HTTP ' + h.s); }
+    if (FCACHE.get(id) !== ent) return data;
     ent.n = data.byteLength; fcacheBytes += ent.n;
     for (const [k, v] of FCACHE) { if (fcacheBytes <= 48e6 || k === id) break; fcacheBytes -= v.n; if (v.url) URL.revokeObjectURL(v.url); FCACHE.delete(k); }
     return data;
@@ -692,7 +694,7 @@ function fillHead() {
   V.head.replaceWith(h); V.head = h;
 }
 // Files staged for the next message: chosen, dropped or pasted; uploaded when it's sent.
-const MAX_UPLOAD = 16 * 1024 * 1024;
+const MAX_UPLOAD = 16 * 1024 * 1024, MAX_FILES = 10;  // as the node takes them (ui.rs, envelope.rs)
 // What is written and not sent yet stays: the field of each thread with its files, and its text in this tab over a reload.
 const DRAFTS = new Map();
 const draftKey = id => 'amui.d ' + S.me.name + ' ' + id;
@@ -722,12 +724,15 @@ function composer(onSend, placeholder, id) {
     const said = el('span'); said.append(el('bdi', null, f.name), ', ' + size(f.size)); chip.append(said, x); return chip;
   }));
   const add = list => {
+    const no = [];
     for (const f of list) {
-      if (f.size > MAX_UPLOAD) { note.replaceChildren(el('span', 'err', f.name + ' is over ' + size(MAX_UPLOAD) + ': send it with currents send --file')); continue; }
-      if (files.length >= 16) break;
-      files.push(f);
+      if (f.size > MAX_UPLOAD) no.push(f.name + ' is over ' + size(MAX_UPLOAD) + ': send it with currents send --file');
+      else if (!f.size) no.push(f.name + ' is empty');
+      else if (files.length >= MAX_FILES) no.push(f.name + ' is one too many: a letter takes ' + MAX_FILES + ' files');
+      else files.push(f);
     }
-    paint();
+    note.replaceChildren(...no.map(t => el('div', 'err', t)));
+    paint(); toEnd();
   };
   const grow = () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 2 + 'px'; };
   const c = { wrap, ta, btn, rep, note, add, files, grow, busy: false, replyTo: null, aim: null };
@@ -741,12 +746,12 @@ function composer(onSend, placeholder, id) {
       const ids = [];
       for (let i = 0; i < out.length; i++) {
         note.textContent = 'Sending ' + out[i].name + (out.length > 1 ? ' (' + (i + 1) + ' of ' + out.length + ')' : '') + '…';
-        const data = new Uint8Array(await out[i].arrayBuffer());
+        const data = new Uint8Array(await out[i].arrayBuffer().catch(() => { throw new Error(out[i].name + ' cannot be read here (a folder, or changed since)'); }));
         const file = { name: out[i].name, type: out[i].type || 'application/octet-stream', data: b64uBig(data) };
         let r;
         for (let tries = 0; !r; tries++) {
           try { r = await call('/ui/api/files', file); }
-          catch (e) { if (!e.busy || tries > 5) throw e; await new Promise(go => setTimeout(go, 2000 + 3000 * Math.random())); }
+          catch (e) { if (!e.busy || tries > 5) throw new Error(out[i].name + ': ' + e.message); await new Promise(go => setTimeout(go, 2000 + 3000 * Math.random())); }
         }
         ids.push(r.j.file.id);
       }
@@ -929,6 +934,7 @@ function fileNode(f, stem) {
   if (kind === 'image') {
     const img = el('img', 'pic'); img.loading = 'lazy'; img.setAttribute('aria-busy', 'true');
     img.onload = () => { img.removeAttribute('aria-busy'); if (V && V.pinned) toBottom(); };
+    img.onerror = () => img.remove();  // no picture, whatever it says: its card is still there
     img.load = () => fileUrl(f.id).then(u => { img.alt = f.name || 'picture'; img.src = u; }).catch(() => img.remove());
     img.onclick = () => openViewer(f); img.style.cursor = 'zoom-in';
     if (lazy) lazy.observe(img); else img.load();
@@ -979,7 +985,7 @@ function openViewer(f) {
       if (mine !== token) return;
       dl.href = mk(data, 'application/octet-stream'); dl.download = savedName(g.stem || 'file', g.name || 'file');
       const text = () => td.decode(data);
-      if (kind === 'image') { const img = el('img', 'full'); img.alt = g.name || ''; img.src = mk(data, g.type); m.body.replaceChildren(img); }
+      if (kind === 'image') { const img = el('img', 'full'); img.alt = g.name || ''; img.onerror = () => m.body.replaceChildren(el('p', 'info', 'This is not a picture that can be shown here. Download it to open it.')); img.src = mk(data, g.type); m.body.replaceChildren(img); }
       else if (kind === 'markdown') { m.body.replaceChildren(); const t = el('div', 'text'); renderText(t, text()); m.body.append(t); }
       else if (kind === 'table') { m.body.replaceChildren(csvTable(text(), /\.tsv$/i.test(g.name || '') ? '\t' : ',')); }
       else if (kind === 'html') {
@@ -1003,22 +1009,27 @@ function sourceView(text) {
   const pre = el('pre', 'src'), lines = text.replace(/\r\n?/g, '\n').split('\n');
   if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
   for (const ln of lines.slice(0, 20000)) pre.append(el('span', null, ln));
-  return pre;
+  if (lines.length <= 20000) return pre;
+  const all = el('div'); all.append(onlyFirst(20000, lines.length - 20000, 'line'), pre); return all;
 }
+const onlyFirst = (n, rest, what) => el('p', 'info cut', 'The first ' + n + ' ' + what + 's. ' + rest + (rest === 1 ? ' more ' + what + ' is' : ' more ' + what + 's are') + ' in the file: download it to see it all.');
 function csvTable(text, sep) {
   const rows = [], t = el('table', 'grid'), tb = el('tbody');
   let row = [], cell = '', q = false;
-  for (let i = 0; i < text.length && rows.length < 5000; i++) {
+  let i = 0;
+  for (; i < text.length && rows.length < 5000; i++) {
     const c = text[i];
     if (q) { if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (c === '"') q = false; else cell += c; }
-    else if (c === '"') q = true;
+    else if (c === '"' && !cell) q = true;  // inside a cell it is only a sign: 5" wide
     else if (c === sep) { row.push(cell); cell = ''; }
     else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; }
     else cell += c;
   }
   if (cell || row.length) { row.push(cell); rows.push(row); }
   rows.forEach((r, k) => { const tr = el('tr'); for (const c of r) tr.append(el(k ? 'td' : 'th', null, c)); (k ? tb : t).append(tr); });
-  const wrap = el('div', 'text'); t.append(tb); wrap.append(t); return wrap;
+  const wrap = el('div', 'text'), rest = text.slice(i).split('\n').filter(Boolean).length;
+  if (rest) wrap.append(onlyFirst(5000, rest, 'row'));
+  t.append(tb); wrap.append(t); return wrap;
 }
 // Every file in the open thread, newest last.
 function openGallery() {
@@ -1073,6 +1084,7 @@ function sync() {
   if (V.pinned) toBottom();
   else if (anchor && anchor.isConnected) sc.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
 }
+const toEnd = () => { if (V && V.pinned) toBottom(); };
 const toBottom = () => { if (V) V.scroll.scrollTop = V.scroll.scrollHeight; };
 function ingest(arr) {
   let n = 0;
