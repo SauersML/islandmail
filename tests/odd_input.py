@@ -5,6 +5,9 @@ or say something untrue. Host a: moss (and moss.*); host b: fern.
 
   python3 tests/odd_input.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
+import argparse
+import contextlib
+import io
 import json
 import os
 import signal
@@ -55,6 +58,9 @@ def folder_beside(net, bin_):
         check("start works with a CURRENTS_DIR beside the folder one is in", rc == 0 and "done: you are sorrel" in out, "" if rc == 0 else out)
         rc, out = cl("whoami")
         check("and so do the commands after it", rc == 0 and out.startswith("sorrel "), "" if rc == 0 else out)
+        rc, out = cl("current", "new", "party", "@no!name", "@reed")
+        check("current new: a name that no invite can be made for is said to be one", rc == 0 and "@no!name is not on this network, and can't be invited" in out
+              and "invite --name no!name" not in out and "@reed is not on this network yet; send them this invite" in out, out)
     finally:
         try:
             with open(os.path.join(where, "mail", "node", "node.pid")) as f:
@@ -314,6 +320,21 @@ def take_after_as(net):
     net.client("a", "guard", "off")
 
 
+def what_is_so(net, im):
+    rc, out = net.client("a", "current", "add", "lauch", "@fern")
+    check("current add with a name that is no current says that it's open", rc == 0 and "everybody whose node trusts yours can read it" in out, out)
+    was, im.owner_step = im.owner_step, lambda *_, **__: {"guests": [{"name": "fern", "state": "already"}]}
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            im.allow_guests(argparse.Namespace(yes=True))
+    finally:
+        im.owner_step = was
+    rc, said = net.client("a", "name", "x" * 60)
+    check("a name that is too long isn't called one with wrong letters", rc == 1 and "longer than 48" in said and "made of letters" not in said, said)
+    check("allow --guests --yes with nobody to allow", "0 guests" not in out.getvalue() and "nothing to change" in out.getvalue(), out.getvalue())
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -340,6 +361,7 @@ def main():
         rotation_tried_again(net, a.bin)
         log_in_any_code_page(net)
         take_after_as(net)
+        what_is_so(net, im)
     finally:
         net.stop()
     report(work)

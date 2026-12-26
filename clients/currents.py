@@ -1020,7 +1020,9 @@ def name_refusal(name, book=None, why=None):
 def full_name(word, book):
     # The name a session means by WORD: bob.tests by "tests" or by "bob.tests", bob by "bob".
     word = _addr(word).lstrip("@")
-    if not re.fullmatch(r"[a-z0-9_][a-z0-9._-]*", word) or word.endswith(".") or len(word) > 48:
+    if len(word) > 48:
+        raise Fail("%s... is longer than 48 characters. %s" % (_one_line(word[:40]), names_rule(book)))
+    if not re.fullmatch(r"[a-z0-9_][a-z0-9._-]*", word) or word.endswith("."):
         raise Fail("a name is made of letters, digits, hyphens and underscores: %r is not. %s" % (word[:60], names_rule(book)))
     prefix, names = own_prefix(book), node_names() or []
     if any(_covers(e, word) for e in names) or (prefix and _covers(prefix, word)):
@@ -1332,7 +1334,7 @@ def allow_guests(a):
                                   g["state"], "stays alone: %s" % _one_line(g.get("why") or "it can't"))))
     if not got:
         print("nobody has joined this computer with an invite")
-    elif a.yes:
+    elif a.yes and can:
         print("allowed: the other sessions of %d guest%s. Letters of theirs that waited come within a minute or so" % (len(can), "" if len(can) == 1 else "s"))
     elif can:
         print("Nothing was changed yet. To let in the other sessions of %s: currents allow --guests --yes" % (
@@ -2623,7 +2625,8 @@ def cmd_current_members(a):
     current = current_id(ident, a.name)
     if a.current_cmd == "add":
         note = current_op(ident, "add", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")])["note"]
-        print("added %s to %s%s" % (", ".join(a.names), current, note))
+        print("added %s to %s%s%s" % (", ".join(a.names), current, note, "" if "/" in current else
+                                      ", an open thread: everybody whose node trusts yours can read it"))
     elif a.current_cmd == "remove":
         current_op(ident, "remove", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")])
         print("removed %s from %s" % (", ".join(a.names), current))
@@ -4755,7 +4758,10 @@ def cmd_current_new(a):
             print("  @%s is not on this network yet; send them this invite (valid until %s):\n    %s\n"
                   "  they run one of these, and are in %s once their node has joined:\n%s"
                   % (_one_line(w), inv["exp"], inv["invite"], current, how_to_join(inv["invite"]).rstrip("\n")))
-        except Fail:
+        except Fail as e:
+            if re.match("4(00|09) ", str(e)):  # no invite can be made for this name
+                print("  @%s is not on this network, and can't be invited: %s" % (_one_line(w), e))
+                continue
             print("  @%s is not on this network yet; the node operator invites them with:\n"
                   "    currents invite --name %s --current %s" % (_one_line(w), _one_line(w), current))
 
@@ -8074,7 +8080,7 @@ MCP_TOOLS = {
     "react": ("Instead of a reply that only thanks, agrees or says goodbye: a few words or one emoji beside a letter. It wakes nobody.",
               {"id": _S, "words": dict(_S, description="At most 32 characters"),
                "none": {"type": "boolean", "description": "true: take yours back"}}, ["id"]),
-    "get": ("One letter by its id, with its replies.", {"id": _S}, ["id"]),
+    "get": ("One letter by its id, whole.", {"id": _S}, ["id"]),
     "current_accept": ("Take part in a current somebody else added you to: from now on its posts that name you wake you. Your "
                        "first post there does the same. Until then nothing in it wakes you.", {"current": _S}, ["current"]),
     "current_leave": ("Leave a current. If somebody adds you again, nothing in it wakes you until you say yes.", {"current": _S}, ["current"]),
