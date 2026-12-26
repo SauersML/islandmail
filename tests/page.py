@@ -596,8 +596,49 @@ def stays_put(d):
     check("after midnight, Today is Yesterday", got, d.js("[...V.msgs.querySelectorAll('.day')].map(x => x.textContent)"))
 
 
+def begun(d):
+    """A new conversation, and files dropped or pasted."""
+    club, near = d.new("club"), d.new("near")
+    d.letter("heron", near, "over here")
+    d.open()
+    d.until("!!%s" % d.row(near))
+    d.click("document.getElementById('new')")
+    d.type("heron, basil, nobody.here")
+    d.chrome.write("shall we meet?")
+    d.thread(near, "over here")
+    d.click("document.getElementById('new')")
+    got = d.js("[document.querySelector('#main .to').value, document.querySelector('#main textarea').value]")
+    check("a conversation that was begun is there when one comes back", got == ["heron, basil, nobody.here", "shall we meet?"], got)
+    d.js("document.querySelector('#main .to').value = 'heron, basil, nobody.here'; document.querySelector('#main textarea').value = 'shall we meet?'; "
+         "document.querySelector('#main .rname').value = %s; window.alerts = 0; alert = () => alerts++; window.real = call; window.no = 1; "
+         "call = (p, b, l) => p === '/ui/api/messages' && b && no-- > 0 ? Promise.reject(new Error('not now')) : real(p, b, l); 1" % json.dumps(club))
+    send, note = "document.querySelector('#main .compose .btn')", "document.querySelector('#main .note').innerText"
+    d.click(send)
+    d.until("%s.includes('not now')" % note)
+    d.click(send)
+    check("a group whose first letter did not go out gets it the second time", d.until("S.cur === %s && V.msgs.innerText.includes('shall we meet?')" % json.dumps("moss/" + club), 15), d.js(note))
+    check("who is missing stands in the page", d.js("[alerts, %s]" % note) == [0, "Not on this network yet, so without this letter: nobody.here"], d.js("[alerts, %s]" % note))
+    d.thread(near, "over here")
+    d.js("window.bring = (kind, at, more) => { const t = new DataTransfer(); t.items.add(new File(['x'], 'dropped.txt')); for (const [k, v] of more || []) t.setData(k, v); "
+         "const e = kind === 'paste' ? new ClipboardEvent(kind, { clipboardData: t, bubbles: true, cancelable: true }) : new DragEvent(kind, { dataTransfer: t, bubbles: true, cancelable: true }); "
+         "at.dispatchEvent(e); return [e.defaultPrevented, document.querySelectorAll('#main .chip').length]; }; 1")
+    got = d.js("bring('drop', listEl)")
+    check("a file dropped beside the thread does not take the page away", got == [True, 0], got)
+    got = d.js("bring('drop', V.scroll)")
+    check("on the thread it goes to the letter", got == [True, 1], got)
+    got = d.js("bring('paste', V.c.ta, [['text/html', '<b>1</b>'], ['text/plain', '1']])")
+    check("cells copied from a table are pasted as text, not as a picture of them", got == [False, 1], got)
+    got = d.js("bring('paste', V.c.ta)")
+    check("a copied picture is pasted as a file", got == [True, 2], got)
+    d.js("[1, 2].forEach(() => document.querySelector('#main .chip button').click()); 1")
+    d.click("document.getElementById('new')")
+    got = d.js("bring('drop', document.querySelector('#main .blank'))")
+    check("in a new conversation, too", got == [True, 1], got)
+    d.js("document.querySelector('#main .chip button').click(); 1")
+
+
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
-              without_a_mouse, on_a_phone, stays_put]
+              without_a_mouse, on_a_phone, stays_put, begun]
 
 
 def no_mail_yet(chrome, cl, at):

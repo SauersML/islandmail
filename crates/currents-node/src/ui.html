@@ -307,6 +307,9 @@ function gate(title, intro) {
   if ([...DRAFTS.values()].some(d => d.ta.value.trim())) c.append(el('p', null, 'What you wrote is kept if you open the new link in this tab.'));
   g.append(c); document.body.append(g); appEl.inert = true; g.tabIndex = -1; g.focus();
 }
+addEventListener('beforeunload', ev => {  // files that wait here, and a letter on its way, do not outlive the page
+  if (C && [...DRAFTS.values(), ...(fresh ? [fresh.c] : [])].some(c => c.busy || c.files.length)) ev.preventDefault();
+});
 const expired = () => { ssSet('amui.k', null); C = null; idle(); gate('Link expired', 'This link expired. Get a new one on the host with:'); };
 
 /* The network sees only ciphertext (ui.rs), one padded call per TICK whether or not anyone is reading. */
@@ -811,7 +814,11 @@ function composer(onSend, placeholder, id) {
     if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229 && !matchMedia('(hover: none) and (pointer: coarse)').matches) { ev.preventDefault(); go(); }
     if (ev.key === 'Escape') setReply(null);
   });
-  ta.addEventListener('paste', ev => { const fs = [...(ev.clipboardData && ev.clipboardData.files || [])]; if (fs.length) { ev.preventDefault(); add(fs); } });
+  ta.addEventListener('paste', ev => {
+    // Text out of a table or a document brings a picture of itself along: then the text is meant.
+    const b = ev.clipboardData, fs = [...(b && b.files || [])];
+    if (fs.length && !(b.types.includes('text/html') && b.getData('text/plain'))) { ev.preventDefault(); add(fs); }
+  });
   clip.onclick = () => pick.click();
   pick.onchange = () => { add([...pick.files]); pick.value = ''; };
   btn.onclick = go;
@@ -1234,9 +1241,17 @@ async function pollCurrent() {
 }
 
 /* ---------- new conversation ---------- */
+let fresh = null;  // the one that is begun and not sent yet: it is there again when somebody comes back to it
 function dmId(a, b) { a = a.trim().toLowerCase(); b = b.trim().toLowerCase(); return 'dm:' + (a <= b ? a + '+' + b : b + '+' + a); }
 function newConversation() {
+  if (fresh && fresh.form.isConnected) return;
   leaveCurrent(true); showCurrent(null, true);
+  if (!fresh) fresh = freshForm();
+  V = null;
+  mainEl.replaceChildren(header('New conversation', ''), fresh.form, el('div', 'blank'), fresh.c.wrap);
+  (fresh.to.value ? fresh.c.ta : fresh.to).focus();
+}
+function freshForm() {
   const form = el('div', 'newform'), to = el('input', 'to'), name = el('input', 'rname');
   to.setAttribute('aria-label', 'To'); name.setAttribute('aria-label', 'Group name');
   to.placeholder = 'To: a name, or several for a group'; to.setAttribute('list', 'people'); to.autocomplete = 'off'; to.spellcheck = false;
@@ -1244,22 +1259,24 @@ function newConversation() {
   form.append(to, name);
   const names = () => to.value.split(/[\s,]+/).map(x => x.replace(/^@/, '')).filter(Boolean);
   to.addEventListener('input', () => { name.hidden = names().length < 2; });
+  let made = {};  // the group, when it was made and the letter to it did not go out
   const c = composer(async (text, files) => {
     const who = names();
     if (!who.length) throw new Error('say who it is for');
-    let current;
+    let current, missing = [];
     if (who.length === 1) current = dmId(S.me.name, who[0]);
     else {
-      const r = (await call('/ui/api/currents/new', { name: name.value.trim(), members: who })).j;
-      current = r.current;
-      if (r.unknown && r.unknown.length) alert('Not on this network yet: ' + r.unknown.join(', '));
+      const what = { name: name.value.trim(), members: who }, key = JSON.stringify(what);
+      if (made.key !== key) made = { key, ...(await call('/ui/api/currents/new', what)).j };
+      current = made.current; missing = made.unknown || [];
     }
     await call('/ui/api/messages', { current, text, files: files.length ? files : undefined });
-    S.currentsRaw = ''; await pollCurrents(); openCurrent(current);
+    fresh = null; S.currentsRaw = ''; await pollCurrents();
+    if (!form.isConnected) return;  // somebody reads elsewhere by now
+    openCurrent(current);
+    if (missing.length && V && V.c) V.c.note.textContent = 'Not on this network yet, so without this letter: ' + missing.join(', ');
   }, 'Message');
-  V = null;
-  mainEl.replaceChildren(header('New conversation', ''), form, el('div', 'blank'), c.wrap);
-  to.focus();
+  return { form, to, c };
 }
 
 /* ---------- boot ---------- */
@@ -1269,10 +1286,20 @@ if (window.visualViewport) visualViewport.addEventListener('resize', () => {
   appEl.style.height = under ? v.height + 'px' : '';
   if (under) scrollTo(0, 0);
 });
-// Files dropped on the open thread go to its composer.
-mainEl.addEventListener('dragover', ev => { if (V && V.c && [...(ev.dataTransfer.types || [])].includes('Files')) { ev.preventDefault(); mainEl.classList.add('drop'); } });
-mainEl.addEventListener('dragleave', ev => { if (!mainEl.contains(ev.relatedTarget)) mainEl.classList.remove('drop'); });
-mainEl.addEventListener('drop', ev => { mainEl.classList.remove('drop'); if (!V || !V.c || !ev.dataTransfer.files.length) return; ev.preventDefault(); V.c.add([...ev.dataTransfer.files]); });
+// Files dropped on the open thread go to its composer. Anywhere else nothing happens: a browser would leave the page and
+// show the file in its place.
+const field = () => V ? V.c : fresh && fresh.form.isConnected ? fresh.c : null;
+const brings = ev => [...(ev.dataTransfer.types || [])].includes('Files');
+document.addEventListener('dragover', ev => {
+  if (!brings(ev)) return;
+  const here = field() && mainEl.contains(ev.target);
+  ev.preventDefault(); ev.dataTransfer.dropEffect = here ? 'copy' : 'none'; mainEl.classList.toggle('drop', !!here);
+});
+document.addEventListener('dragleave', ev => { if (!mainEl.contains(ev.relatedTarget)) mainEl.classList.remove('drop'); });
+document.addEventListener('drop', ev => {
+  mainEl.classList.remove('drop'); if (!brings(ev)) return;
+  ev.preventDefault(); if (field() && mainEl.contains(ev.target)) field().add([...ev.dataTransfer.files]);
+});
 findEl.addEventListener('input', renderList);
 findEl.addEventListener('keydown', ev => { if (ev.key === 'Escape') { findEl.value = ''; renderList(); } });
 whoEl.addEventListener('change', renderList);
