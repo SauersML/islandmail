@@ -261,7 +261,7 @@ const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) 
 const appEl = $('app'), listEl = $('list'), mainEl = $('main'), findEl = $('find'), whoEl = $('who');
 const S = { me: null, currents: [], currentsRaw: '', rows: new Map(), cur: null, info: null, infoRaw: '', msgs: [], byEnv: new Map(),
   nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, replyTo: null, readAt: '', okAt: 0, fault: '',
-  names: {}, alertsOpen: false };
+  names: {}, alike: new Set(), alertsOpen: false };
 let V = null; // the open conversation's elements
 
 /* ---------- key and requests ---------- */
@@ -501,7 +501,18 @@ const lookup = (o, k) => (o && typeof o === 'object' && typeof o[k] === 'string'
 const listed = (k, a) => Array.isArray(S.names[k]) && S.names[k].some(x => norm(x) === norm(a));
 const dn = a => lookup(S.names.people, a) || lookup(S.names.people, norm(a)) || a;
 const isYou = a => listed('you', a) || (!isNode() && S.me && norm(a) === norm(S.me.name));
-function currentName(r) {
+// A current that the viewer's own agent made stands without the agent's name, unless another thread would read the same.
+const reads = s => oneLine(shown(s)).toLowerCase();
+function ownName(r) {
+  const own = !isNode() && S.me ? norm(S.me.name) + '/' : '', id = r.id || '';
+  return own && id.toLowerCase().startsWith(own) && id.length > own.length && fullName(r) === (r.label || id) ? id.slice(own.length) : null;
+}
+function findAlike() {
+  const seen = new Set(); S.alike = new Set();
+  for (const r of S.currents) { const n = reads(ownName(r) || fullName(r)); (seen.has(n) ? S.alike : seen).add(n); }
+}
+function currentName(r) { const own = ownName(r); return own && !S.alike.has(reads(own)) ? own : fullName(r); }
+function fullName(r) {
   const t = lookup(S.names.threads, r.id) || lookup(S.names.threads, r.label);
   if (t) return t;
   if (r.kind === 'dm' && isNode() && (r.members || []).length === 2) return r.members.map(dn).join(' and ');
@@ -528,10 +539,11 @@ function currentSig(r) {
 }
 function fillRow(b, r) {
   const l = r.last, top = el('div', 'top'), unread = !isNode() && r.unread > 0 && r.id !== S.cur;
-  top.append(el('span', 'n', currentName(r)), el('span', 'w', l ? shortWhen(l.ts) : ''));
+  const name = el('span', 'n', currentName(r)); name.title = shown(fullName(r));
+  top.append(name, el('span', 'w', l ? shortWhen(l.ts) : ''));
   if (unread) top.append(el('span', 'new', r.unread > 99 ? '99+ new' : r.unread + ' new'));
   const ppl = people(r), alert = isAlert(r);
-  const other = r.kind === 'dm' ? (ppl.find(x => !isYou(x)) || r.label || r.id) : currentName(r);
+  const other = r.kind === 'dm' ? (ppl.find(x => !isYou(x)) || r.label || r.id) : fullName(r);
   const kids = [avatar(other), top];
   if (ppl.length && r.kind !== 'dm' && !alert) kids.push(el('div', 'p', nameList(ppl.map(dn), 6)));
   if (l) {
@@ -547,7 +559,7 @@ function fillRow(b, r) {
 }
 function renderList() {
   const q = findEl.value.trim().toLowerCase(), who = norm(whoEl.value);
-  const match = S.currents.filter(r => (!q || currentName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
+  const match = S.currents.filter(r => (!q || fullName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
     && (!who || people(r).some(p => norm(p) === who)));
   // Waiting on you first, then the other conversations; threads only automatic senders write in fold into one line.
   const alerts = match.filter(isAlert), convs = match.filter(r => !isAlert(r));
@@ -607,6 +619,7 @@ async function pollCurrents() {
     if (raw !== S.currentsRaw) {
       S.currentsRaw = raw; S.currents = j.currents || []; S.names = j.names || {};
       const nr = JSON.stringify(S.names); if (nr !== S.namesRaw) { S.namesRaw = nr; if (V) fillHead(); }
+      findAlike(); if (V && currentName(meta()) !== V.name) { fillHead(); aim(); }
       fillWho();
     }
     renderList();
@@ -635,10 +648,15 @@ function idle() {
   const text = S.currents.length ? '' : nothing();
   if (only.textContent !== text) only.textContent = text;
 }
-function header(title, sub, members) {
+function header(title, sub, members, full) {
   const h = el('header', 'head'), back = el('button', 'back', '←'), t = el('div', 'title');
   back.type = 'button'; back.setAttribute('aria-label', 'Back'); back.onclick = closeCurrent;
-  t.append(el('b', null, title)); if (sub) t.append(el('span', null, sub));
+  const b = el('b', null, title); t.append(b);
+  if (full) {
+    b.title = shown(full);  // and whoever copies the short name gets the whole one
+    b.addEventListener('copy', ev => { if (String(getSelection()).trim() === b.textContent) { ev.preventDefault(); ev.clipboardData.setData('text/plain', b.title); } });
+  }
+  if (sub) t.append(el('span', null, sub));
   h.append(back, t);
   if (members && members.length > 1) { const st = el('div', 'stack'); for (const m of members.slice(0, 6)) st.append(avatar(m, 'sm')); h.append(st); }
   if (V && S.cur) {
@@ -650,7 +668,7 @@ function header(title, sub, members) {
 function fillHead() {
   const r = meta(), ppl = people(r);
   const sub = [r.topic, r.kind === 'dm' ? '' : nameList(ppl.map(dn), 8)].filter(Boolean).join(' – ');
-  const h = header(currentName(r), sub, r.kind === 'dm' ? [] : ppl);
+  const h = header(V.name = currentName(r), sub, r.kind === 'dm' ? [] : ppl, fullName(r));
   V.head.replaceWith(h); V.head = h;
 }
 // Files staged for the next message: chosen, dropped or pasted; uploaded when it's sent.

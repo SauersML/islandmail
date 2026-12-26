@@ -218,7 +218,29 @@ def whose_mail(d):
     d.size()
 
 
-ONCE_WRONG = [whose_mail]
+def short_names(d):
+    d.cl("moss", "current", "new", "shed", "@heron")
+    d.cl("heron", "current", "new", "pond", "@moss")
+    d.cl("moss", "current", "accept", "heron/pond")
+    d.cl("moss", "current", "new", "well", "@heron")
+    d.letter("heron", "well", "a thread that has the name of moss's current")
+    d.open()
+    d.until("!!%s && !!%s" % (d.row("well"), d.row("heron/pond")))
+    names = "[...document.querySelectorAll('#list .n')].map(n => [n.textContent, n.title])"
+    got = d.js(names)
+    check("a current of one's own stands without one's name, the whole name in its title", ["shed", "moss/shed"] in got, got)
+    check("somebody else's keeps it", ["heron/pond", "heron/pond"] in got, got)
+    check("and both keep the whole name where two would read the same", ["moss/well", "moss/well"] in got and ["well", "well"] in got, got)
+    d.thread("shed")
+    d.js("navigator.clipboard; window.took = null; getSelection().selectAllChildren(V.head.querySelector('b')); "
+         "V.head.querySelector('b').addEventListener('copy', e => took = e.clipboardData.getData('text/plain')); document.execCommand('copy')")
+    got = d.js("[V.head.querySelector('b').title, took, S.cur, V.c.ta.placeholder]")
+    check("the open thread, too; copied, it is the whole name", got == ["moss/shed", "moss/shed", "moss/shed", "Message shed"], got)
+    d.js("findEl.value = 'moss/sh'; renderList()")
+    check("and the whole name finds it", d.js("[...document.querySelectorAll('#list .n')].map(n => n.textContent)") == ["shed"])
+
+
+ONCE_WRONG = [whose_mail, short_names]
 
 
 def no_mail_yet(chrome, cl, at):
@@ -464,7 +486,7 @@ def main():
         chrome.shot("answer-both")
         sends("one more thing", "both", "private", "fern,heron")
 
-        thread("moss/beds", "the plan of the beds")
+        thread("beds", "the plan of the beds")
         got = field()
         check("a private current is as before", got == ["", "Send"], got)
         sends("roses at the back", "moss/beds", "private", "room:moss/beds")
@@ -506,7 +528,7 @@ def main():
         check("heron has nothing of what was for fern", not any(has("heron", x) for x in ("basil first", "then the beans", "and the peas", "a long answer")))
         refused = chrome.js("window.refused")
         chrome.open(at(cl("moss", "ui")[1]))
-        thread_row = "[...document.querySelectorAll('#list button')].find(b => b.querySelector('.n') && b.innerText.split('\\n')[0] === 'moss/beds')"
+        thread_row = "[...document.querySelectorAll('#list button')].find(b => b.querySelector('.n') && b.innerText.split('\\n')[0] === 'beds')"
         chrome.until("!!" + thread_row)
         chrome.click(thread_row)
         got = chrome.until("document.querySelectorAll('#main .fcard').length === 4")
