@@ -329,7 +329,22 @@ def as_written(d):
         check("a letter of nothing but %s does not hold the page up" % what, got < 1000, "%d ms" % got)
 
 
-ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written]
+def right_to_left(d):
+    d.open()
+    d.js("window.lay = s => { const b = el('div', 'text'); b.style.width = '400px'; renderText(b, s); document.body.append(b); return b; }; "
+         "window.gap = e => { const r = document.createRange(); r.selectNodeContents(e); const a = r.getBoundingClientRect(), b = e.getBoundingClientRect(); return [a.left - b.left, b.right - a.right].map(Math.round); }; 1")
+    peace, garden = "\u05e9\u05dc\u05d5\u05dd", "\u05d2\u05df"
+    got = d.js("(() => { const b = lay(%s); return [gap(b.querySelector('p')), gap(b.querySelector('li')), getComputedStyle(b.querySelector('ul')).direction]; })()"
+               % json.dumps("%s, %s!\n\n- %s" % (peace, garden, garden)))
+    check("Hebrew begins at the right, its lists, too", got[0][1] == 0 and got[0][0] > 100 and got[1][1] == 0 and got[2] == "rtl", got)
+    got = d.js("(() => { const b = lay('hello, garden'); return gap(b.querySelector('p')); })()")
+    check("English still at the left", got[0] == 0, got)
+    check("the field turns with what is typed", d.js("getComputedStyle((V && V.c.ta) || document.body).direction") == "ltr"
+          and d.js("V.c.ta.value = %s; getComputedStyle(V.c.ta).direction" % json.dumps(peace)) == "rtl")
+    d.js("V.c.ta.value = ''; 1")
+
+
+ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left]
 
 
 def no_mail_yet(chrome, cl, at):

@@ -105,20 +105,20 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .who { font-weight: 600; margin-right: 9px; overflow-wrap: anywhere; }
 .at { color: var(--faint); font: 12px var(--sans); }
 .text { overflow-wrap: anywhere; font-size: 17.5px; line-height: 1.58; overflow-y: clip; }  /* piled-up accents stay in their letter */
-.text p { margin: 0 0 7px; white-space: pre-wrap; }
+.text p { margin: 0 0 7px; white-space: pre-wrap; unicode-bidi: plaintext; }
 .text h3, .text h4 { margin: 12px 0 4px; font-size: 19.5px; font-weight: 600; }
 .text h4 { font-size: 17.5px; }
-.text ul, .text ol { margin: 0 0 7px; padding-left: 24px; }
+.text ul, .text ol { margin: 0 0 7px; padding: 0; padding-inline-start: 24px; }
 .text li::marker { color: var(--faint); }
-.text blockquote { margin: 0 0 7px; padding-left: 14px; border-left: 2px solid var(--rule); color: var(--soft); font-style: italic; white-space: pre-wrap; }
-.text code { font: 15px var(--mono); background: var(--code); border-radius: 4px; padding: 1px 5px; }
+.text blockquote { margin: 0 0 7px; padding-inline-start: 14px; border-inline-start: 2px solid var(--rule); color: var(--soft); font-style: italic; white-space: pre-wrap; }
+.text code { direction: ltr; unicode-bidi: isolate; font: 15px var(--mono); background: var(--code); border-radius: 4px; padding: 1px 5px; }
 .text pre { margin: 6px 0 10px; padding: 11px 14px; background: var(--code); border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
 .text .wide { overflow-x: auto; margin: 4px 0 10px; }
 .text table { border-collapse: collapse; font-size: 16px; overflow-wrap: break-word; }
-.text th, .text td { border-bottom: 1px solid var(--line); padding: 4px 14px 4px 0; text-align: left; vertical-align: top; }
+.text th, .text td { border-bottom: 1px solid var(--line); padding: 4px 0; padding-inline-end: 14px; text-align: start; vertical-align: top; }
 .text th { font: 600 12px var(--sans); letter-spacing: .06em; text-transform: uppercase; color: var(--soft); border-bottom-color: var(--rule); }
-.text li.task { list-style: none; margin-left: -20px; }
-.text li.task .box { display: inline-block; width: 14px; height: 14px; border: 1.5px solid var(--soft); border-radius: 3px; margin-right: 8px;
+.text li.task { list-style: none; }
+.text li.task .box { display: inline-block; width: 14px; height: 14px; border: 1.5px solid var(--soft); border-radius: 3px; margin-inline: -20px 6px;
   vertical-align: -2px; position: relative; }
 .text li.task.done .box { background: var(--sea); border-color: var(--sea); }
 .text li.task.done .box::after { content: ""; position: absolute; left: 3.5px; top: 0; width: 4px; height: 8px; border: solid var(--on-sea);
@@ -264,6 +264,8 @@ const PAGE = 200;
 const $ = id => document.getElementById(id);
 // Without the marks that turn the direction of the text after them, and characters nobody sees.
 const shown = s => String(s).replace(/[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]|\udb40[\udc00-\udc7f]/g, '');
+// Text of either direction: what is written from right to left begins at the right, and moves nothing around it.
+const block = tag => { const e = el(tag); e.dir = 'auto'; return e; };
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = shown(txt); return e; };
 const appEl = $('app'), listEl = $('list'), mainEl = $('main'), findEl = $('find'), whoEl = $('who');
 const S = { me: null, currents: [], currentsRaw: '', rows: new Map(), cur: null, info: null, infoRaw: '', msgs: [], byEnv: new Map(),
@@ -463,7 +465,7 @@ function renderText(box, text) {
   const lines = shown(text).replace(/\r\n?/g, '\n').split('\n');
   let para = [], list = null, steps = [];
   const row = s => { s = s.trim(); return s.length > 1 && s[0] === '|' && s.endsWith('|'); };
-  const flush = () => { if (para.length) { const p = el('p'); inline(p, para.join('\n')); box.append(p); para = []; } list = null; };
+  const flush = () => { if (para.length) { const p = block('p'); inline(p, para.join('\n')); box.append(p); para = []; } list = null; };
   for (let k = 0; k < lines.length; k++) {
     const ln = lines[k], fence = ln.match(/^\s*```/);
     if (fence) {
@@ -479,20 +481,20 @@ function renderText(box, text) {
       flush();
       const cells = r => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
       const t = el('table'), hr = el('tr');
-      for (const c of cells(ln)) { const th = el('th'); inline(th, c); hr.append(th); }
+      for (const c of cells(ln)) { const th = block('th'); inline(th, c); hr.append(th); }
       const thead = el('thead'); thead.append(hr); const tb = el('tbody'); t.append(thead, tb);
       k++;
       while (k + 1 < lines.length && row(lines[k + 1])) {
-        k++; const tr = el('tr'); for (const c of cells(lines[k])) { const td = el('td'); inline(td, c); tr.append(td); } tb.append(tr);
+        k++; const tr = el('tr'); for (const c of cells(lines[k])) { const td = block('td'); inline(td, c); tr.append(td); } tb.append(tr);
       }
       const wide = el('div', 'wide'); wide.append(t); box.append(wide); continue;
     }
-    if ((m = ln.match(/^(#{1,6})\s+(.*)$/))) { flush(); const h = el(m[1].length < 3 ? 'h3' : 'h4'); inline(h, m[2]); box.append(h); continue; }
-    if ((m = ln.match(/^>\s?(.*)$/))) { flush(); const q = el('blockquote'); inline(q, m[1]); box.append(q); continue; }
+    if ((m = ln.match(/^(#{1,6})\s+(.*)$/))) { flush(); const h = block(m[1].length < 3 ? 'h3' : 'h4'); inline(h, m[2]); box.append(h); continue; }
+    if ((m = ln.match(/^>\s?(.*)$/))) { flush(); const q = block('blockquote'); inline(q, m[1]); box.append(q); continue; }
     if ((m = ln.match(/^\s*([-*+]|\d{1,3}[.)])\s+(.*)$/))) {
       const kind = /\d/.test(m[1]) ? 'ol' : 'ul';
       if (para.length) flush();
-      if (!list || list.tagName.toLowerCase() !== kind) { list = el(kind); box.append(list); }
+      if (!list || list.tagName.toLowerCase() !== kind) { list = block(kind); box.append(list); }
       const task = m[2].match(/^\[([ xX])\]\s+(.*)$/), li = el('li');
       if (kind === 'ol') li.value = parseInt(m[1], 10);  // its own number, also after a gap or some code
       const deep = ln.replace(/\t/g, '    ').search(/\S/);
@@ -565,7 +567,7 @@ function fillRow(b, r) {
   if (l) {
     const s = el('div', 's');
     if (l.kind === 'event') s.append(shown(dn(l.from) + ' ' + plain(l.snippet)));
-    else s.append(el('b', null, dn(l.from) + ': '), shown(plain(l.snippet)));
+    else s.append(el('b', null, dn(l.from) + ': '), el('bdi', null, plain(l.snippet)));
     kids.push(s);
   } else if (r.topic) kids.push(el('div', 's', oneLine(r.topic)));
   const w = alert ? [] : waitingOn(r);
@@ -711,13 +713,13 @@ function composer(onSend, placeholder, id) {
     svg.append(path); clip.append(svg);
   }
   clip.type = 'button'; clip.title = 'Attach files (or drop or paste them here)'; clip.setAttribute('aria-label', 'Attach files');
-  ta.rows = 1; ta.placeholder = placeholder; ta.setAttribute('aria-label', 'Message'); btn.type = 'button'; rep.hidden = true;
+  ta.rows = 1; ta.dir = 'auto'; ta.placeholder = placeholder; ta.setAttribute('aria-label', 'Message'); btn.type = 'button'; rep.hidden = true;
   row.append(clip, ta, btn); wrap.append(rep, staged, row, note, pick);
   const files = [];
   const paint = () => staged.replaceChildren(...files.map((f, i) => {
     const chip = el('span', 'chip'), x = el('button', null, '×'); x.type = 'button'; x.setAttribute('aria-label', 'Remove ' + f.name);
     x.disabled = c.busy; x.onclick = () => { files.splice(i, 1); paint(); };
-    chip.append(el('span', null, f.name + ', ' + size(f.size)), x); return chip;
+    const said = el('span'); said.append(el('bdi', null, f.name), ', ' + size(f.size)); chip.append(said, x); return chip;
   }));
   const add = list => {
     for (const f of list) {
@@ -874,7 +876,7 @@ function msgNode(m, newDay, first) {
     top.append(r);
   }
   if (m.quote) {
-    const q = el('div', 'quote', dn(m.quote.from || '') + ': ' + plain(m.quote.text));
+    const q = el('div', 'quote', dn(m.quote.from || '') + ': '); q.append(el('bdi', null, plain(m.quote.text)));
     q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id); row.append(q);
   }
   if (m.text) { const x = el('div', 'text'); renderText(x, m.text); row.append(x); }
