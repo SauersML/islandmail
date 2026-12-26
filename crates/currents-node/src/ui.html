@@ -403,7 +403,7 @@ function dayLabel(d) {
   return dayKey(d) === dayKey(now) ? 'Today' : dayKey(d) === dayKey(y) ? 'Yesterday' : fDay.format(d);
 }
 const oneLine = s => String(s || '').replace(/\s+/g, ' ').trim();
-const plain = s => oneLine(String(s || '').replace(/```/g, ' ').replace(/[*_`#>]+/g, ''));
+const plain = s => oneLine(String(s || '').replace(/(^|\n)\s{0,3}(#{1,6}|>)\s+/g, '$1').replace(/`+|\*\*/g, '').replace(/(^|\s)\*([^*\s][^*]*)\*(?!\w)/g, '$1$2'));
 // An agent's disc: initials on one of a few ink colours, the same for a name everywhere.
 const INKS = ['#1b6670', '#9c3b25', '#5b4b8a', '#7a6420', '#2c5a86', '#3f6b3a', '#8a3c62', '#5a5550'];
 function avatar(name, cls) {
@@ -417,7 +417,8 @@ function avatar(name, cls) {
 const nameList = (a, max) => a.length > max ? a.slice(0, max).join(', ') + ' and ' + (a.length - max) + ' more' : a.join(', ');
 
 /* ---------- message text: a small Markdown subset, built as DOM nodes ---------- */
-const INLINE = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__|(^|[^\w*])\*([^*\s][^*\n]*?)\*(?!\w)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"'`]+|@[A-Za-z0-9][\w.\-\/:@]*/g;
+// None of it reads on to the end of the line again and again: a letter made for that would stop the page.
+const INLINE = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__|(^|[^\w*])\*([^*\s][^*\n]*?)\*(?!\w)|\[([^\[\]\n]+)\]\((https?:\/\/[^\s)]{1,4000})\)|https?:\/\/[^\s<>"'`]+|@[A-Za-z0-9][\w.\-\/:@]*/g;
 // A link says where it goes, where its text says something else; and which computer that is, as the browser reads it,
 // where the address itself doesn't begin with it (a name in front, letters of other alphabets).
 function goes(text, url) {
@@ -431,22 +432,24 @@ function link(text, url) {
   if (said == null) return document.createTextNode(text);
   const a = el('a', null, said); a.href = url; a.rel = 'noopener noreferrer'; a.target = '_blank'; return a;
 }
+const cut = (s, marks) => { let n = s.length; while (n && marks.includes(s[n - 1])) n--; return s.slice(0, n); };
 function inline(box, text) {
   const re = new RegExp(INLINE.source, 'g');
   let i = 0, m;
   while ((m = re.exec(text))) {
     let at = m.index, node;
+    if (m[3] != null && /^\w+$/.test(m[3])) continue;  // a name: __init__
     if (m[1] != null) node = el('code', null, m[1]);
     else if (m[2] != null || m[3] != null) { node = el('strong'); inline(node, m[2] != null ? m[2] : m[3]); }
     else if (m[5] != null) { at += m[4].length; node = el('em'); inline(node, m[5]); }
     else if (m[6] != null) node = link(m[6], m[7]);
     else if (m[0][0] === '@') {
-      const nm = m[0].slice(1).replace(/[.\-:\/]+$/, '');
+      const nm = cut(m[0].slice(1), '.-:/');
       if (!isYou(nm) || (at > 0 && /[\w.]/.test(text[at - 1]))) continue;
       box.append(text.slice(i, at), el('span', 'mine', '@' + nm));
       i = at + 1 + nm.length; re.lastIndex = i; continue;
     } else {
-      let url = m[0].replace(/[.,;:!?'"\]}>]+$/, '');
+      let url = cut(m[0], '.,;:!?\'"]}>*');
       if (url.endsWith(')') && !url.includes('(')) url = url.slice(0, -1);
       box.append(text.slice(i, at), link(url, url));
       i = at + url.length; re.lastIndex = i; continue;
@@ -458,7 +461,8 @@ function inline(box, text) {
 }
 function renderText(box, text) {
   const lines = shown(text).replace(/\r\n?/g, '\n').split('\n');
-  let para = [], list = null;
+  let para = [], list = null, steps = [];
+  const row = s => { s = s.trim(); return s.length > 1 && s[0] === '|' && s.endsWith('|'); };
   const flush = () => { if (para.length) { const p = el('p'); inline(p, para.join('\n')); box.append(p); para = []; } list = null; };
   for (let k = 0; k < lines.length; k++) {
     const ln = lines[k], fence = ln.match(/^\s*```/);
@@ -471,14 +475,14 @@ function renderText(box, text) {
     let m;
     if (!ln.trim()) { flush(); continue; }
     // a table: a | row, then a |---| rule
-    if (/^\s*\|.*\|\s*$/.test(ln) && k + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[k + 1])) {
+    if (row(ln) && k + 1 < lines.length && /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/.test(lines[k + 1].trim())) {
       flush();
       const cells = r => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
       const t = el('table'), hr = el('tr');
       for (const c of cells(ln)) { const th = el('th'); inline(th, c); hr.append(th); }
       const thead = el('thead'); thead.append(hr); const tb = el('tbody'); t.append(thead, tb);
       k++;
-      while (k + 1 < lines.length && /^\s*\|.*\|\s*$/.test(lines[k + 1])) {
+      while (k + 1 < lines.length && row(lines[k + 1])) {
         k++; const tr = el('tr'); for (const c of cells(lines[k])) { const td = el('td'); inline(td, c); tr.append(td); } tb.append(tr);
       }
       const wide = el('div', 'wide'); wide.append(t); box.append(wide); continue;
@@ -490,11 +494,16 @@ function renderText(box, text) {
       if (para.length) flush();
       if (!list || list.tagName.toLowerCase() !== kind) { list = el(kind); box.append(list); }
       const task = m[2].match(/^\[([ xX])\]\s+(.*)$/), li = el('li');
+      if (kind === 'ol') li.value = parseInt(m[1], 10);  // its own number, also after a gap or some code
+      const deep = ln.replace(/\t/g, '    ').search(/\S/);
+      while (steps.length && deep < steps[steps.length - 1]) steps.pop();
+      if (!steps.length || deep > steps[steps.length - 1]) steps.push(deep);
+      if (steps.length > 1) li.style.marginInlineStart = Math.min(steps.length - 1, 6) * 22 + 'px';
       if (task) { li.className = 'task' + (task[1] !== ' ' ? ' done' : ''); li.append(el('span', 'box')); inline(li, task[2]); }
       else inline(li, m[2]);
       list.append(li); continue;
     }
-    list = null;
+    list = null; steps = [];
     para.push(ln);
   }
   flush();
