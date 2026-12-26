@@ -162,6 +162,16 @@ def letters_without_an_answer(net, im):
         check("a node that hangs is waited for once", rc == 1 and "did not answer" in out and time.time() - began < 90, "%d s: %s" % (time.time() - began, out))
 
 
+def output_that_nobody_reads(net):
+    for args in (("who",), ("read", "--latest", "50"), ("--help",)):
+        p = subprocess.Popen([sys.executable, net.currents, *args], env=net.env("a"), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p.stdout.close()  # as `| true` does
+        said = p.stderr.read().decode()
+        p.stderr.close()
+        rc = p.wait(60)
+        check("%s into something that has read enough" % args[0], rc == 0 and not said, "%s %s" % (rc, said))
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -178,6 +188,7 @@ def main():
         tools_take_what_programs_send(net)
         names_with_an_at(net)
         letters_without_an_answer(net, im)
+        output_that_nobody_reads(net)
     finally:
         net.stop()
     report(work)

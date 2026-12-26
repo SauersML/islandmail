@@ -10786,6 +10786,8 @@ def main():
         own_node()
         mail_command(a)
     except (Fail, OSError, ValueError) as e:
+        if isinstance(e, OSError) and reader_gone():
+            sys.exit(0)
         if a.cmd in ("join", "start"):  # before the error: join.sh shows the last line
             sys.stderr.write("currents: that did not work; what does here and what doesn't, with what helps: currents check\n")
         sys.stderr.write("currents: %s\n" % e)
@@ -10794,5 +10796,22 @@ def main():
         sys.exit(130)
 
 
+def reader_gone():
+    # Whether whatever reads our output has closed it, as `| head` does: then there is nobody to tell anything.
+    try:
+        sys.stdout.flush()
+    except OSError as e:
+        if isinstance(e, BrokenPipeError) or os.name == "nt" and e.errno == errno.EINVAL:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            return True
+        raise
+    except (AttributeError, ValueError):  # there is no output, or it is closed
+        pass
+    return False
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        reader_gone()
