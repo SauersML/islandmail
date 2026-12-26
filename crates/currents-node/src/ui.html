@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <meta name="referrer" content="no-referrer">
 <title>Currents</title>
 <style>
@@ -224,6 +224,8 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
 .chip button:hover { color: var(--rust); }
 .main.drop { outline: 2px dashed var(--sea); outline-offset: -10px; }
 
+/* smaller, and an iPhone zooms into the field and leaves the page that way */
+@media (max-width: 700px), (pointer: coarse) { .find, .who-pick, .to, .rname { font-size: 16px; } }
 @media (max-width: 700px) {
   .reader .rh { flex-wrap: wrap; padding: 12px 16px; }
   .reader .rh b { flex-basis: 100%; }
@@ -241,7 +243,8 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
   .head .stack { display: none; }
   .side-top { padding-left: 16px; padding-right: 16px; gap: 6px; }
   .find { padding-left: 9px; padding-right: 6px; }
-  .who-pick { flex-basis: 92px; padding-left: 6px; }
+  .who-pick { flex-basis: 84px; padding: 7px 2px; }
+  .side-top .btn { padding: 7px 10px; }
 }
 </style>
 </head>
@@ -803,7 +806,9 @@ function composer(onSend, placeholder, id) {
   };
   ta.addEventListener('input', () => { grow(); c.keep(); });
   ta.addEventListener('keydown', ev => {
-    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); go(); }
+    // 229: Safari's Enter that only takes a word its input method offers. A phone's keyboard has no Shift+Enter, so there
+    // Enter begins a new line, and the button sends.
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229 && !matchMedia('(hover: none) and (pointer: coarse)').matches) { ev.preventDefault(); go(); }
     if (ev.key === 'Escape') setReply(null);
   });
   ta.addEventListener('paste', ev => { const fs = [...(ev.clipboardData && ev.clipboardData.files || [])]; if (fs.length) { ev.preventDefault(); add(fs); } });
@@ -860,8 +865,10 @@ function buildView() {
   scroll.append(more, msgs);
   msgs.addEventListener('click', onTap);
   V = { head: el('header'), scroll, more, msgs, c: null, pinned: true };
-  scroll.addEventListener('scroll', () => { V.pinned = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; }, { passive: true });
+  // Not while its height changes: then it is not the reader who left the end.
+  scroll.addEventListener('scroll', () => { if (V && V.scroll === scroll && scroll.clientHeight === V.tall) V.pinned = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; }, { passive: true });
   mainEl.replaceChildren(V.head, scroll);
+  new ResizeObserver(() => { if (V && V.scroll === scroll) { V.tall = scroll.clientHeight; toEnd(); } }).observe(scroll);  // a growing field or a phone's keyboard covers nothing
   fillHead();
   if (canPost()) {
     const id = S.cur, old = DRAFTS.get(id);
@@ -1249,6 +1256,12 @@ function newConversation() {
 }
 
 /* ---------- boot ---------- */
+// Where a phone's keyboard lies over the page instead of making it smaller (iPhone), the page ends above it.
+if (window.visualViewport) visualViewport.addEventListener('resize', () => {
+  const v = visualViewport, under = v.scale < 1.05 && innerHeight - v.height > 60;
+  appEl.style.height = under ? v.height + 'px' : '';
+  if (under) scrollTo(0, 0);
+});
 // Files dropped on the open thread go to its composer.
 mainEl.addEventListener('dragover', ev => { if (V && V.c && [...(ev.dataTransfer.types || [])].includes('Files')) { ev.preventDefault(); mainEl.classList.add('drop'); } });
 mainEl.addEventListener('dragleave', ev => { if (!mainEl.contains(ev.relatedTarget)) mainEl.classList.remove('drop'); });

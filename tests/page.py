@@ -215,6 +215,9 @@ class Desk:
         for kind in ("keyDown", "keyUp"):
             self.chrome.call("Input.dispatchKeyEvent", self.chrome.session, type=kind, key=key, code=key, windowsVirtualKeyCode=code, **more)
 
+    def type(self, text):
+        self.chrome.call("Input.insertText", self.chrome.session, text=text)
+
     def size(self, w=1200, h=900, touch=False):
         self.chrome.call("Emulation.setDeviceMetricsOverride", self.chrome.session, width=w, height=h, deviceScaleFactor=1, mobile=touch)
         self.chrome.call("Emulation.setTouchEmulationEnabled", self.chrome.session, enabled=touch, maxTouchPoints=1)
@@ -308,6 +311,7 @@ def fits(d):
         tall = d.js("V.msgs.querySelector('th').getBoundingClientRect().height")
         check("  and the table's words stay whole", tall < 40, tall)
     d.js("closeCurrent()")
+    time.sleep(0.2)
     got = d.js("(() => { const c = document.createElement('canvas').getContext('2d'); c.font = getComputedStyle(findEl).font; const s = getComputedStyle(findEl); "
                "return findEl.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight) - c.measureText(findEl.placeholder).width; })()")
     check("the search field says all that it is for", got >= 0, got)
@@ -378,11 +382,11 @@ def odd_files(d):
     check("a file of just 16 MB goes out", got, d.js("V.c.note.innerText"))
 
 
-def picture(n):
-    """A picture of one grey dot, another one for each N."""
+def picture(n, w=1, h=1):
+    """A grey picture, another one for each N."""
     part = lambda t, x: struct.pack(">I", len(x)) + t + x + struct.pack(">I", zlib.crc32(t + x))  # noqa: E731
-    return (b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0)) + part(b"tEXt", b"n\0%d" % n)
-            + part(b"IDAT", zlib.compress(b"\0" + bytes([n % 256]))) + part(b"IEND", b""))
+    return (b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0)) + part(b"tEXt", b"n\0%d" % n)
+            + part(b"IDAT", zlib.compress((b"\0" + bytes([n % 256]) * w) * h)) + part(b"IEND", b""))
 
 
 def nobody_waits(d):
@@ -523,8 +527,38 @@ def without_a_mouse(d):
     check("everything that can be pressed or filled in has a name", not bare, bare)
 
 
+def on_a_phone(d):
+    phone = d.new("phone")
+    d.letter("heron", phone, "\n\n".join("line %d" % i for i in range(60)) + "\n\nthe last line")
+    d.open()
+    d.size(390, 700, True)
+    d.js("V && closeCurrent(); 1")
+    d.thread(phone, "the last line")
+    d.chrome.write("one")
+    d.key("Enter", 13, text="\r")
+    d.type("two")
+    time.sleep(3)
+    check("Enter on a phone's keyboard begins a new line", d.js("V.c.ta.value") == "one\ntwo", d.js("[V.c.ta.value, V.c.note.innerText]"))
+    below = "V.scroll.scrollHeight - V.scroll.clientHeight - V.scroll.scrollTop"
+    d.type("\n3\n4\n5\n6")
+    time.sleep(0.3)
+    check("the last letter stays in sight while the field grows", d.js(below) < 2, d.js(below))
+    d.size(390, 420, True)
+    check("and when the keyboard takes its room", d.js(below) < 2, d.js(below))
+    # An iPhone's keyboard lies over the page; only visualViewport tells.
+    d.size(390, 700, True)
+    d.js("Object.defineProperty(visualViewport, 'height', { value: 380, configurable: true }); visualViewport.dispatchEvent(new Event('resize')); 1")
+    time.sleep(0.3)
+    got = d.js("[V.c.wrap.getBoundingClientRect().bottom, %s]" % below)
+    check("the field stands above a keyboard that lies over the page", got[0] <= 380 and got[1] < 2, got)
+    d.js("delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize')); V.c.ta.value = ''; V.c.keep && V.c.keep(); closeCurrent(); 1")
+    got = d.js("[...document.querySelectorAll('.side input, .side select')].map(e => parseFloat(getComputedStyle(e).fontSize))")
+    check("no field is so small that an iPhone zooms in on it", min(got) >= 16, got)
+    d.size()
+
+
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
-              without_a_mouse]
+              without_a_mouse, on_a_phone]
 
 
 def no_mail_yet(chrome, cl, at):
