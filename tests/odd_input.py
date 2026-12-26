@@ -7,11 +7,13 @@ or say something untrue. Host a: moss (and moss.*); host b: fern.
 """
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
 import time
 
-from two_nodes import Network, check, client_module, report, suite_args, wait_for
+from two_nodes import Network, check, client_env, client_module, free_port, report, run_client, suite_args, wait_for
 
 
 def restart_under_a_watch(net):
@@ -39,6 +41,27 @@ def restart_under_a_watch(net):
         check("%s goes on over a restart of the node" % what, ok, "" if ok else "%s %s" % (rc, said[-500:]))
 
 
+def folder_beside(net, bin_):
+    """CURRENTS_DIR as it is typed: from the folder one is in."""
+    where = os.path.join(net.work, "beside")
+    os.makedirs(where)
+    api, udp = free_port(), free_port(socket.SOCK_DGRAM)
+
+    def cl(*args):
+        return run_client(net.currents, client_env("mail", api), *args, cwd=where, timeout=120)
+    try:
+        rc, out = cl("start", "sorrel", "--no-notify", "--no-relay", "--bin", bin_, "--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp)
+        check("start works with a CURRENTS_DIR beside the folder one is in", rc == 0 and "done: you are sorrel" in out, "" if rc == 0 else out)
+        rc, out = cl("whoami")
+        check("and so do the commands after it", rc == 0 and out.startswith("sorrel "), "" if rc == 0 else out)
+    finally:
+        try:
+            with open(os.path.join(where, "mail", "node", "node.pid")) as f:
+                os.kill(int(f.read()), signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -51,6 +74,7 @@ def main():
         wait_for(lambda: net.client("b", "send", "--to", "moss", "the first")[0] == 0, timeout=60, every=1)
         wait_for(lambda: "> the first" in net.client("a", "read", "--to-me")[1], timeout=60, every=1)
         restart_under_a_watch(net)
+        folder_beside(net, a.bin)
     finally:
         net.stop()
     report(work)
