@@ -472,7 +472,59 @@ def ways_back(d):
     d.chrome.said.clear()  # the refusal of the old link
 
 
-ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back]
+def without_a_mouse(d):
+    """All of it by keyboard, and for whoever hears the page instead of seeing it."""
+    keys, other = d.new("keys"), d.new("other")
+    d.letter("heron", keys, "press me", d.file("a.txt", "file a"), d.file("b.txt", "file b"))
+    d.letter("heron", other, "another one")
+    d.open()
+    d.thread(keys, "press me")
+    d.js("document.querySelector('.back').focus(); document.activeElement.blur(); V.head.tabIndex = -1; V.head.focus(); 1")
+    seen = []
+    for _ in range(8):
+        d.key("Tab", 9)
+        seen.append(d.js("[document.activeElement.className, getComputedStyle(document.activeElement).opacity, document.activeElement.getAttribute('aria-label') || document.activeElement.innerText]"))
+        if seen[-1][0] == "rep":
+            break
+    check("Reply is reached with the Tab key, shows then, and says to what", seen[-1][:2] == ["rep", "1"] and seen[-1][2] == "Reply to heron: press me", seen)
+    d.key("Enter", 13, text="\r")
+    check("  Enter there goes to the field, which says to whom one answers", d.until("document.activeElement === V.c.ta", 3)
+          and "Replying to heron: press me" in (d.js("(document.getElementById(V.c.ta.getAttribute('aria-describedby')) || {}).innerText") or ""))
+    d.js("document.querySelector('#main .fcard').focus(); 1")
+    d.key("Enter", 13, text="\r")
+    d.until("!!document.querySelector('.reader .src')")
+    got = d.js("(() => { const r = document.querySelector('.reader .sheet'); return [r.getAttribute('role'), r.getAttribute('aria-label'), r.contains(document.activeElement)]; })()")
+    check("an open file is a window of its own, with its name, and has the focus", got == ["dialog", "a.txt", True], got)
+    held = []
+    for _ in range(9):
+        d.key("Tab", 9)
+        held.append(d.js("document.activeElement === document.body || !!document.activeElement.closest('.reader')"))
+    check("  the Tab key stays in it", all(held), held)
+    d.key("ArrowRight", 39, modifiers=1)
+    check("  Alt and an arrow are the browser's, not the next file's", d.js("document.querySelector('.reader .rh b').textContent") == "a.txt")
+    d.key("Escape", 27)
+    check("  and Escape leads back to where one was", d.until("!document.querySelector('.reader') && document.activeElement.classList.contains('fcard')", 3),
+          d.js("document.activeElement.className"))
+    d.click("document.querySelector('#main .filesbtn')")
+    d.click("document.querySelectorAll('.reader .tile')[1]")
+    d.until("!!document.querySelector('.reader .src')")
+    d.js("window.asked = document.querySelector('.reader .nav a'); queue('/ui/api/ping'); 1")
+    got = d.js("(() => { const p = document.querySelector('.reader .nav a'); const s = [...document.querySelectorAll('.reader .nav button')].find(b => b.textContent.includes('prev')); s.click(); "
+               "const h = p.getAttribute('href'); return p.hidden || (h || '').startsWith('blob:'); })()")
+    check("Download is there only when there is something to load down", got)
+    d.key("Escape", 27)
+    row = d.row(other)
+    d.js("%s.focus(); 1" % row)
+    d.letter("heron", other, "it moves up")
+    d.until("%s.innerText.includes('it moves up')" % row)
+    check("a thread that moves up in the list keeps the focus", d.js("document.activeElement === %s" % row))
+    check("the list says which thread is open", d.js("%s.getAttribute('aria-current')" % d.row(keys)) == "true")
+    bare = d.js("[...document.querySelectorAll('button, input:not([type=file]), select, textarea, nav')].filter(e => !e.closest('[hidden]') && !(e.getAttribute('aria-label') || e.innerText.trim())).map(e => e.outerHTML.slice(0, 90))")
+    check("everything that can be pressed or filled in has a name", not bare, bare)
+
+
+ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
+              without_a_mouse]
 
 
 def no_mail_yet(chrome, cl, at):

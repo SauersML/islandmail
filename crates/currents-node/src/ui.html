@@ -93,7 +93,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .scroll { flex: 1; min-height: 0; overflow: hidden auto; overflow-anchor: none; padding: 6px 0 28px; }
 .earlier { display: block; margin: 12px auto; color: var(--sea); font: 13px var(--sans); padding: 4px 12px; }
 
-.msg { display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 14px; padding: 1px 32px; max-width: 860px; }
+.msg { position: relative; display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 14px; padding: 1px 32px; max-width: 860px; }
 .msg > * { grid-column: 2; }
 .msg > .av { grid-column: 1; grid-row: 1 / span 3; margin-top: 3px; }
 .msg > .day { grid-row: 1; }
@@ -133,11 +133,13 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .msg.reply > * { border-left: 2px solid var(--sea-wash); padding-left: 12px; }
 .msg.reply > .av, .msg.reply > .day { border-left: 0; padding-left: 0; }
 .quote { color: var(--soft); font: italic 13.5px/1.5 var(--serif); margin: 2px 0 3px; cursor: pointer; }
+button.quote { display: block; justify-self: start; max-width: 100%; text-align: start; }
 .quote:hover { color: var(--ink); }
-.rep { visibility: hidden; color: var(--sea); font: 12.5px var(--sans); margin-left: 10px; }
+.rep { opacity: 0; pointer-events: none; color: var(--sea); font: 12.5px var(--sans); margin-left: 10px; }
+.msg > .rep { position: absolute; top: 3px; right: 26px; margin: 0; padding: 2px 6px; background: var(--sheet); border-radius: 4px; }
 .reacts { display: flex; flex-wrap: wrap; gap: 4px 8px; margin: 4px 0 2px; }
 .reacts span { border: 1px solid var(--line); border-radius: 12px; padding: 1px 10px; background: var(--paper); color: var(--soft); font: 13px/1.5 var(--sans); overflow-wrap: anywhere; }
-.msg:hover .rep, .msg.tap .rep { visibility: visible; }
+.msg:hover .rep, .msg.tap .rep, .rep:focus-visible { opacity: 1; pointer-events: auto; }
 .files { display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0 4px; }
 .files > div { min-width: 0; max-width: 100%; }
 .fcard { display: inline-flex; gap: 10px; align-items: center; padding: 9px 13px; min-width: 200px; max-width: 100%;
@@ -179,7 +181,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 /* the viewer: one file at a time, the thread's others a step away */
 .reader .sheet.wide { width: min(1100px, 100%); }
 .reader .rh .nav { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
-.reader .sheet { min-width: 0; }
+.reader .sheet { min-width: 0; outline: none; }
 .reader .body { overflow: auto; }
 .reader .rh .meta { font: 12px var(--sans); color: var(--faint); white-space: nowrap; }
 .reader .body { padding: 18px 26px 26px; }
@@ -252,7 +254,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
       <select class="who-pick" id="who" aria-label="Only threads with this agent"><option value="">Everyone</option></select>
       <button class="btn" id="new" type="button" hidden>New</button>
     </div>
-    <nav class="list" id="list"></nav>
+    <nav class="list" id="list" aria-label="Threads"></nav>
     <div class="foot" id="foot"></div>
   </aside>
   <main class="main" id="main"></main>
@@ -605,6 +607,7 @@ function fillRow(b, r) {
   const mine = r.id !== S.cur && unsent(r.id);
   if (mine) kids.push(el('div', 'wait draft', 'Not sent yet: ' + mine.slice(0, 80)));
   b.className = 'conv' + (r.id === S.cur ? ' sel' : '') + (alert ? ' alert' : '');
+  if (r.id === S.cur) b.setAttribute('aria-current', 'true'); else b.removeAttribute('aria-current');
   b.replaceChildren(...kids);
 }
 function renderList() {
@@ -616,10 +619,11 @@ function renderList() {
   const mine = convs.filter(r => waitingOn(r).some(isYou)), rest = convs.filter(r => !mine.includes(r));
   const shown = (S.alertsOpen ? alerts : []).concat(mine, rest);
   secMine.hidden = !mine.length; secRest.hidden = !mine.length || !rest.length;
-  const live = new Set();
+  const live = new Set(), focus = document.activeElement;
   listEl.querySelectorAll('.empty').forEach(n => n.remove());
   let at = listEl.firstChild;
   alertsEl.hidden = !alerts.length;
+  alertsEl.setAttribute('aria-expanded', String(S.alertsOpen));
   alertsEl.textContent = (S.alertsOpen ? '\u25BE ' : '\u25B8 ') + alerts.length + (alerts.length === 1 ? ' alert' : ' alerts');
   if (alertsEl !== at) listEl.insertBefore(alertsEl, at); else at = at.nextSibling;
   for (const r of shown) {
@@ -637,6 +641,7 @@ function renderList() {
   }
   for (const [id, row] of S.rows) if (!live.has(id)) { row.b.remove(); if (!S.currents.some(r => r.id === id)) S.rows.delete(id); }
   for (const sec of [secMine, secRest]) if (sec.hidden && sec.isConnected) sec.remove();
+  if (focus !== document.activeElement && focus.isConnected) focus.focus({ preventScroll: true });  // a row that moved keeps it
   if (!match.length) listEl.append(el('div', 'empty', S.currents.length ? 'No thread matches.' : nothing()));
 }
 const secMine = el('div', 'sec', 'Waiting on you'), secRest = el('div', 'sec', 'Conversations');
@@ -718,12 +723,14 @@ function fillHead() {
   const r = meta(), ppl = people(r);
   const sub = [r.topic, r.kind === 'dm' ? '' : nameList(ppl.map(dn), 8)].filter(Boolean).join(' – ');
   const h = header(V.name = currentName(r), sub, r.kind === 'dm' ? [] : ppl, fullName(r));
+  const had = V.head.contains(document.activeElement) && document.activeElement.className;
   V.head.replaceWith(h); V.head = h;
+  const again = had && h.getElementsByClassName(had)[0]; if (again) again.focus();
 }
 // Files staged for the next message: chosen, dropped or pasted; uploaded when it's sent.
 const MAX_UPLOAD = 16 * 1024 * 1024, MAX_FILES = 10;  // as the node takes them (ui.rs, envelope.rs)
 // What is written and not sent yet stays: the field of each thread with its files, and its text in this tab over a reload.
-const DRAFTS = new Map();
+const DRAFTS = new Map(); let composers = 0;
 const draftKey = id => 'amui.d ' + S.me.name + ' ' + id;
 function kept(id) { try { return JSON.parse(sessionStorage.getItem(draftKey(id))) || {}; } catch (e) { return {}; } }
 function unsent(id) {
@@ -742,7 +749,7 @@ function composer(onSend, placeholder, id) {
     svg.append(path); clip.append(svg);
   }
   clip.type = 'button'; clip.title = 'Attach files (or drop or paste them here)'; clip.setAttribute('aria-label', 'Attach files');
-  ta.rows = 1; ta.dir = 'auto'; ta.placeholder = placeholder; ta.setAttribute('aria-label', 'Message'); btn.type = 'button'; rep.hidden = true;
+  ta.rows = 1; ta.dir = 'auto'; ta.placeholder = placeholder; ta.setAttribute('aria-label', 'Message'); btn.type = 'button'; rep.hidden = true; rep.id = 'aim' + ++composers; ta.setAttribute('aria-describedby', rep.id); note.setAttribute('role', 'status');
   row.append(clip, ta, btn); wrap.append(rep, staged, row, note, pick);
   const files = [];
   const paint = () => staged.replaceChildren(...files.map((f, i) => {
@@ -905,13 +912,13 @@ function msgNode(m, newDay, first) {
     row.append(top);
   } else if (d) row.title = fFull.format(d);
   if (canPost()) {
-    const r = el('button', 'rep', 'Reply'); r.type = 'button';
+    const r = el('button', 'rep', 'Reply'); r.type = 'button'; r.setAttribute('aria-label', shown('Reply to ' + dn(m.from) + ': ' + plain(m.text).slice(0, 60)));
     r.onclick = ev => { ev.stopPropagation(); setReply(m); tapped(null); };
     top.append(r);
   }
   if (m.quote) {
-    const q = el('div', 'quote', dn(m.quote.from || '') + ': '); q.append(el('bdi', null, plain(m.quote.text)));
-    q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id); row.append(q);
+    const q = el('button', 'quote', dn(m.quote.from || '') + ': '); q.type = 'button'; q.append(el('bdi', null, plain(m.quote.text)));
+    q.title = 'Show the letter that this answers'; q.onclick = () => jumpTo(m.quote.id); row.append(q);
   }
   if (m.text) { const x = el('div', 'text'); renderText(x, m.text); row.append(x); }
   if ((m.reactions || []).length) {
@@ -965,7 +972,7 @@ function fileNode(f, stem) {
     img.onload = () => { img.removeAttribute('aria-busy'); if (V && V.pinned) toBottom(); };
     img.onerror = () => img.remove();  // no picture, whatever it says: its card is still there
     img.load = () => fileUrl(f.id).then(u => { img.alt = f.name || 'picture'; img.src = u; }).catch(() => img.remove());
-    img.onclick = () => openViewer(f); img.style.cursor = 'zoom-in';
+    img.onclick = () => openViewer(f, stem); img.style.cursor = 'zoom-in';
     if (lazy) lazy.observe(img); else img.load();
     box.append(img);
   }
@@ -973,38 +980,44 @@ function fileNode(f, stem) {
   card.type = 'button';
   card.title = shown(name);
   info.append(el('div', 'fn', name), el('div', 'fm', [f.size ? size(f.size) : '', KIND[kind][1]].filter(Boolean).join(', ')));
-  card.append(el('span', 'ic', KIND[kind][0]), info);
-  card.onclick = () => openViewer(f);
+  const sign = el('span', 'ic', KIND[kind][0]); sign.setAttribute('aria-hidden', 'true'); card.append(sign, info);
+  card.onclick = () => openViewer(f, stem);
   box.append(card);
   return box;
 }
 const fileBytes = f => fileData(f.id);
 function modal(title, wide) {
   const wrap = el('div', 'reader'), sheet = el('div', 'sheet' + (wide ? ' wide' : '')), head = el('div', 'rh'), body = el('div', 'body');
+  // Whoever goes by keyboard or by ear is in the file while it is open, and afterwards where they were.
+  const from = document.activeElement;
+  sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-modal', 'true'); sheet.setAttribute('aria-label', shown(title)); sheet.tabIndex = -1;
   head.append(el('b', null, title)); sheet.append(head, body); wrap.append(sheet);
-  const shut = () => { wrap.remove(); document.removeEventListener('keydown', keys); if (wrap.onshut) wrap.onshut(); };
-  const keys = ev => { if (ev.key === 'Escape') shut(); else if (wrap.onkey) wrap.onkey(ev); };
+  const shut = () => {
+    wrap.remove(); document.removeEventListener('keydown', keys); if (wrap.onshut) wrap.onshut();
+    appEl.inert = false; if (from && from.isConnected) from.focus({ preventScroll: true });
+  };
+  const keys = ev => { if (ev.key === 'Escape') shut(); else if (wrap.onkey && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) wrap.onkey(ev); };
   wrap.shut = shut; wrap.onclick = ev => { if (ev.target === wrap) shut(); };
-  document.addEventListener('keydown', keys); document.body.append(wrap);
+  document.addEventListener('keydown', keys); document.body.append(wrap); appEl.inert = true; sheet.focus({ preventScroll: true });
   return { wrap, sheet, head, body, shut };
 }
 // A file, shown as what it is. Everything from it goes in as text nodes, or into a frame sandboxed without scripts or
 // this page's origin (an HTML file can show itself there but reach nothing: not this page, its key, or the node).
-function openViewer(f) {
-  const all = threadFiles(), at = Math.max(0, all.findIndex(x => x.id === f.id && x.name === f.name));
+function openViewer(f, stem) {
+  const all = threadFiles(), at = Math.max(0, all.findIndex(x => x.id === f.id && x.name === f.name && (!stem || x.stem === stem)));
   const m = modal(f.name || 'file', true), nav = el('div', 'nav'), meta = el('span', 'meta');
   const prev = el('button', null, '‹ prev'), next = el('button', null, 'next ›'), dl = el('a', null, 'Download'), close = el('button', null, 'Close');
-  prev.type = next.type = close.type = 'button'; dl.href = '#';
+  prev.type = next.type = close.type = 'button'; prev.setAttribute('aria-label', 'Previous file'); next.setAttribute('aria-label', 'Next file');
   nav.append(meta, prev, next, dl, close); m.head.append(nav);
   close.onclick = m.shut;
   let urls = [], token = 0;
   const mk = (data, type) => { const u = URL.createObjectURL(new Blob([data], { type })); urls.push(u); return u; };
   const drop = () => { for (const u of urls) URL.revokeObjectURL(u); urls = []; };
-  m.wrap.onshut = drop;
+  m.wrap.onshut = () => { token++; drop(); };
   const show = i => {
-    const mine = ++token; drop(); dl.removeAttribute('download'); dl.href = '#';
+    const mine = ++token; drop(); dl.hidden = true; m.wrap.scrollTop = 0;
     const g = all[i] || f, kind = kindOf(g);
-    m.head.firstChild.textContent = g.name || 'file';
+    m.head.firstChild.textContent = m.head.firstChild.title = shown(g.name || 'file'); m.sheet.setAttribute('aria-label', shown(g.name || 'file'));
     meta.textContent = [dn(g.from || ''), g.size ? size(g.size) : '', all.length > 1 ? (i + 1) + ' of ' + all.length : ''].filter(Boolean).join(', ');
     prev.hidden = next.hidden = all.length < 2; prev.disabled = i <= 0; next.disabled = i >= all.length - 1;
     prev.onclick = () => show(i - 1); next.onclick = () => show(i + 1);
@@ -1012,7 +1025,7 @@ function openViewer(f) {
     m.body.className = 'body'; m.body.replaceChildren(el('p', 'info', 'Opening…'));
     fileBytes(g).then(data => {
       if (mine !== token) return;
-      dl.href = mk(data, 'application/octet-stream'); dl.download = savedName(g.stem || 'file', g.name || 'file');
+      dl.href = mk(data, 'application/octet-stream'); dl.download = savedName(g.stem || 'file', g.name || 'file'); dl.hidden = false;
       const text = () => td.decode(data);
       if (kind === 'image') { const img = el('img', 'full'); img.alt = g.name || ''; img.onerror = () => m.body.replaceChildren(el('p', 'info', 'This is not a picture that can be shown here. Download it to open it.')); img.src = mk(data, g.type); m.body.replaceChildren(img); }
       else if (kind === 'markdown') { m.body.replaceChildren(); const t = el('div', 'text'); renderText(t, text()); m.body.append(t); }
@@ -1067,17 +1080,19 @@ function openGallery() {
   const g = el('div', 'gallery');
   for (const f of all) {
     const t = el('button', 'tile'), kind = kindOf(f), info = el('div');
-    t.type = 'button'; t.onclick = () => { m.shut(); openViewer(f); };
+    t.type = 'button'; t.onclick = () => { m.shut(); openViewer(f, f.stem); };
     if (kind === 'image') { const img = el('img', 'thumb'); img.alt = ''; fileUrl(f.id).then(u => { img.src = u; }).catch(() => img.remove()); t.append(img); }
-    else t.append(el('div', 'glyph', KIND[kind][0]));
+    else { const sign = el('div', 'glyph', KIND[kind][0]); sign.setAttribute('aria-hidden', 'true'); t.append(sign); }
     info.append(el('div', 'fn', f.name || 'file'), el('div', 'fm', [dn(f.from || ''), f.size ? size(f.size) : ''].filter(Boolean).join(', ')));
     t.append(info); g.append(t);
   }
   m.body.replaceChildren(all.length ? g : el('p', 'info', 'No files in this thread yet.'));
 }
 const size = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
-function jumpTo(id) {
-  const m = S.msgs.find(x => x.id === id), n = m && S.nodes.get(m.env);
+async function jumpTo(id) {
+  const find = () => { const m = S.msgs.find(x => x.id === id); return m && S.nodes.get(m.env); }, token = S.token;
+  for (let i = 0; !find() && S.more && i < 10 && token === S.token; i++) await loadEarlier();
+  const n = token === S.token && find();
   if (n) n.node.scrollIntoView({ block: 'center' });
 }
 // Bring the list in line with S.msgs, touching only nodes that are new, moved or whose day/grouping changed. The
@@ -1169,7 +1184,8 @@ async function openCurrent(id, step) {
     }
     V.msgs.replaceChildren(); setInfo(j.current); ingest(j.messages); S.more = !!j.more; S.letter = j.letter || null; S.loaded = true;
     V.pinned = true; sync(); markRead();
-    if (V.c && wide()) V.c.ta.focus();
+    V.msgs.setAttribute('role', 'log'); V.msgs.setAttribute('aria-label', 'Letters');  // from here on, new ones are read out
+    if (V.c && wide() && !['INPUT', 'SELECT'].includes(document.activeElement.tagName) && !document.querySelector('.reader')) V.c.ta.focus();
   } catch (e) {
     if (token === S.token && V) V.msgs.replaceChildren(el('div', 'blank', 'Could not open this thread: ' + e.message));
   }
@@ -1208,6 +1224,7 @@ function dmId(a, b) { a = a.trim().toLowerCase(); b = b.trim().toLowerCase(); re
 function newConversation() {
   leaveCurrent(true); showCurrent(null, true);
   const form = el('div', 'newform'), to = el('input', 'to'), name = el('input', 'rname');
+  to.setAttribute('aria-label', 'To'); name.setAttribute('aria-label', 'Group name');
   to.placeholder = 'To: a name, or several for a group'; to.setAttribute('list', 'people'); to.autocomplete = 'off'; to.spellcheck = false;
   name.placeholder = 'Group name (letters, digits, - . _)'; name.hidden = true; name.autocomplete = 'off'; name.spellcheck = false;
   form.append(to, name);
