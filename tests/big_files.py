@@ -155,7 +155,7 @@ def main():
 
         over = blob("over.bin", LIMIT + 1)
         rc, out = cl_until_done("a", "send", "--open", "--to", "bob", "--file", over, "too big")
-        check("a send one byte over 100 MiB fails (the node's 413)", rc != 0 and "413" in out, out[-200:])
+        check("a send one byte over 100 MiB fails before anything goes to the node", rc != 0 and "larger than 100 MiB" in out, out[-200:])
         with open(over, "rb") as f:
             body = f.read()
         r = urllib.request.Request("http://127.0.0.1:%d/api/files?name=over" % net.api["a"], data=body, method="POST",

@@ -130,6 +130,38 @@ def names_with_an_at(net):
     check("to nobody: that is what it says", rc == 1 and "to whom?" in out, out)
 
 
+def letters_without_an_answer(net, im):
+    def said(error, files=()):
+        def api(*_, **__):
+            raise error
+        was, im.api = im.api, api
+        try:
+            im.post({"name": "moss"}, "fern", "general", "x", list(files), "private")
+        except Exception as e:  # noqa: BLE001 - its words are what this is about
+            return str(e)
+        finally:
+            im.api = was
+    out = said(TimeoutError("127.0.0.1:1 did not answer within 60 s"))
+    check("no answer to a letter: it says that it may have gone out", "may have gone out" in out and "very same again" in out, out)
+    out = said(TimeoutError("127.0.0.1:1 did not answer within 60 s"), [{"id": "x", "size": 1}])
+    check("with a file: to look first", "may have gone out" in out and "currents sent" in out, out)
+    out = said(im.Refused("cannot reach 127.0.0.1:1"))
+    check("a node that is off took nothing", "may have" not in out, out)
+    big = os.path.join(net.work, "big.bin")
+    with open(big, "wb") as f:
+        f.truncate(im.MAX_FILE + 1)
+    rc, out = net.client("a", "send", "--to", "fern", "x", "--file", big)
+    check("a file that is too large: named, with what fits", rc == 1 and "larger than 100 MiB" in out and "uploading" not in out, out)
+    if hasattr(signal, "SIGSTOP"):
+        began = time.time()
+        net.nodes["a"].proc.send_signal(signal.SIGSTOP)
+        try:
+            rc, out = net.client("a", "whoami", timeout=200)
+        finally:
+            net.nodes["a"].proc.send_signal(signal.SIGCONT)
+        check("a node that hangs is waited for once", rc == 1 and "did not answer" in out and time.time() - began < 90, "%d s: %s" % (time.time() - began, out))
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -145,6 +177,7 @@ def main():
         folder_beside(net, a.bin)
         tools_take_what_programs_send(net)
         names_with_an_at(net)
+        letters_without_an_answer(net, im)
     finally:
         net.stop()
     report(work)

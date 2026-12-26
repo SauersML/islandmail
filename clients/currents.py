@@ -374,6 +374,8 @@ def load_identity(name, create=True, using=None):
             if ident.get("pending"):
                 settle_rotation(ident)  # the rotation stood: sign with the new key from now on
             complete_joins(ident)
+        except TimeoutError:
+            raise  # a node that hangs: what was asked for would only wait as long once more
         except (Fail, OSError, ValueError, KeyError):
             pass  # the next command tries again
         if ident.get("kel") and _is_loopback(urllib.parse.urlparse(MAIL).hostname):
@@ -2295,6 +2297,17 @@ def sealing_time(files):
     return 60 + 4 * sum(f.get("size", 0) for f in files) // (1024 * 1024)
 
 
+def put_letter(ident, body, files):
+    # A letter that got no answer may have gone out: whoever wrote it has to hear that before they send it again.
+    try:
+        return api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
+    except Refused:
+        raise
+    except (Unreached, TimeoutError, ConnectionError) as e:
+        raise Fail("%s. The letter may have gone out all the same. %s" % (
+            e, "Before you send it again, look with: currents sent" if files else "You can send the very same again: within 10 minutes it is one letter")) from None
+
+
 def post(ident, to, thread, text, files, mode, reply_to=None):
     # The node signs with this agent's key (identities_dir); its answer holds the stored message and who it reaches.
     # A node from before that (legacy_post) gets the post signed here.
@@ -2302,7 +2315,7 @@ def post(ident, to, thread, text, files, mode, reply_to=None):
         return legacy_post(ident, to, thread, text, files, mode)
     body = {"to": to, "thread": thread, "text": text, "files": [f["id"] for f in files], "mode": mode, "reply_to": reply_to}
     try:
-        return api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
+        return put_letter(ident, body, files)
     except Fail as e:
         if not legacy_post_refusal(e):
             raise
@@ -2388,6 +2401,9 @@ def current_id(ident, name, create=False, post=None):
 
 def upload(ident, paths):
     files = []
+    for path in paths or []:  # all of them before the first goes to the node
+        if os.path.getsize(path) > MAX_FILE:
+            raise Fail("%s is larger than %d MiB, the most that a file with a letter may have: nothing was sent" % (path, MAX_FILE >> 20))
     for path in paths or []:
         with open(path, "rb") as f:
             data = f.read()
@@ -2408,7 +2424,7 @@ def current_post(ident, current, text, paths=None, reply_to=None, quiet=False, e
         r = legacy_post(ident, None, None, text, files, None, current=current, reply_to=reply_to)
     else:
         try:
-            r = api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
+            r = put_letter(ident, body, files)
         except Fail as e:
             if not legacy_post_refusal(e):
                 raise
@@ -8065,6 +8081,9 @@ MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "search", "waiting"
                               "current_leave")})
 
 
+TOOL_TIME = 120  # seconds for one call
+
+
 def tool_args(tool, a):
     # The arguments in the kinds the tool names. Programs also send a list of one as a text, true as "true" and nothing as null.
     if not isinstance(a, dict):
@@ -8429,10 +8448,14 @@ def cmd_mcp(a):
         if tool == "whoami":
             return whoami_text(key, name), False
         command, stdin = tool_command(tool, args)
-        p = subprocess.run([sys.executable, os.path.abspath(__file__), "--as", name] + command, input=stdin,
-                           capture_output=True, encoding="utf-8", errors="replace", timeout=120,
-                           env=dict(os.environ, CURRENTS_SESSION=key, CURRENTS_DIR=DIR, CURRENTS_URL=MAIL, CURRENTS_TOOLS="2",
-                                    PYTHONUTF8="1"))
+        try:
+            p = subprocess.run([sys.executable, os.path.abspath(__file__), "--as", name] + command, input=stdin,
+                               capture_output=True, encoding="utf-8", errors="replace", timeout=TOOL_TIME,
+                               env=dict(os.environ, CURRENTS_SESSION=key, CURRENTS_DIR=DIR, CURRENTS_URL=MAIL, CURRENTS_TOOLS="2",
+                                        PYTHONUTF8="1"))
+        except subprocess.TimeoutExpired:
+            raise Fail("this computer's node did not answer within %d seconds%s" % (TOOL_TIME, ". The letter may have gone out all the same. You can "
+                       "send the very same again: within 10 minutes it is one letter" if tool in ("send", "reply") else "")) from None
         text = (p.stdout + ("\n" + p.stderr if p.stderr.strip() else "")).strip() or "(nothing)"
         if tool in ("send", "reply") and not p.returncode and key not in told:
             told.add(key)
