@@ -290,7 +290,29 @@ def what_is_written(d):
     d.js("V.c.ta.value = ''; V.c.keep && V.c.keep()")
 
 
-ONCE_WRONG = [whose_mail, short_names, what_is_written]
+def fits(d):
+    """Nothing in a letter makes the thread wider than the window."""
+    wide, name = d.new("wide"), "a-name-for-a-file-in-which-somebody-wrote-down-every-word-that-came-to-mind-that-morning.txt"
+    table = "| " + " | ".join("column%d" % i for i in range(14)) + " |\n" + "|---" * 14 + "|\n| " + " | ".join("value%d" % i for i in range(14)) + " |"
+    d.letter("heron", wide, "beds\n\n%s\n\n%s\n\n```\n%s\n```" % (table, "x" * 600, "water " * 90), d.file(name, "x"))
+    d.open()
+    for w, h, touch in ((1200, 900, False), (320, 560, True)):
+        d.size(w, h, touch)
+        d.js("V && closeCurrent()")
+        d.thread(wide, "beds")
+        got = d.js("[V.scroll.scrollWidth - V.scroll.clientWidth, document.documentElement.scrollWidth - innerWidth, "
+                   "Math.max(...[...V.msgs.querySelectorAll('*')].filter(e => !e.closest('.wide, pre')).map(e => e.getBoundingClientRect().right)) - innerWidth]")
+        check("a wide table, a long word, code and a long file name fit at %d pixels" % w, got[:2] == [0, 0] and got[2] <= 0, got)
+        tall = d.js("V.msgs.querySelector('th').getBoundingClientRect().height")
+        check("  and the table's words stay whole", tall < 40, tall)
+    d.js("closeCurrent()")
+    got = d.js("(() => { const c = document.createElement('canvas').getContext('2d'); c.font = getComputedStyle(findEl).font; const s = getComputedStyle(findEl); "
+               "return findEl.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight) - c.measureText(findEl.placeholder).width; })()")
+    check("the search field says all that it is for", got >= 0, got)
+    d.size()
+
+
+ONCE_WRONG = [whose_mail, short_names, what_is_written, fits]
 
 
 def no_mail_yet(chrome, cl, at):

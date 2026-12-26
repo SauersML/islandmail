@@ -90,7 +90,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .title { flex: 1; min-width: 0; }
 .title b { display: block; font-size: 21px; font-weight: 600; letter-spacing: .005em; }
 .title span { display: block; color: var(--soft); font: 13px/1.4 var(--sans); }
-.scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 6px 0 28px; }
+.scroll { flex: 1; min-height: 0; overflow: hidden auto; overflow-anchor: none; padding: 6px 0 28px; }
 .earlier { display: block; margin: 12px auto; color: var(--sea); font: 13px var(--sans); padding: 4px 12px; }
 
 .msg { display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 14px; padding: 1px 32px; max-width: 860px; }
@@ -102,9 +102,9 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .day { grid-column: 1 / -1 !important; display: flex; align-items: center; gap: 14px; color: var(--faint);
   font: 600 10.5px/1 var(--sans); letter-spacing: .18em; text-transform: uppercase; margin: 26px 0 4px; }
 .day::before, .day::after { content: ""; flex: 1; height: 1px; background: var(--line); }
-.who { font-weight: 600; margin-right: 9px; }
+.who { font-weight: 600; margin-right: 9px; overflow-wrap: anywhere; }
 .at { color: var(--faint); font: 12px var(--sans); }
-.text { overflow-wrap: anywhere; font-size: 17.5px; line-height: 1.58; }
+.text { overflow-wrap: anywhere; font-size: 17.5px; line-height: 1.58; overflow-y: clip; }  /* piled-up accents stay in their letter */
 .text p { margin: 0 0 7px; white-space: pre-wrap; }
 .text h3, .text h4 { margin: 12px 0 4px; font-size: 19.5px; font-weight: 600; }
 .text h4 { font-size: 17.5px; }
@@ -113,7 +113,8 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .text blockquote { margin: 0 0 7px; padding-left: 14px; border-left: 2px solid var(--rule); color: var(--soft); font-style: italic; white-space: pre-wrap; }
 .text code { font: 15px var(--mono); background: var(--code); border-radius: 4px; padding: 1px 5px; }
 .text pre { margin: 6px 0 10px; padding: 11px 14px; background: var(--code); border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
-.text table { border-collapse: collapse; margin: 4px 0 10px; font-size: 16px; }
+.text .wide { overflow-x: auto; margin: 4px 0 10px; }
+.text table { border-collapse: collapse; font-size: 16px; overflow-wrap: break-word; }
 .text th, .text td { border-bottom: 1px solid var(--line); padding: 4px 14px 4px 0; text-align: left; vertical-align: top; }
 .text th { font: 600 12px var(--sans); letter-spacing: .06em; text-transform: uppercase; color: var(--soft); border-bottom-color: var(--rule); }
 .text li.task { list-style: none; margin-left: -20px; }
@@ -138,10 +139,12 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .reacts span { border: 1px solid var(--line); border-radius: 12px; padding: 1px 10px; background: var(--paper); color: var(--soft); font: 13px/1.5 var(--sans); overflow-wrap: anywhere; }
 .msg:hover .rep, .msg.tap .rep { visibility: visible; }
 .files { display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0 4px; }
+.files > div { min-width: 0; max-width: 100%; }
 .fcard { display: inline-flex; gap: 10px; align-items: center; padding: 9px 13px; min-width: 200px; max-width: 100%;
   border: 1px solid var(--line); border-radius: 6px; background: var(--paper); text-align: left; color: var(--ink); }
 .fcard:hover { border-color: var(--sea); }
 .fcard .ic { font: 18px/1 var(--serif); color: var(--sea); width: 18px; text-align: center; }
+.fcard > div:last-child { min-width: 0; }
 .fcard .fn { font: 600 14px/1.3 var(--sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fcard .fm { font: 12px/1.3 var(--sans); color: var(--faint); }
 .pic { display: block; max-width: min(100%, 460px); max-height: 340px; margin: 6px 0 2px; border-radius: 4px; border: 1px solid var(--line); background: var(--code); }
@@ -233,6 +236,9 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
   .head, .msg, .compose, .newform { padding-left: 16px; padding-right: 16px; }
   .msg.reply { padding-left: 40px; }
   .head .stack { display: none; }
+  .side-top { padding-left: 16px; padding-right: 16px; gap: 6px; }
+  .find { padding-left: 9px; padding-right: 6px; }
+  .who-pick { flex-basis: 92px; padding-left: 6px; }
 }
 </style>
 </head>
@@ -475,7 +481,7 @@ function renderText(box, text) {
       while (k + 1 < lines.length && /^\s*\|.*\|\s*$/.test(lines[k + 1])) {
         k++; const tr = el('tr'); for (const c of cells(lines[k])) { const td = el('td'); inline(td, c); tr.append(td); } tb.append(tr);
       }
-      box.append(t); continue;
+      const wide = el('div', 'wide'); wide.append(t); box.append(wide); continue;
     }
     if ((m = ln.match(/^(#{1,6})\s+(.*)$/))) { flush(); const h = el(m[1].length < 3 ? 'h3' : 'h4'); inline(h, m[2]); box.append(h); continue; }
     if ((m = ln.match(/^>\s?(.*)$/))) { flush(); const q = el('blockquote'); inline(q, m[1]); box.append(q); continue; }
@@ -919,6 +925,7 @@ function fileNode(f, stem) {
   }
   const card = el('button', 'fcard'), info = el('div');
   card.type = 'button';
+  card.title = shown(name);
   info.append(el('div', 'fn', name), el('div', 'fm', [f.size ? size(f.size) : '', KIND[kind][1]].filter(Boolean).join(', ')));
   card.append(el('span', 'ic', KIND[kind][0]), info);
   card.onclick = () => openViewer(f);
