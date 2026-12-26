@@ -314,7 +314,13 @@ def write_private(path, data, *, create=False, create_dirs=True):
             f.flush()
             os.fsync(f.fileno())
         if create:
-            os.link(tmp, path)
+            try:
+                os.link(tmp, path)
+            except (FileExistsError, FileNotFoundError):
+                raise
+            except OSError:  # a disk that knows no links (a stick, a share): the name first, for one alone, then the file
+                os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                _while_open_elsewhere(os.replace, tmp, path)
         else:
             _while_open_elsewhere(os.replace, tmp, path)
     finally:

@@ -187,6 +187,28 @@ def text_from_stdin(net):
     check("a list of names in another encoding is named", rc == 1 and "names.txt is not text in UTF-8" in out, out)
 
 
+def disk_without_links(net, im):
+    def link(*_, **__):
+        raise OSError(45, "Operation not supported")
+    path, was = os.path.join(net.work, "saved.txt"), os.link
+    os.link = link
+    try:
+        im.write_private(path, b"one", create=True)
+        try:
+            im.write_private(path, b"two", create=True)
+            second = "written over"
+        except FileExistsError:
+            second = "refused"
+    except OSError as e:
+        second = str(e)
+    finally:
+        os.link = was
+    with open(path, "rb") if os.path.exists(path) else open(os.devnull, "rb") as f:
+        got = f.read()
+    check("a file is saved on a disk that knows no links, and never over another", got == b"one" and second == "refused", "%r %s" % (got, second))
+    check("and nothing is left beside it", not [n for n in os.listdir(net.work) if n.startswith(".currents-")])
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -205,6 +227,7 @@ def main():
         letters_without_an_answer(net, im)
         output_that_nobody_reads(net)
         text_from_stdin(net)
+        disk_without_links(net, im)
     finally:
         net.stop()
     report(work)
