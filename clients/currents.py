@@ -1524,11 +1524,14 @@ def _read_identity(name, path=None):
                            "only your user), but %s can access it" % who)
             if os.fstat(fd).st_size > 16_384:
                 raise Fail("identity file exceeds 16 KiB")
-            ident = json.loads(f.read(16_385))
+            try:
+                ident = json.loads(f.read(16_385))
+            except ValueError:
+                ident = None
         if (not isinstance(ident, dict) or ident.get("name") != name or not ident.get("sub")
                 or not isinstance(ident["sub"], str) or not re.fullmatch(r"[!-~]{1,120}", ident["sub"])
                 or not re.fullmatch(r"[0-9a-fA-F]{64}", str(ident.get("seed", "")))):
-            raise Fail("invalid identity file for %s" % name)
+            raise Fail("invalid identity file for %s: %s is damaged. If you have a copy of it, put that back" % (name, path or ident_path(name)))
         return ident
     except FileNotFoundError:
         raise Fail("identity file disappeared for %s" % name)
@@ -1770,7 +1773,7 @@ def not_running(at):
     except FileNotFoundError:
         own = None
     except (OSError, ValueError, AttributeError):
-        return ""
+        return ". The config of this computer's node, %s, can't be read, so its address isn't known. What helps: currents check" % config if env_var("URL") is None else ""
     if own == at:
         return ". " + start_again(config)
     try:
@@ -1858,11 +1861,14 @@ def known_nodes():
     # URL -> the key of the node this client saw there first.
     try:
         with open(known_nodes_path()) as f:
-            return json.load(f)
+            known = json.load(f)
+        if not isinstance(known, dict):
+            raise ValueError
+        return known
     except FileNotFoundError:
         return {}
     except ValueError:
-        raise Fail("%s is not JSON; fix or remove it" % known_nodes_path())
+        raise Fail("%s is not JSON as this client writes it; fix or remove it" % known_nodes_path()) from None
 
 
 LOOK_ONLY = False  # `check` changes nothing, so it doesn't note a node it sees for the first time
@@ -2681,6 +2687,10 @@ def node_config(path):
     except FileNotFoundError:
         raise Fail("no node config at %s (pass --config CONFIG.json). No node on this computer yet? With an invite: "
                    "currents join im1...; without one: currents start NAME" % path)
+    except ValueError:
+        cfg = None
+    if not (isinstance(cfg, dict) and all(isinstance(cfg.get(k), str) for k in ("node_key_file", "members_file"))):
+        raise Fail("the node's config %s is damaged. What helps: currents check" % path)
     fix = lambda p: p if os.path.isabs(p) else os.path.join(os.path.dirname(path), p)
     return path, cfg, fix(cfg["node_key_file"]), fix(cfg["members_file"])
 

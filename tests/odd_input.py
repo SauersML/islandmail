@@ -209,6 +209,37 @@ def disk_without_links(net, im):
     check("and nothing is left beside it", not [n for n in os.listdir(net.work) if n.startswith(".currents-")])
 
 
+def damaged_files(net, im):
+    home = os.path.join(net.work, "client-a")
+    config = os.path.join(home, "node", "config.json")
+    os.makedirs(os.path.dirname(config), exist_ok=True)
+
+    def with_damage(path, text, *args):
+        old = None
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                old = f.read()
+        im.write_private(path, text)
+        try:
+            return net.client("a", *args)
+        finally:
+            im.write_private(path, old) if old is not None else os.unlink(path)
+    for text in ("{", "[]", "null", ""):
+        for path, args in ((os.path.join(home, "nodes.json"), ("who",)), (net.ident("a", "moss"), ("--as", "moss", "who")), (config, ("invite", "list"))):
+            rc, out = with_damage(path, text, *args)
+            check("%s with %r in it is named" % (os.path.basename(path), text), rc == 1 and "Traceback" not in out and path in out, out[-300:])
+    im.write_private(config, "{")
+    was, im.DIR = im.DIR, home
+    url = {k: os.environ.pop(k) for k in ("CURRENTS_URL", "ISLANDMAIL_URL") if k in os.environ}
+    try:
+        said = im.not_running("127.0.0.1:8787")
+    finally:
+        im.DIR = was
+        os.environ.update(url)
+        os.unlink(config)
+    check("no node at the usual address, and a config that can't be read: it says so", config in said and "currents check" in said, said)
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -228,6 +259,7 @@ def main():
         output_that_nobody_reads(net)
         text_from_stdin(net)
         disk_without_links(net, im)
+        damaged_files(net, im)
     finally:
         net.stop()
     report(work)
