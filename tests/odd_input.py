@@ -267,6 +267,15 @@ def sent_and_unread(net):
     check("more minutes than there are", rc == 1 and "Traceback" not in out and "takes minutes" in out, out[-300:])
 
 
+def odd_words_around(net):
+    """The command line of another program, here the shell above this command, can hold bytes that are no text."""
+    if os.name == "nt":
+        return
+    p = subprocess.run([b"/bin/sh", b"-c", b'"$0" "$1" whoami; : caf\xe9', os.fsencode(sys.executable), os.fsencode(net.currents)],
+                       env=net.env("a"), capture_output=True, timeout=60)
+    check("a command under a shell with a byte that is no text", p.stdout.startswith(b"moss "), p.stderr.decode(errors="replace"))
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -289,6 +298,7 @@ def main():
         damaged_files(net, im)
         watch_of_no_current(net)
         sent_and_unread(net)
+        odd_words_around(net)
     finally:
         net.stop()
     report(work)

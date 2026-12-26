@@ -563,7 +563,7 @@ def proc_start(pid):
     except OSError:
         return ""
     try:
-        r = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10,
+        r = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)], capture_output=True, text=True, errors="replace", timeout=10,
                            env=dict(os.environ, LC_ALL="C", TZ="UTC"))
         state, _, start = " ".join(r.stdout.split()).partition(" ")
         return "" if state.startswith("Z") else start or "?"
@@ -600,7 +600,7 @@ def old_tools(name=None):
     if "seen" not in _old_tools_seen:
         pid, up, args = os.getppid(), 0, ""
         try:
-            r = subprocess.run(["ps", "-ww", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+            r = subprocess.run(["ps", "-ww", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True, errors="replace", timeout=10)
             up, _, args = r.stdout.strip().partition(" ")
         except (OSError, subprocess.SubprocessError):
             pass
@@ -630,7 +630,7 @@ def claude_session():
 def nearest_program():
     # A command run by Codex inside Claude Code, or the other way round, has both programs' variables: whose is it?
     try:
-        r = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=10)
+        r = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True, errors="replace", timeout=10)
     except (OSError, subprocess.SubprocessError):
         return "codex"
     rows = {}
@@ -725,7 +725,7 @@ def nobody_there(key):
     pid = os.getppid()
     for _ in range(12):
         try:
-            r = subprocess.run(["ps", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+            r = subprocess.run(["ps", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True, errors="replace", timeout=10)
             up, _, args = r.stdout.strip().partition(" ")
             words = args.split()
             if any(os.path.basename(w).startswith("codex") for w in words[:2]):
@@ -2797,7 +2797,7 @@ def runs_node(config):
     if os.name == "nt":
         return bool(node_processes(config))
     try:
-        said = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout
+        said = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)], capture_output=True, text=True, errors="replace", timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return True
     return not said.strip() or config in said
@@ -9069,7 +9069,7 @@ def job_paths():
 
 
 def _quiet(*argv, **more):
-    return subprocess.run(argv, capture_output=True, text=True, timeout=30, **more)
+    return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=30, **more)
 
 
 def _run_key(change):
