@@ -62,6 +62,63 @@ def folder_beside(net, bin_):
             pass
 
 
+class Tools:
+    """The mail tools, as a program starts them."""
+
+    def __init__(self, net, host, name):
+        self.p = subprocess.Popen([sys.executable, net.currents, "--as", name, "mcp"], env=net.env(host), stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.ask("initialize", {"clientInfo": {"name": "test"}})
+
+    def line(self, raw):
+        try:
+            self.p.stdin.write(raw + b"\n")
+            self.p.stdin.flush()
+        except OSError:
+            pass  # the server has ended; ask says so
+
+    def ask(self, method, params):
+        self.line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode())
+        got = self.p.stdout.readline()
+        return json.loads(got) if got else {}
+
+    def tool(self, tool, /, **args):
+        r = self.ask("tools/call", {"name": tool, "arguments": args}).get("result")
+        return (r["isError"], r["content"][0]["text"]) if r else (True, "the tools ended")
+
+    def stop(self):
+        try:
+            self.p.stdin.close()
+        except OSError:
+            pass
+        self.p.wait(20)
+        self.p.stdout.close()
+
+
+def tools_take_what_programs_send(net):
+    t = Tools(net, "a", "moss")
+    failed, said = t.tool("wake_from", names="fern")
+    check("one name in place of a list is that name", not failed and "Without a limit: fern." in said, said[:200])
+    t.tool("wake_from", names=["all"])
+    failed, said = t.tool("mute", name="fern", hours=0)
+    check("to mute for no time isn't to mute for good", failed and "1 second" in said, said[:200])
+    t.tool("mute", name="fern")
+    failed, said = t.tool("mute", name="fern", off="true")
+    check('"true" is true', not failed and "no longer muted" in said, said[:200])
+    failed, said = t.tool("send", to=["fern"], text="x")
+    check("what can't be is refused in words", failed and "to has to be one text" in said, said[:200])
+    failed, said = t.tool("send", to="fern", text=42)
+    check("a number is a text, too", not failed and "posted" in said, said[:200])
+    t.line(b"\xff\xfe")
+    t.line(b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":[1]}')
+    t.p.stdout.readline()
+    t.line(b'{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":["who"]}}')
+    t.p.stdout.readline()
+    failed, said = t.tool("who")
+    check("a line that is no call of a tool doesn't end the tools", not failed and "fern" in said, said[:200])
+    t.stop()
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -75,6 +132,7 @@ def main():
         wait_for(lambda: "> the first" in net.client("a", "read", "--to-me")[1], timeout=60, every=1)
         restart_under_a_watch(net)
         folder_beside(net, a.bin)
+        tools_take_what_programs_send(net)
     finally:
         net.stop()
     report(work)

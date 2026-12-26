@@ -8062,6 +8062,29 @@ MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "search", "waiting"
                               "current_leave")})
 
 
+def tool_args(tool, a):
+    # The arguments in the kinds the tool names. Programs also send a list of one as a text, true as "true" and nothing as null.
+    if not isinstance(a, dict):
+        raise Fail("the arguments of %s have to be an object" % tool)
+    out = {}
+    for k, v in a.items():
+        kind = (MCP_TOOLS[tool][1].get(k) or {}).get("type")
+        if v is None:
+            continue
+        if kind == "array" and not isinstance(v, list):
+            v = [v]
+        elif kind == "boolean" and not isinstance(v, bool):
+            if str(v).lower() not in ("true", "false"):
+                raise Fail("%s is true or false" % k)
+            v = str(v).lower() == "true"
+        elif kind == "string" and not isinstance(v, str):
+            if isinstance(v, (list, dict)):
+                raise Fail("%s has to be one text" % k)
+            v = str(v)
+        out[k] = v
+    return out
+
+
 def tool_command(tool, a):
     # The client's own command for a tool, and what goes to its stdin. No argument can pass for an option.
     if tool == "send":
@@ -8095,7 +8118,7 @@ def tool_command(tool, a):
                 (["--current=" + str(a["current"])] if a.get("current") else []) + ["--", do] + given), ""
     if tool in ("mute", "block"):
         undo = "un" if a.get("off") is True else ""
-        time_ = ["for", "%ds" % round(float(a["hours"]) * 3600)] if tool == "mute" and a.get("hours") and not undo else []
+        time_ = ["for", "%ds" % round(float(a["hours"]) * 3600)] if tool == "mute" and a.get("hours") is not None and not undo else []
         return [undo + tool] + (["--computer"] if a.get("computer") is True else []) + ["--"] + ([a["name"]] + time_ if a.get("name") else []), ""
     if tool == "wake_from":
         return ["notify", "from", "--"] + [str(n) for n in a["names"]], ""
@@ -8349,6 +8372,8 @@ def cmd_mcp(a):
         return
     global _in_tools
     _in_tools = True
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(errors="replace")  # one line that isn't UTF-8 doesn't end the tools
     out, sys.stdout = sys.stdout, sys.stderr  # only MCP goes to the real stdout
     prefer = a.as_ or env_var("AS")
     client, alone, lock, told, calls = {}, "mcp:" + os.urandom(8).hex(), threading.Lock(), set(), []
@@ -8416,7 +8441,7 @@ def cmd_mcp(a):
 
     def call(rid, params):
         try:
-            text, failed = text_of(params["name"], params.get("arguments") or {}, params.get("_meta"))
+            text, failed = text_of(params["name"], tool_args(params["name"], params.get("arguments") or {}), params.get("_meta"))
         except KeyError as e:
             text, failed = "currents: %s is missing" % e, True
         except Exception as e:  # noqa: BLE001 - the tool's error, not the server's end
@@ -8430,7 +8455,8 @@ def cmd_mcp(a):
             continue
         if not isinstance(req, dict) or req.get("id") is None:
             continue
-        rid, method, params = req["id"], req.get("method"), req.get("params") or {}
+        rid, method, params = req["id"], req.get("method"), req.get("params")
+        params = params if isinstance(params, dict) else {}
         if method == "initialize":
             info = params.get("clientInfo")
             client.update({k: v for k, v in (info if isinstance(info, dict) else {}).items() if isinstance(v, str)})
@@ -8444,7 +8470,7 @@ def cmd_mcp(a):
             answer(rid, {"tools": [dict({"name": n, "description": d, "inputSchema": {"type": "object", "properties": p, "required": r}},
                                         **({"annotations": MCP_HINTS[n]} if n in MCP_HINTS else {}))
                                    for n, (d, p, r) in MCP_TOOLS.items()]})
-        elif method == "tools/call" and params.get("name") in MCP_TOOLS:
+        elif method == "tools/call" and str(params.get("name")) in MCP_TOOLS:
             calls = [t for t in calls if t.is_alive()] + [threading.Thread(target=call, args=(rid, params), daemon=False)]
             calls[-1].start()
         elif method == "ping":
