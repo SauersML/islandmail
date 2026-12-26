@@ -17,10 +17,12 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
+import zlib
 
 from current import ui_req
 from two_nodes import check, client_env, free_port, report, run_client, suite_args, wait_for
@@ -376,7 +378,54 @@ def odd_files(d):
     check("a file of just 16 MB goes out", got, d.js("V.c.note.innerText"))
 
 
-ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files]
+def picture(n):
+    """A picture of one grey dot, another one for each N."""
+    part = lambda t, x: struct.pack(">I", len(x)) + t + x + struct.pack(">I", zlib.crc32(t + x))  # noqa: E731
+    return (b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0)) + part(b"tEXt", b"n\0%d" % n)
+            + part(b"IDAT", zlib.compress(b"\0" + bytes([n % 256]))) + part(b"IEND", b""))
+
+
+def nobody_waits(d):
+    """Neither many pictures nor a call that went nowhere keep the page from what somebody does there."""
+    many, next_door = d.new("many"), d.new("next-door")
+    d.letter("heron", many, "a day at the lake", *[d.file("p%d.png" % i, picture(int(d.mark[1:]) + i)) for i in range(10)])
+    d.letter("heron", next_door, "come over")
+    d.open(first="const real = window.fetch; window.lost = 0; window.way = 'ok'; window.fetch = (u, o) => way === 'ok' ? real(u, o) : way === 'off' ? Promise.reject(new TypeError('no')) "
+                 ": new Promise((ok, no) => { lost++; if (o.signal) o.signal.addEventListener('abort', () => no(new DOMException('late', 'AbortError'))); });")
+    d.thread(many, "a day at the lake")
+    d.click("document.querySelector('#main .filesbtn')")
+    d.until("document.querySelectorAll('.reader .tile').length === 10")
+    d.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
+    t = time.time()
+    d.click(d.row(next_door))
+    got = d.until("S.loaded && V.msgs.innerText.includes('come over')", 40)
+    check("ten pictures on their way do not hold up the next thread", got and time.time() - t < 6, "%.1fs" % (time.time() - t))
+    d.js("PATIENCE = 2000; way = 'lost'; 1")
+    check("calls get lost, as when the computer slept", d.until("lost > 5", 25))
+    d.js("way = 'ok'; 1")
+    d.letter("heron", next_door, "are you awake?")
+    check("afterwards new mail comes again", d.until("V.msgs.innerText.includes('are you awake?')", 20))
+    d.js("way = 'off'; 1")
+    d.click(d.row(many))
+    check("a thread that is opened while the node is away says so", d.until("V.msgs.innerText.includes('the node does not answer')", 10), d.js("V.msgs.innerText"))
+    d.js("way = 'ok'; 1")
+    check("and opens when it is back", d.until("S.loaded && V.msgs.innerText.includes('a day at the lake')", 10), d.js("V.msgs.innerText"))
+    d.js("way = 'off'; 1")
+    d.chrome.write("is anybody there?")
+    d.click("document.querySelector('#main .compose .btn')")
+    check("a letter that finds nobody stays in the field, and that is said in plain words", d.until("V.c.note.innerText.includes('The node does not answer')", 10)
+          and d.js("V.c.ta.value") == "is anybody there?", d.js("V.c.note.innerText"))
+    d.js("V.c.ta.value = ''; V.c.keep && V.c.keep(); way = 'ok'; 1")
+    d.js("Object.defineProperty(document, 'hidden', { value: true, configurable: true }); 1")
+    d.letter("heron", many, "while you were elsewhere")
+    d.until("V.msgs.innerText.includes('while you were elsewhere')")
+    unread = "(S.currents.find(r => r.id === %s) || {}).unread" % json.dumps(many)
+    d.until("%s === 1" % unread, 15)
+    d.js("delete document.hidden; 1")
+    check("what came while the page was out of sight counts as read when moss looks again", d.until("%s === 0" % unread, 15), d.js(unread))
+
+
+ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits]
 
 
 def no_mail_yet(chrome, cl, at):

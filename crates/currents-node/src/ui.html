@@ -297,7 +297,10 @@ function gate(title, intro) {
 const expired = () => { ssSet('amui.k', null); C = null; idle(); gate('Link expired', 'This link expired. Get a new one on the host with:'); };
 
 /* The network sees only ciphertext (ui.rs), one padded call per TICK whether or not anyone is reading. */
-const TICK = 1500, MIN_REQUEST = 1024, Q = [];
+// First what somebody does here, then by turns what looks for news (POLLS) and what fetches pictures (PICS).
+const TICK = 1500, MIN_REQUEST = 1024, ACTS = [], POLLS = [], PICS = [];
+// How long an answer may take: a call that went nowhere, as when the computer slept, would keep all others waiting.
+let PATIENCE = 30000, FILE_PATIENCE = 600000;
 const te = new TextEncoder(), td = new TextDecoder();
 let C = null, SKEW = 0, ticks = 0;
 const b64uDec = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0));
@@ -319,22 +322,27 @@ async function exchange(q) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: C.id }, C.request,
                                                         frame(te.encode(JSON.stringify(inner)), MIN_REQUEST)));
-  const r = await fetch('/ui/api/x', { method: 'POST', body: new Blob([C.id, iv, ct]), cache: 'no-store', headers: { 'Content-Type': 'application/octet-stream' } });
-  if (r.status === 401) { expired(); throw new Error('link expired'); }
-  if (r.status === 503) { const e = new Error('the computer is busy with other files; try again in a moment'); e.busy = true; throw e; }
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const buf = new Uint8Array(await r.arrayBuffer());
-  const pt = unframe(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.subarray(0, 12), additionalData: C.id },
-                                                                C.response, buf.subarray(12))));
-  const head = unframe(pt), h = JSON.parse(td.decode(head));
-  if (h.r !== rid) throw new Error('mismatched answer');
-  SKEW = h.t - Date.now();
-  return { h, data: pt.subarray(4 + head.length) };
+  const stop = new AbortController(), late = setTimeout(() => stop.abort(), q.path.startsWith('/ui/api/files') ? FILE_PATIENCE : PATIENCE);
+  // Nobody there: every browser has other words for it.
+  const away = () => { throw Object.assign(new Error('the node does not answer'), { away: true }); };
+  try {
+    const r = await fetch('/ui/api/x', { method: 'POST', body: new Blob([C.id, iv, ct]), cache: 'no-store', signal: stop.signal, headers: { 'Content-Type': 'application/octet-stream' } }).catch(away);
+    if (r.status === 401) { expired(); throw new Error('link expired'); }
+    if (r.status === 503) { const e = new Error('the computer is busy with other files; try again in a moment'); e.busy = true; throw e; }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const buf = new Uint8Array(await r.arrayBuffer().catch(away));
+    const pt = unframe(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.subarray(0, 12), additionalData: C.id },
+                                                                  C.response, buf.subarray(12))));
+    const head = unframe(pt), h = JSON.parse(td.decode(head));
+    if (h.r !== rid) throw new Error('mismatched answer');
+    SKEW = h.t - Date.now();
+    return { h, data: pt.subarray(4 + head.length) };
+  } finally { clearTimeout(late); }
 }
 async function send(q) {
   try {
     const out = await exchange(q);
-    if (out.h.s === 409 && !q.again) { q.again = true; Q.unshift(q); return; }
+    if (out.h.s === 409 && !q.again) { q.again = true; ACTS.unshift(q); return; }
     if (q.res) q.res(out);
   } catch (e) { if (q.rej) q.rej(e); }
 }
@@ -342,16 +350,23 @@ function tick() {
   if (!C) return;
   ticks++;
   if (S.me) { if (ticks % 2 === 0) pollCurrent(); else if (ticks % 4 === 1) pollCurrents(); }
-  send(Q.shift() || { path: '/ui/api/ping' });
+  const [a, b] = ticks % 2 ? [PICS, POLLS] : [POLLS, PICS];
+  send(ACTS.shift() || a.shift() || b.shift() || { path: '/ui/api/ping' });
 }
 function startTicks() {
   tick();
   try { new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), ' + TICK + ')']))).onmessage = tick; }
   catch (e) { setInterval(tick, TICK); }
 }
-const queue = (path, body) => new Promise((res, rej) => Q.push({ path, body, res, rej }));
-async function call(path, body) {
-  const { h, data } = await queue(path, body);
+const queue = (path, body, line) => new Promise((res, rej) => (line || ACTS).push({ path, body, res, rej }));
+// What a thread that was left still waits for: nobody needs it any more.
+function forget() {
+  const old = PICS.splice(0);
+  for (let i = ACTS.length - 1; i >= 0; i--) if (ACTS[i].path.startsWith('/ui/api/messages?')) old.push(...ACTS.splice(i, 1));
+  for (const q of old) if (q.rej) q.rej(new Error('left'));
+}
+async function call(path, body, line) {
+  const { h, data } = await queue(path, body, line);
   const raw = td.decode(data);
   let j = {}; try { j = JSON.parse(raw); } catch (e) {}
   if (h.s === 401) { expired(); throw new Error('link expired'); }
@@ -362,11 +377,16 @@ const qs = o => Object.entries(o).filter(([, v]) => v != null).map(([k, v]) => k
 // Each file comes over the paced channel once; the thread, the viewer and the file list share it.
 // Kept up to ~48 MB, oldest dropped first.
 const FCACHE = new Map(); let fcacheBytes = 0;
-function fileData(id) {
+function fileData(id, line) {
   if (!/^[0-9a-f]{64}$/i.test(id)) return Promise.reject(new Error('bad id'));
-  const hit = FCACHE.get(id); if (hit) return hit.p;
+  const hit = FCACHE.get(id), path = '/ui/api/files/' + id;
+  if (hit) {
+    const i = line ? -1 : PICS.findIndex(q => q.path === path);
+    if (i >= 0) ACTS.push(...PICS.splice(i, 1));  // somebody opened it: now it goes first
+    return hit.p;
+  }
   const ent = { p: null, n: 0, url: '' };
-  ent.p = queue('/ui/api/files/' + id).then(({ h, data }) => {
+  ent.p = queue(path, undefined, line).then(({ h, data }) => {
     if (h.s !== 200) { let why; try { why = JSON.parse(td.decode(data)).error; } catch (e) {} throw new Error(why || 'HTTP ' + h.s); }
     if (FCACHE.get(id) !== ent) return data;
     ent.n = data.byteLength; fcacheBytes += ent.n;
@@ -377,7 +397,7 @@ function fileData(id) {
   FCACHE.set(id, ent); return ent.p;
 }
 function fileUrl(id) {
-  return fileData(id).then(data => {
+  return fileData(id, PICS).then(data => {
     const ent = FCACHE.get(id);
     if (ent && ent.url) return ent.url;
     const u = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
@@ -636,7 +656,7 @@ async function pollCurrents() {
   if (currentsBusy) return;
   currentsBusy = true;
   try {
-    const { j, raw } = await call('/ui/api/currents');
+    const { j, raw } = await call('/ui/api/currents', undefined, POLLS);
     S.okAt = Date.now(); S.fault = '';
     if (raw !== S.currentsRaw) {
       S.currentsRaw = raw; S.currents = j.currents || []; S.names = j.names || {};
@@ -659,8 +679,7 @@ function nothing() {
   if (!S.okAt) return S.fault ? 'Could not load the mail: ' + S.fault + '. Trying again…' : 'Loading…';
   return isNode() ? 'No mail yet on this node.' : 'No mail yet for ' + S.me.name + '.';
 }
-// fetch throws a TypeError, with other words in every browser, when nobody answers.
-const failed = e => { S.fault = e instanceof TypeError ? 'the node does not answer' : e.message; };
+const failed = e => { S.fault = e.message; };
 // Keeps that text true, in the list (all that a narrow screen shows) and beside it while no thread is open. A new
 // conversation has more in it than the text, and stays.
 function idle() {
@@ -759,7 +778,9 @@ function composer(onSend, placeholder, id) {
       if (ta.value.startsWith(raw)) ta.value = ta.value.slice(raw.length).replace(/^\n+/, '');
       files.splice(0, files.length, ...files.filter(f => !out.includes(f)));
       c.replyTo = null; note.replaceChildren(); grow(); if (V && V.c === c) aim(true); c.keep();
-    } catch (e) { note.replaceChildren(el('span', 'err', 'Not sent: ' + e.message)); }
+    } catch (e) {
+      note.replaceChildren(el('div', 'err', e.away ? 'The node does not answer. What you wrote is still here; before you send it again, look whether it went out.' : 'Not sent: ' + e.message));
+    }
     finally {
       c.busy = btn.disabled = false; paint(); renderList();
       if (ta.isConnected && [document.body, btn].includes(document.activeElement)) ta.focus();
@@ -1112,24 +1133,32 @@ function setInfo(current) {
 }
 async function markRead() {
   if (isNode() || !S.cur || !S.maxSeq || document.hidden || S.readAt === S.cur + ':' + S.maxSeq) return;
-  S.readAt = S.cur + ':' + S.maxSeq;
+  const id = S.cur, at = S.readAt = id + ':' + S.maxSeq;
   try {
     await call('/ui/api/read', { current: S.cur, seq: S.maxSeq });
-    const r = S.currents.find(x => x.id === S.cur); if (r) r.unread = 0;
+    const r = S.currents.find(x => x.id === id); if (r) r.unread = 0;
     renderList();
-  } catch (e) {}
+  } catch (e) { if (S.readAt === at) S.readAt = ''; }
 }
 async function openCurrent(id) {
   if (!id) return;
-  const token = ++S.token;
+  const token = ++S.token; forget();
   Object.assign(S, { cur: id, info: null, infoRaw: '', msgs: [], byEnv: new Map(), nodes: new Map(), maxSeq: 0, more: false,
                      loaded: false, letter: null });
   showCurrent(id);
   appEl.classList.add('open'); renderList(); buildView();
   V.msgs.append(el('div', 'blank', 'Loading…'));
   try {
-    const { j } = await call('/ui/api/messages?' + qs({ current: id, limit: PAGE }));
-    if (token !== S.token) return;
+    let j;
+    while (!j) {
+      try { ({ j } = await call('/ui/api/messages?' + qs({ current: id, limit: PAGE }))); } catch (e) {
+        if (token !== S.token) return;
+        if (!e.away) throw e;
+        V.msgs.replaceChildren(el('div', 'blank', 'Could not open this thread: ' + e.message + '. Trying again…'));
+        await new Promise(go => setTimeout(go, TICK));
+      }
+      if (token !== S.token) return;
+    }
     V.msgs.replaceChildren(); setInfo(j.current); ingest(j.messages); S.more = !!j.more; S.letter = j.letter || null; S.loaded = true;
     V.pinned = true; sync(); markRead();
     if (V.c && wide()) V.c.ta.focus();
@@ -1155,11 +1184,12 @@ async function pollCurrent() {
   currentBusy = true; const token = S.token;
   try {
     for (let round = 0; round < 5; round++) {
-      const { j } = await call('/ui/api/messages?' + qs({ current: S.cur, limit: 100, since: S.maxSeq }));
+      const { j } = await call('/ui/api/messages?' + qs({ current: S.cur, limit: 100, since: S.maxSeq }), undefined, POLLS);
       if (token !== S.token) return;
       setInfo(j.current);
       const reacted = react(j.reactions);
-      if (ingest(j.messages)) { sync(); markRead(); } else if (reacted) sync();
+      if (ingest(j.messages) || reacted) sync();
+      markRead();  // also what came while the page was out of sight
       if (!j.more) break;
     }
   } catch (e) {} finally { currentBusy = false; }
