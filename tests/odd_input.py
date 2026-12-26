@@ -276,6 +276,29 @@ def odd_words_around(net):
     check("a command under a shell with a byte that is no text", p.stdout.startswith(b"moss "), p.stderr.decode(errors="replace"))
 
 
+def rotation_tried_again(net, bin_):
+    """`identity rotate` that could not work leaves nothing in the way of the next try."""
+    folder = os.path.join(net.work, "offline")
+    os.makedirs(folder)
+    first, second = os.path.join(folder, "one.json"), os.path.join(folder, "two.json")
+
+    def cl(*args):
+        return net.client("b", "identity", *args, "--bin", bin_, timeout=120)
+    rc, out = cl("incept", "--next-out", first, "--no-witnesses")
+    check("fern has a key event log", rc == 0, "" if rc == 0 else out)
+    with open(first) as f:
+        commitment = json.load(f)["commitment"]
+    rc, out = net.client("b", "identity", "show")
+    check("identity show names the rotation key by its commitment", commitment in out, out)
+    for what, args in (("without its rotation key", ()), ("with a key that isn't it", ("--reveal", "ed25519:" + "A" * 43)),
+                       ("with a file that is none", ("--rotation-key", os.path.join(net.work, "a.json")))):
+        rc, out = cl("rotate", "--next-out", second, *args)
+        check("a rotation %s is refused, and no key file is left" % what, rc == 1 and "Traceback" not in out and "already exists" not in out
+              and not os.path.exists(second), out[-300:])
+    rc, out = cl("rotate", "--next-out", second, "--rotation-key", first)
+    check("then the right one works, with the same --next-out", rc == 0 and "rotated to" in out, "" if rc == 0 else out)
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -299,6 +322,7 @@ def main():
         watch_of_no_current(net)
         sent_and_unread(net)
         odd_words_around(net)
+        rotation_tried_again(net, a.bin)
     finally:
         net.stop()
     report(work)

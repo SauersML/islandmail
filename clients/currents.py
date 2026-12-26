@@ -10050,6 +10050,17 @@ def cmd_identity_rotate(a):
         if not state or state["digest"] != (ident.get("kel") or {}).get(network_of(), {}).get("digest"):
             raise Fail("%s's log is %s: %s" % (ident["name"], frozen["status"], "only a recovery its witnesses' operators vouch "
                        "for can move it" if frozen["tv"] else "it names fewer than 2 witnesses, so nothing can move it"))
+    # The revealed key is the one the log committed to; whoever holds it adds the R signature (sign-rotation).
+    reveal = None
+    if a.rotation_key:
+        reveal = (_rotation_key(a.rotation_key) or {}).get("key")
+        if not reveal:
+            raise Fail("%s is no rotation key file, or can't be read" % a.rotation_key)
+    if reveal is None:
+        if not a.reveal:
+            raise Fail("name the rotation key: --reveal KEY (identity show prints its commitment; the "
+                       "standby's file has the key) or --rotation-key FILE")
+        reveal = a.reveal
     path = None
     if a.next:
         commitment = a.next
@@ -10059,22 +10070,16 @@ def cmd_identity_rotate(a):
     # Suites never go down along a log: after a hybrid key, the new key is hybrid too.
     suite = "hyb65" if a.hybrid or state["key"].startswith("hyb65:") else "ed25519"
     new_id = kel_tool(a, {"op": "key", "seed": new_seed, "suite": suite})["id"]
-    # The revealed key is the one the log committed to; whoever holds it adds the R signature (sign-rotation).
-    reveal = None
-    local = [kf for kf in ([a.rotation_key] if a.rotation_key else []) if kf]
-    for kf in local:
-        with open(kf, encoding="utf-8") as f:
-            reveal = json.load(f).get("key")
-    if reveal is None:
-        if not a.reveal:
-            raise Fail("name the rotation key: --reveal KEY (identity show prints the committed one's hash; the "
-                       "standby's file has the key) or --rotation-key FILE")
-        reveal = a.reveal
     req = {"op": "rotate", "head": state["head"], "seed": new_seed, "suite": suite, "reveal": reveal, "next": commitment,
            "witnesses": witness_keys(a, state["witnesses"])}
     if not a.compromised:
         req["prior_seed"] = ident["seed"]  # co-signed: mail the old key signed before now still lands, for relay_days
-    ev = kel_tool(a, req)["event"]
+    try:
+        ev = kel_tool(a, req)["event"]
+    except Fail:
+        if path:
+            os.unlink(path)  # no log commits to it, and the same command again would find it in its way
+        raise
     # The node holds the new key from now on, so it signs and opens with it the moment the rotation stands.
     ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "suite": suite}
     save_identity(ident)
@@ -10244,6 +10249,8 @@ def cmd_identity_show(a):
     print("witnesses: %s (a rotation needs %d receipts; %s)" % (
         ", ".join(state["witnesses"]) or "none", state["tr"],
         "a recovery %d operator vouches" % state["tv"] if state["tv"] else "no recovery: that needs 2 or more witnesses"))
+    if state.get("next"):
+        print("the next rotation key: the one that `identity next` gave the commitment %s for" % state["next"])
     for e in state["eras"]:
         print("  sn %d %s from %s%s%s" % (e["sn"], e["key"], e["from"],
                                          " until %s (%s)" % (e["until"], e["ended"]) if e["until"] else "",
