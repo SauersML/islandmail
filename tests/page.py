@@ -315,6 +315,8 @@ def fits(d):
     got = d.js("(() => { const c = document.createElement('canvas').getContext('2d'); c.font = getComputedStyle(findEl).font; const s = getComputedStyle(findEl); "
                "return findEl.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight) - c.measureText(findEl.placeholder).width; })()")
     check("the search field says all that it is for", got >= 0, got)
+    got = d.js("(() => { const s = whoEl.cloneNode(true); s.style.flex = 'none'; s.style.width = 'max-content'; whoEl.after(s); const w = [whoEl.offsetWidth, s.offsetWidth]; s.remove(); return w; })()")
+    check("and the choice beside it, too", got[0] >= got[1], got)
     d.size()
 
 

@@ -241,10 +241,13 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
   .head, .msg, .compose, .newform { padding-left: 16px; padding-right: 16px; }
   .msg.reply { padding-left: 40px; }
   .head .stack { display: none; }
-  .side-top { padding-left: 16px; padding-right: 16px; gap: 6px; }
+  .side-top { gap: 6px; }
   .find { padding-left: 9px; padding-right: 6px; }
-  .who-pick { flex-basis: 84px; padding: 7px 2px; }
+  .who-pick { flex-basis: 104px; padding: 7px 2px; }
   .side-top .btn { padding: 7px 10px; }
+}
+@media (max-width: 350px) { .side-top { padding-left: 12px; padding-right: 12px; } }
+@media (max-width: 700px) {
 }
 </style>
 </head>
