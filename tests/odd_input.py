@@ -258,6 +258,15 @@ def watch_of_no_current(net):
     check("and of a thread that nobody has written in says that", "nobody has written in lauch yet" in said, said)
 
 
+def sent_and_unread(net):
+    net.client("a", "send", "--to", "fern", "the one that fern does not read")
+    rc, out = net.client("a", "send", "--to", "moss", "a note to myself")
+    rc, out = net.client("a", "sent", "--unread-after", "0", "--latest", "1")
+    check("nothing unread among the newest: it says how far it looked", rc == 0 and "among your newest 1" in out, out)
+    rc, out = net.client("a", "sent", "--unread-after", "9" * 13)
+    check("more minutes than there are", rc == 1 and "Traceback" not in out and "takes minutes" in out, out[-300:])
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -279,6 +288,7 @@ def main():
         disk_without_links(net, im)
         damaged_files(net, im)
         watch_of_no_current(net)
+        sent_and_unread(net)
     finally:
         net.stop()
     report(work)

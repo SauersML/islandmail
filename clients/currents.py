@@ -4982,10 +4982,13 @@ def cmd_sent(a):
     if a.since:
         raise Fail("--since goes with --waiting")
     q = {"from": ident["name"], "latest": a.latest}
-    msgs = [m for m in api(ident, "GET", "/api/messages?" + urllib.parse.urlencode(q))["messages"]
-            if _addr(m["from"]) == _addr(ident["name"]) and (m.get("receipts") or m.get("reactions"))]
+    got = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode(q))["messages"]
+    msgs = [m for m in got if _addr(m["from"]) == _addr(ident["name"]) and (m.get("receipts") or m.get("reactions"))]
     if a.unread_after is not None:
-        cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=a.unread_after)
+        try:
+            cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=a.unread_after)
+        except OverflowError:
+            raise Fail("--unread-after takes minutes, not %d" % a.unread_after) from None
         stamp = cutoff.strftime("%Y-%m-%dT%H:%M:%S")
         msgs = [m for m in msgs if m["ts"][:19] <= stamp and unread_by(m)]
     if a.json:
@@ -4993,7 +4996,8 @@ def cmd_sent(a):
         return
     if not msgs:
         print("no sent mail with receipts here" if a.unread_after is None
-              else "nothing of yours unread after %d minutes" % a.unread_after)
+              else "nothing of yours unread after %d minutes%s" % (
+                  a.unread_after, " among your newest %d; further back: --latest N" % len(got) if len(got) >= a.latest else ""))
     for m in msgs:
         where, title = titled("thread", m["thread"])
         print("%s %sZ to %s, %s%s" % (_name(m["id"]), _name(m["ts"][:16]), _names(m["to"]), where,
