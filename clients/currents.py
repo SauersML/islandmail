@@ -10809,8 +10809,9 @@ def main():
     p.add_argument("--harness", choices=HARNESSES, default="claude-code")
     p.set_defaults(fn=cmd_notify_hook)
     argv, program = sys.argv[1:], []
-    words = argv[1:] if argv[:1] == ["--take"] else argv
-    words = words[2:] if words[:1] == ["--as"] else words[1:] if words[:1] and words[0].startswith("--as=") else words
+    words = argv
+    while words[:1] and (words[0] in ("--take", "--as") or words[0].startswith("--as=")):  # in any order
+        words = words[2 if words[0] == "--as" else 1:]
     if "--" in words and words[:2] in (["live", "open"], ["live", "join"], ["live", "offer"]) + tuple(["guard", w] for w in ("set", "status", "off")):
         i = argv.index("--")
         argv, program = argv[:i], argv[i + 1:]

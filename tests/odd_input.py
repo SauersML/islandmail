@@ -308,6 +308,12 @@ def log_in_any_code_page(net):
     check("the log of the hooks takes every letter", p.stdout.startswith(b"written"), p.stderr.decode(errors="replace")[-300:])
 
 
+def take_after_as(net):
+    rc, out = net.client("a", "--as", "moss", "--take", "guard", "set", "--", sys.executable, "-c", "pass")
+    check("--as NAME --take before a command that takes a program", rc == 0 and "from now on each letter" in out, "" if rc == 0 else out)
+    net.client("a", "guard", "off")
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -333,6 +339,7 @@ def main():
         odd_words_around(net)
         rotation_tried_again(net, a.bin)
         log_in_any_code_page(net)
+        take_after_as(net)
     finally:
         net.stop()
     report(work)
