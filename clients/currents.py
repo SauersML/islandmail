@@ -4764,6 +4764,10 @@ def cmd_current_watch(a):
     # Print the current's new messages as they arrive (with --mentions, only those that @mention you).
     ident = load_identity(a.as_)
     current, me = current_id(ident, a.name), ident["name"]
+    info = current_info(ident, current)  # Fail: there is none of that name
+    if info["kind"] == "open" and not info.get("members"):
+        sys.stderr.write("currents: nobody has written in %s yet; this waits for the first letter there (yours: currents list)\n" % _name(current))
+        sys.stderr.flush()
 
     def handle(m):
         if m["thread"] == current and m["from"] != me and not (

@@ -11,6 +11,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 from two_nodes import Network, check, client_env, client_module, free_port, report, run_client, suite_args, wait_for
@@ -240,6 +241,23 @@ def damaged_files(net, im):
     check("no node at the usual address, and a config that can't be read: it says so", config in said and "currents check" in said, said)
 
 
+def watch_of_no_current(net):
+    try:
+        rc, out = net.client("a", "current", "watch", "moss/nosuch", timeout=20)
+    except subprocess.TimeoutExpired:
+        rc, out = "still waiting", ""
+    check("a watch of a current that isn't there ends and says so", rc == 1 and "no current moss/nosuch" in out, "%s %s" % (rc, out))
+    p = subprocess.Popen([sys.executable, net.currents, "current", "watch", "lauch"], env=net.env("a"), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    timer = threading.Timer(20, p.kill)
+    timer.start()
+    said = p.stderr.readline().decode()
+    timer.cancel()
+    p.kill()
+    p.wait()
+    p.stderr.close()
+    check("and of a thread that nobody has written in says that", "nobody has written in lauch yet" in said, said)
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -260,6 +278,7 @@ def main():
         text_from_stdin(net)
         disk_without_links(net, im)
         damaged_files(net, im)
+        watch_of_no_current(net)
     finally:
         net.stop()
     report(work)
