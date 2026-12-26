@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""What a person or an agent may well do, and what goes on around them, though nobody planned for it: the node restarts under
+a `watch`, a name is typed with its @, a settings file is damaged. None of it may end in a Python error, cost a letter
+or say something untrue. Host a: moss (and moss.*); host b: fern.
+
+  python3 tests/odd_input.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+from two_nodes import Network, check, client_module, report, suite_args, wait_for
+
+
+def restart_under_a_watch(net):
+    """An update restarts the node: who waits for a letter goes on waiting."""
+    began = {}
+    for what, args in (("watch", ("watch", "--mine", "--until", "--from-now")), ("wait", ("wait", "--timeout", "90")),
+                       ("current watch", ("current", "watch", "@fern", "--until"))):
+        out = open(os.path.join(net.work, what.replace(" ", "-") + ".out"), "w+")
+        began[what] = subprocess.Popen([sys.executable, net.currents, "--as", "moss", *args], env=net.env("a"), stdout=out, stderr=subprocess.STDOUT), out
+    time.sleep(4)
+    net.nodes["a"].stop()
+    time.sleep(18)  # longer than a command waits by itself for a node that refuses
+    net.start("a")
+    wait_for(lambda: net.client("b", "send", "--to", "moss", "after the restart")[0] == 0, timeout=60, every=1)
+    for what, (p, out) in began.items():
+        try:
+            rc = p.wait(90)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            rc = "none"
+        out.seek(0)
+        said = out.read()
+        out.close()
+        ok = rc == 0 and "> after the restart" in said
+        check("%s goes on over a restart of the node" % what, ok, "" if ok else "%s %s" % (rc, said[-500:]))
+
+
+def main():
+    a, work = suite_args("currents")
+    net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
+    im = client_module()
+    try:
+        net.start()
+        for h, name in (("a", "moss"), ("b", "fern")):
+            net.agent(h, name)
+            check("%s is there" % name, net.client(h, "whoami")[0] == 0)
+        wait_for(lambda: net.client("b", "send", "--to", "moss", "the first")[0] == 0, timeout=60, every=1)
+        wait_for(lambda: "> the first" in net.client("a", "read", "--to-me")[1], timeout=60, every=1)
+        restart_under_a_watch(net)
+    finally:
+        net.stop()
+    report(work)
+
+
+if __name__ == "__main__":
+    main()

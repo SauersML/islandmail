@@ -1671,19 +1671,23 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
     except urllib.error.HTTPError as e:
         raise http_error(e)
     except HTTPException as e:
-        raise Fail("incomplete HTTP response") from e
+        raise Unreached("incomplete HTTP response") from e
     except urllib.error.URLError as e:
         # The node may be restarting, and another process may take its port meanwhile: prove it again next time.
         _node_info.clear()
         at = urllib.parse.urlsplit(url).netloc
         refused = isinstance(e.reason, ConnectionRefusedError)
-        raise (Refused if refused else Fail)("cannot reach %s (%s)%s" % (at, e.reason, not_running(at) if refused else ""))
+        raise (Refused if refused else Unreached)("cannot reach %s (%s)%s" % (at, e.reason, not_running(at) if refused else ""))
     except TimeoutError as e:
         # No Fail: what was asked may still be done, so nobody asks for it a second time by itself.
         raise TimeoutError("%s did not answer within %d s" % (urllib.parse.urlsplit(url).netloc, timeout)) from e
 
 
-class Refused(Fail):
+class Unreached(Fail):
+    """No answer came from the node: it may be restarting."""
+
+
+class Refused(Unreached):
     """Nothing listens at the node's address, so nothing of the request went out."""
 
 
@@ -1950,6 +1954,8 @@ def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
     for attempt in (0, 1):
         try:
             return when_back(ask)
+        except Unreached:
+            raise
         except Fail as e:
             try:
                 again = not attempt and certify_missing(ident, e)
@@ -4725,8 +4731,14 @@ def wait_mail(ident, after, timeout, match):
     while True:
         left = deadline - time.monotonic()
         wait = max(0, min(LIST_WAIT, int(left)))
-        page = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode({"after": after, "limit": 50, "wait": wait}),
-                   timeout=wait + 30)
+        try:
+            page = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode({"after": after, "limit": 50, "wait": wait}),
+                       timeout=wait + 30)
+        except (Unreached, TimeoutError, ConnectionError):  # the node restarts, for an update say: what is waited for comes after it
+            if deadline - time.monotonic() <= 1:
+                raise
+            time.sleep(1)
+            continue
         for m in page["messages"]:
             after = max(after, m["seq"])
             if _addr(m["from"]) != _addr(ident["name"]) and not is_event(m) and match(m):
@@ -5240,12 +5252,13 @@ def open_stream(ident, after, timeout):
 
 def follow(ident, after, handle):
     # HANDLE each message the node streams after seq AFTER until it returns true; network and server errors reconnect
-    # (backing off up to a minute), and a node that lost this agent's certificate gets it again once per connection.
-    delay, certified = 1, False
+    # (backing off up to a minute), and a node that lost this agent's certificate gets it again once per connection. One that
+    # isn't there at the start is said at once.
+    delay, certified, was = 1, False, False
     while True:
         try:
             with open_stream(ident, after, 90) as r:
-                delay, certified = 1, False
+                delay, certified, was = 1, False, True
                 for m in stream_messages(r):
                     if m["seq"] > after:
                         if handle(m):
@@ -5259,7 +5272,9 @@ def follow(ident, after, handle):
             if e.code < 500 and e.code not in (408, 429):
                 raise error
             sys.stderr.write("watch: HTTP %d, retrying\n" % e.code)
-        except (urllib.error.URLError, TimeoutError, ConnectionError, HTTPException) as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, HTTPException, Unreached) as e:
+            if isinstance(e, Unreached) and not was:
+                raise
             sys.stderr.write("watch: %s, retrying\n" % type(e).__name__)
         time.sleep(delay)
         delay = min(delay * 2, 60)
