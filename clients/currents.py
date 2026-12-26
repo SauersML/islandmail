@@ -2268,12 +2268,24 @@ def cmd_whoami(a):
         print(names_rule() + " To pick this session's name: currents name WORD")
 
 
+def typed(text):
+    # The words of a letter: TEXT, or with "-" what comes on stdin.
+    if text != "-":
+        return text or ""
+    try:
+        return sys.stdin.read().removeprefix("\ufeff")  # some Windows programs begin with this mark
+    except UnicodeDecodeError:
+        raise Fail("what came on stdin is not text in UTF-8, so nothing was sent. A file goes with --file") from None
+    except AttributeError:
+        raise Fail("there is no stdin to read the text from, so nothing was sent") from None
+
+
 def cmd_send(a):
     a.to = re.sub(r"(^|[\s,])@", r"\1", a.to).strip()  # @moss, as it is written in a letter
     if not a.to.replace(",", " ").split():
         raise Fail("to whom? currents send --to NAME \"...\"")
     ident = load_identity(a.as_, using="send")
-    text = sys.stdin.read() if a.text == "-" else (a.text or "")
+    text = typed(a.text)
     mode = "members" if a.open else "private"
     if a.thread is None and mode == "private" and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*(@[a-z0-9.-]+)?", a.to.strip()) \
             and not a.to.endswith(".") and _addr(a.to) not in ("all", "*"):
@@ -3241,8 +3253,11 @@ def invited_into(ident, a):
 def invite_each(a):
     # One invite for every name in a file, into a table that a mail program or a spreadsheet can read: a row for each person,
     # with the line they paste. An invite is as good as a key until it is used, so only this user can read the file.
-    with open(a.each, encoding="utf-8-sig") as f:
-        names = [invited_names(n, a.exact) for n in (line.partition("#")[0].strip() for line in f) if n]
+    try:
+        with open(a.each, encoding="utf-8-sig") as f:
+            names = [invited_names(n, a.exact) for n in (line.partition("#")[0].strip() for line in f) if n]
+    except UnicodeDecodeError:  # a > in Windows PowerShell writes UTF-16
+        raise Fail("%s is not text in UTF-8; save it as that and try again. Nothing was done" % a.each) from None
     twice = sorted({n for n in names if [_addr(x) for x in names].count(_addr(n)) > 1})
     if twice or not names:
         raise Fail("%s: %s; nothing was done" % (a.each, "twice in it: " + ", ".join(twice) if twice else "no names in it"))
@@ -4481,7 +4496,7 @@ def complete_joins(ident):
 
 def cmd_current_send(a):
     ident = load_identity(a.as_, using="current send")
-    text = sys.stdin.read() if a.text == "-" else a.text
+    text = typed(a.text)
     asked = message(ident, a.reply_to) if a.reply_to else None
     # An answer to an open letter of that thread is for the same readers.
     # In somebody's open current the node wants the word itself, once.
@@ -4617,7 +4632,7 @@ def cmd_currents(a):
 
 def cmd_dm(a):
     ident = load_identity(a.as_)
-    text = sys.stdin.read() if a.text == "-" else a.text
+    text = typed(a.text)
     return current_post(ident, dm_id(ident["name"], a.name.strip().lstrip("@")), text, a.file)
 
 
@@ -4625,7 +4640,7 @@ def cmd_reply(a):
     # Answer a message where it was said: its current, the same privacy (never wider), quoting it. --dm answers its
     # author alone, in your DM.
     ident, m = letter_of(load_identity(a.as_, using="reply"), a.id)
-    text = sys.stdin.read() if a.text == "-" else a.text
+    text = typed(a.text)
     if a.dm:
         if _addr(m["from"]) == _addr(ident["name"]):
             raise Fail("that is your own message; --dm answers its author")
@@ -8615,7 +8630,7 @@ def _live_ends(r):
 
 
 def cmd_live_write(a):
-    text = sys.stdin.read() if a.text == "-" else a.text
+    text = typed(a.text)
     r = api(load_identity(a.as_), "POST", "/api/live/write?" + urllib.parse.urlencode(
         {"of": a.id.lstrip("@"), "end": int(a.end)}), text.encode())
     print("taken" if r["joined"] else "taken; it waits for the other agent to join")

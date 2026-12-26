@@ -172,6 +172,21 @@ def output_that_nobody_reads(net):
         check("%s into something that has read enough" % args[0], rc == 0 and not said, "%s %s" % (rc, said))
 
 
+def text_from_stdin(net):
+    def cl(raw, *args):
+        p = subprocess.run([sys.executable, net.currents, *args], input=raw, env=net.env("a"), capture_output=True, timeout=60)
+        return p.returncode, (p.stdout + p.stderr).decode()
+    rc, out = cl(b"\xff\xfeh\x00i\x00", "send", "--to", "fern", "-")
+    check("stdin in another encoding: nothing goes out, and it says why", rc == 1 and "not text in UTF-8" in out and "nothing was sent" in out, out)
+    rc, out = cl("\ufeffa mark first".encode(), "send", "--to", "fern", "-")
+    check("a mark that Windows puts first is no part of the letter", rc == 0 and json.loads(net.client("a", "get", out.split()[1], "--json")[1])["text"] == "a mark first", out)
+    names = os.path.join(net.work, "names.txt")
+    with open(names, "w", encoding="utf-16") as f:
+        f.write("zinnia\n")
+    rc, out = net.client("a", "invite", "--each", names, "--to", os.path.join(net.work, "invites.csv"))
+    check("a list of names in another encoding is named", rc == 1 and "names.txt is not text in UTF-8" in out, out)
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -189,6 +204,7 @@ def main():
         names_with_an_at(net)
         letters_without_an_answer(net, im)
         output_that_nobody_reads(net)
+        text_from_stdin(net)
     finally:
         net.stop()
     report(work)
