@@ -5395,8 +5395,11 @@ def arrival_hooks(a):
     # --exec CMD: CMD runs once per new message shown, as an argument list (never through a shell), with the event as
     # JSON on stdin.
     hooks = []
-    if a.exec_:
-        argv = shlex.split(a.exec_, posix=os.name != "nt")
+    if a.exec_ is not None:
+        try:
+            argv = shlex.split(a.exec_, posix=os.name != "nt")
+        except ValueError as e:
+            raise Fail("--exec can't be read as a command: %s" % e) from None
         if os.name == "nt":
             argv = [x[1:-1] if len(x) > 1 and x[0] == x[-1] and x[0] in "\"'" else x for x in argv]
         if not argv:

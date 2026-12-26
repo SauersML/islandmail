@@ -344,6 +344,15 @@ def folder_that_is_not_there(net):
     check("download into a folder that isn't there names the folder", rc == 1 and "there is no folder" in said and "Errno" not in said, said)
 
 
+def exec_that_is_no_command(net):
+    for what, cmd, says in (("nothing", "", "--exec needs a command"), ("half a quotation", "'echo", "--exec can't be read as a command: No closing quotation")):
+        try:
+            rc, said = run_client(net.currents, net.env("a"), "watch", "--from-now", "--exec", cmd, timeout=10)
+        except subprocess.TimeoutExpired:
+            rc, said = "none", "it waits, and would run nothing"
+        check("watch --exec with %s says so and ends" % what, rc == 1 and says in said, said)
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -372,6 +381,7 @@ def main():
         take_after_as(net)
         what_is_so(net, im)
         folder_that_is_not_there(net)
+        exec_that_is_no_command(net)
     finally:
         net.stop()
     report(work)
