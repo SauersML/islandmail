@@ -7084,7 +7084,7 @@ def waiting_line(ident, news=None):
 def notify_log(msg):
     try:
         os.makedirs(DIR, mode=0o700, exist_ok=True)
-        with open(os.path.join(DIR, "notify.log"), "a") as f:
+        with open(os.path.join(DIR, "notify.log"), "a", encoding="utf-8", errors="backslashreplace") as f:
             f.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg))
     except OSError:
         pass

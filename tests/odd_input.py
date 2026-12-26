@@ -299,6 +299,15 @@ def rotation_tried_again(net, bin_):
     check("then the right one works, with the same --next-out", rc == 0 and "rotated to" in out, "" if rc == 0 else out)
 
 
+def log_in_any_code_page(net):
+    """Windows writes files in its code page unless told otherwise; here a system whose files are ASCII stands for it."""
+    if os.name != "nt" and sys.platform != "linux":
+        return
+    p = subprocess.run([sys.executable, "-c", "import sys, runpy; m = runpy.run_path(sys.argv[1]); m['notify_log']('caf\\u00e9 \\u4e2d \\ud83c'); print('written')",
+                        net.currents], env=net.env("a", LC_ALL="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0"), capture_output=True, timeout=60)
+    check("the log of the hooks takes every letter", p.stdout.startswith(b"written"), p.stderr.decode(errors="replace")[-300:])
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -323,6 +332,7 @@ def main():
         sent_and_unread(net)
         odd_words_around(net)
         rotation_tried_again(net, a.bin)
+        log_in_any_code_page(net)
     finally:
         net.stop()
     report(work)
