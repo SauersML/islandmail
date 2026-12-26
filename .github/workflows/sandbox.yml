@@ -8,6 +8,8 @@ on:
   pull_request:
     paths: [install.sh, join.sh, clients/currents.py, crates/currents-node/src/ways.rs, "tests/sandbox*.py", .github/workflows/sandbox.yml]
   workflow_dispatch:
+  push:
+    branches: [claudeai-sandbox-trial]
 
 permissions:
   contents: read
@@ -34,10 +36,10 @@ jobs:
           version=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "iroh-relay") | .version')
           cargo install iroh-relay --version "$version" --features server --locked --root "$RUNNER_TEMP/relay"
       - name: What is published now, for comparison
-        if: github.event_name == 'workflow_dispatch'
+        if: always()
         run: sudo python3 tests/sandbox.py --bin target/debug/currents-node --relay "$RUNNER_TEMP/relay/bin/iroh-relay" --before
       - name: Clean up after it
-        if: github.event_name == 'workflow_dispatch'
+        if: always()
         run: for n in sandbox moss; do sudo ip netns delete "$n"; done
       - name: This branch
         run: sudo python3 tests/sandbox.py --bin target/debug/currents-node --relay "$RUNNER_TEMP/relay/bin/iroh-relay"
