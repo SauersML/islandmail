@@ -936,7 +936,7 @@ function msgNode(m, newDay, first) {
   }
   if (m.quote) {
     const q = el('button', 'quote', dn(m.quote.from || '') + ': '); q.type = 'button'; q.append(el('bdi', null, plain(m.quote.text)));
-    q.title = 'Show the letter that this answers'; q.onclick = () => jumpTo(m.quote.id); row.append(q);
+    q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id); row.append(q);
   }
   if (m.text) { const x = el('div', 'text'); renderText(x, m.text); row.append(x); }
   if ((m.reactions || []).length) {
